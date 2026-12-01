@@ -9,11 +9,6 @@ import {
   validateCreateJobInput,
 } from './_lib/jobs.js';
 
-export const config = {
-  runtime: 'nodejs',
-  maxDuration: 15,
-};
-
 export default async function handler(req, res) {
   setJobSecurityHeaders(res);
   const requestId = publicRequestId(req.headers['x-request-id']);

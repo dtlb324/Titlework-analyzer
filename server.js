@@ -1,23 +1,37 @@
-import { createReadStream } from 'fs';
-import { readFile, stat } from 'fs/promises';
+import { createReadStream, existsSync } from 'fs';
+import { stat } from 'fs/promises';
 import { createServer as createHttpServer } from 'http';
 import { extname, isAbsolute, join, normalize, relative, sep } from 'path';
 import { fileURLToPath } from 'url';
 import { dirname } from 'path';
+import { createGzip } from 'zlib';
 import { callApiHandler } from './api/_lib/node-http-adapter.js';
 import analyzeHandler from './api/analyze.js';
 import jobsHandler from './api/jobs.js';
 import jobPathHandler from './api/jobs/[...path].js';
 import blobUploadHandler from './api/blob/upload.js';
+import { JobApiError } from './api/_lib/validators.js';
+import { redactSecrets } from './api/_lib/config-utils.js';
+import { drainBackgroundWork } from './api/_lib/queue.js';
 import { getRuntimeInfo } from './api/_lib/runtime-info.js';
 import { createOcrCompareHandler } from './api/ocr-compare.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = join(__dirname, 'public');
+
+function resolveVendorAssetPath(urlPath, nodeModulesSegments) {
+  const trimmedPath = join(__dirname, ...urlPath.replace(/^\/+/, '').split('/'));
+  if (existsSync(trimmedPath)) return trimmedPath;
+  return join(__dirname, 'node_modules', ...nodeModulesSegments);
+}
+
 const VENDOR_FILES = new Map([
-  ['/vendor/jspdf/jspdf.umd.min.js', join(__dirname, 'node_modules', 'jspdf', 'dist', 'jspdf.umd.min.js')],
-  ['/vendor/pdf-lib/pdf-lib.min.js', join(__dirname, 'node_modules', 'pdf-lib', 'dist', 'pdf-lib.min.js')],
-  ...['pdf.mjs', 'pdf.worker.mjs'].map(name => [`/vendor/pdfjs/${name}`, join(__dirname, 'node_modules', 'pdfjs-dist', 'build', name)]),
+  ['/vendor/jspdf/jspdf.umd.min.js', resolveVendorAssetPath('/vendor/jspdf/jspdf.umd.min.js', ['jspdf', 'dist', 'jspdf.umd.min.js'])],
+  ['/vendor/pdf-lib/pdf-lib.min.js', resolveVendorAssetPath('/vendor/pdf-lib/pdf-lib.min.js', ['pdf-lib', 'dist', 'pdf-lib.min.js'])],
+  ...['pdf.mjs', 'pdf.worker.mjs'].map(name => [
+    `/vendor/pdfjs/${name}`,
+    resolveVendorAssetPath(`/vendor/pdfjs/${name}`, ['pdfjs-dist', 'build', name]),
+  ]),
 ]);
 // Scanned PDFs may need JBIG2/JPEG2000 decoders. Expose only known browser
 // assets, never a general node_modules directory or user-controlled file path.
@@ -27,8 +41,25 @@ const PDFJS_ASSETS = {
   standard_fonts: ['FoxitDingbats.pfb', 'FoxitFixed.pfb', 'FoxitFixedBold.pfb', 'FoxitFixedBoldItalic.pfb', 'FoxitFixedItalic.pfb', 'FoxitSerif.pfb', 'FoxitSerifBold.pfb', 'FoxitSerifBoldItalic.pfb', 'FoxitSerifItalic.pfb', 'FoxitSymbol.pfb', 'LiberationSans-Regular.ttf', 'LiberationSans-Bold.ttf', 'LiberationSans-BoldItalic.ttf', 'LiberationSans-Italic.ttf'],
 };
 for (const [directory, names] of Object.entries(PDFJS_ASSETS)) {
-  for (const name of names) VENDOR_FILES.set(`/vendor/pdfjs/${directory}/${name}`, join(__dirname, 'node_modules', 'pdfjs-dist', directory, name));
+  for (const name of names) {
+    const urlPath = `/vendor/pdfjs/${directory}/${name}`;
+    VENDOR_FILES.set(urlPath, resolveVendorAssetPath(urlPath, ['pdfjs-dist', directory, name]));
+  }
 }
+
+const STATIC_CSP = [
+  "default-src 'self'",
+  "script-src 'self' 'wasm-unsafe-eval'",
+  "style-src 'self' 'unsafe-inline'",
+  "worker-src 'self' blob:",
+  "connect-src 'self' https://storage.googleapis.com https://*.storage.googleapis.com",
+  "img-src 'self' data: blob:",
+  "font-src 'self'",
+  "base-uri 'none'",
+  "object-src 'none'",
+  "frame-ancestors 'none'",
+  "form-action 'self'",
+].join('; ');
 
 function publicHealth(serviceName) {
   const info = getRuntimeInfo();
@@ -44,6 +75,7 @@ function staticSecurityHeaders() {
     'X-Content-Type-Options': 'nosniff',
     'X-Frame-Options': 'DENY',
     'Referrer-Policy': 'strict-origin-when-cross-origin',
+    'Content-Security-Policy': STATIC_CSP,
     'Strict-Transport-Security': 'max-age=31536000; includeSubDomains',
   };
 }
@@ -101,6 +133,49 @@ function streamFile(req, res, filePath) {
   stream.pipe(res);
 }
 
+function sendStaticFile(req, res, filePath, fileStat, contentType, cacheControl = null) {
+  const etag = `W/"${fileStat.size}-${Math.trunc(fileStat.mtimeMs)}"`;
+  const lastModified = fileStat.mtime.toUTCString();
+  const baseHeaders = {
+    'content-type': contentType,
+    etag,
+    'last-modified': lastModified,
+    'vary': 'Accept-Encoding',
+    ...(cacheControl ? { 'cache-control': cacheControl } : {}),
+    ...staticSecurityHeaders(),
+  };
+  const ifNoneMatch = String(req.headers['if-none-match'] || '').trim();
+  if (ifNoneMatch && ifNoneMatch.split(',').map(v => v.trim()).some(v => v === etag || v === '*')) {
+    res.writeHead(304, baseHeaders);
+    res.end();
+    return;
+  }
+  const compressible = /^(?:text\/|application\/(?:json|javascript|wasm)|image\/svg\+xml)/i.test(contentType);
+  const acceptsGzip = /\bgzip\b/i.test(String(req.headers['accept-encoding'] || ''));
+  if (compressible && acceptsGzip && fileStat.size >= 1024 && req.method !== 'HEAD') {
+    res.writeHead(200, { ...baseHeaders, 'content-encoding': 'gzip' });
+    const stream = createReadStream(filePath);
+    const gzip = createGzip({ level: 6 });
+    const cleanup = () => {
+      if (!stream.destroyed) stream.destroy();
+      if (!gzip.destroyed) gzip.destroy();
+    };
+    res.on('close', cleanup);
+    stream.on('error', () => {
+      cleanup();
+      if (!res.destroyed) res.destroy();
+    });
+    gzip.on('error', () => {
+      cleanup();
+      if (!res.destroyed) res.destroy();
+    });
+    stream.pipe(gzip).pipe(res);
+    return;
+  }
+  res.writeHead(200, { ...baseHeaders, 'content-length': fileStat.size });
+  return streamFile(req, res, filePath);
+}
+
 async function serveStatic(req, res, url) {
   const filePath = safePublicPath(url.pathname);
   if (!filePath) return sendJson(res, 403, { error: 'Forbidden.' });
@@ -114,12 +189,8 @@ async function serveStatic(req, res, url) {
     return sendJson(res, 404, { error: 'Not found.' });
   }
   if (!fileStat.isFile()) return sendJson(res, 404, { error: 'Not found.' });
-  res.writeHead(200, {
-    'content-type': MIME_TYPES.get(extname(filePath).toLowerCase()) || 'application/octet-stream',
-    'content-length': fileStat.size,
-    ...staticSecurityHeaders(),
-  });
-  return streamFile(req, res, filePath);
+  const contentType = MIME_TYPES.get(extname(filePath).toLowerCase()) || 'application/octet-stream';
+  return sendStaticFile(req, res, filePath, fileStat, contentType);
 }
 
 export function createServer({ ocrCompareModelClient } = {}) {
@@ -133,7 +204,10 @@ export function createServer({ ocrCompareModelClient } = {}) {
     }
     try {
       if (url.pathname === '/healthz' || url.pathname === '/api/healthz') {
-        return sendJson(res, 200, publicHealth('title-analyzer'));
+        return sendJson(res, 200, publicHealth('title-analyzer'), {
+          'cache-control': 'no-store',
+          ...staticSecurityHeaders(),
+        });
       }
       if (url.pathname === '/api/analyze') return await callApiHandler(analyzeHandler, req, res, url);
       if (url.pathname === '/api/ocr-compare') return await callApiHandler(ocrCompareHandler, req, res, url);
@@ -146,8 +220,7 @@ export function createServer({ ocrCompareModelClient } = {}) {
         if (!filePath) return sendJson(res, 404, { error: 'Not found.' });
         const fileStat = await stat(filePath);
         const contentType = /\.(mjs|js)$/.test(filePath) ? 'text/javascript; charset=utf-8' : filePath.endsWith('.wasm') ? 'application/wasm' : 'application/octet-stream';
-        res.writeHead(200, { 'content-type': contentType, 'content-length': fileStat.size, 'cache-control': 'no-cache', ...staticSecurityHeaders() });
-        return streamFile(req, res, filePath);
+        return sendStaticFile(req, res, filePath, fileStat, contentType, 'public, max-age=86400');
       }
       return await serveStatic(req, res, url);
     } catch (err) {
@@ -161,26 +234,49 @@ export function createServer({ ocrCompareModelClient } = {}) {
         console.error(JSON.stringify({
           event: 'cloud_run_server_error',
           path: url.pathname,
-          reason: err?.message || String(err),
+          reason: redactSecrets(err),
         }));
       }
-      return sendJson(res, statusCode, { error: statusCode < 500 ? err.message : 'Internal server error.' });
+      const exposedMessage = statusCode < 500 && (err instanceof JobApiError || err?.expose === true);
+      return sendJson(res, statusCode, {
+        error: exposedMessage ? err.message : (statusCode < 500 ? 'Request failed.' : 'Internal server error.'),
+      });
     }
   });
 }
 
 export async function startServer() {
-  await readFile(join(PUBLIC_DIR, 'index.html'), 'utf8');
+  await stat(join(PUBLIC_DIR, 'index.html'));
   const port = Number(process.env.PORT || 8080);
   const server = createServer();
+  server.requestTimeout = 1_800_000;
+  server.keepAliveTimeout = 65_000;
+  server.headersTimeout = 66_000;
   await new Promise(resolve => server.listen(port, '0.0.0.0', resolve));
   console.log(JSON.stringify({ event: 'server_listening', port }));
   return server;
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
-  startServer().catch(err => {
-    console.error(JSON.stringify({ event: 'server_start_error', reason: err?.message || String(err) }));
-    process.exit(1);
-  });
+  startServer()
+    .then(server => {
+      let shuttingDown = false;
+      const shutdown = signal => {
+        if (shuttingDown) return;
+        shuttingDown = true;
+        console.log(JSON.stringify({ event: 'server_shutdown_start', signal }));
+        server.close(() => {
+          drainBackgroundWork()
+            .catch(() => {})
+            .finally(() => process.exit(0));
+        });
+        setTimeout(() => process.exit(0), 25_000).unref();
+      };
+      process.on('SIGTERM', () => shutdown('SIGTERM'));
+      process.on('SIGINT', () => shutdown('SIGINT'));
+    })
+    .catch(err => {
+      console.error(JSON.stringify({ event: 'server_start_error', reason: err?.message || String(err) }));
+      process.exit(1);
+    });
 }

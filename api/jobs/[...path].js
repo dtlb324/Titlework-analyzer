@@ -39,12 +39,9 @@ import {
   answerFollowupQuestion,
   synthesisSetupError,
 } from '../_lib/synthesis.js';
+import { runWithConcurrency } from '../_lib/concurrency.js';
+import { redactSecrets } from '../_lib/config-utils.js';
 import { objectExists, validateChunkFinalizationStorage, validateObjectRef } from '../_lib/storage.js';
-
-export const config = {
-  runtime: 'nodejs',
-  maxDuration: 60,
-};
 
 function decodePathSegment(segment) {
   try {
@@ -94,6 +91,12 @@ function parseBody(req, res, requestId) {
   }
 }
 
+function publicJob(job) {
+  if (!job) return null;
+  const { synthesisPreviewText: _omittedPreview, ...rest } = job;
+  return rest;
+}
+
 function publicFailedChunk(chunk) {
   return {
     id: chunk.id,
@@ -126,8 +129,6 @@ function publicAbstract(record) {
     display_name: record.originalFilename,
     filename: record.originalFilename,
     abstractText: record.abstractText,
-    abstract_text: record.abstractText,
-    abstract: record.abstractText,
     modelUsed: record.modelUsed,
     payloadBytes: record.payloadBytes,
     latencyMs: record.latencyMs,
@@ -145,7 +146,11 @@ function requireServerAbstractionPassword(req, res, requestId) {
     res.status(401).json({ error: 'APP_PASSWORD is required for server-side abstraction endpoints.', requestId });
     return false;
   }
-  const providedPassword = req.headers['x-app-password'];
+  if (req?._authenticated === true) {
+    return true;
+  }
+  const rawProvided = req.headers?.['x-app-password'];
+  const providedPassword = Array.isArray(rawProvided) ? rawProvided[0] : rawProvided;
   if (secureCompare(providedPassword || '', requiredPassword)) return true;
   res.status(401).json({ error: 'Invalid password.', requestId });
   return false;
@@ -158,16 +163,16 @@ async function handleJobDetail(req, res, requestId, store, jobId) {
   if (!validPrefixedId(jobId, 'job_')) {
     return res.status(400).json({ error: 'Invalid job id.', requestId });
   }
-  const existing = await store.getJob(jobId);
+  const existing = await store.getJob(jobId, { includePreview: false });
   if (!existing) {
     return res.status(404).json({ error: 'Job not found.', requestId });
   }
   if (req.method === 'GET') {
-    let job = existing;
+    let job = publicJob(existing);
     if (existing.status === 'synthesizing' && existing.synthesisPlanId && typeof store.summarizeSynthesisSegments === 'function') {
       const segCounts = await store.summarizeSynthesisSegments(jobId, existing.synthesisPlanId);
       job = {
-        ...existing,
+        ...job,
         synthesisTotalSegments: segCounts?.total || 0,
         synthesisCompletedSegments: segCounts?.complete || 0,
       };
@@ -182,13 +187,13 @@ async function handleJobDetail(req, res, requestId, store, jobId) {
     return res.status(validation.statusCode).json({ error: validation.reason, requestId });
   }
   const updated = await store.updateJob(jobId, validation.patch);
-  return res.status(200).json({ job: updated, requestId });
+  return res.status(200).json({ job: publicJob(updated), requestId });
 }
 
 async function handleCreateDocument(req, res, requestId, store, jobId) {
   if (req.method !== 'POST') return res.status(405).json({ error: 'Method not allowed.', requestId });
   if (!validPrefixedId(jobId, 'job_')) return res.status(400).json({ error: 'Invalid job id.', requestId });
-  const existingJob = await store.getJob(jobId);
+  const existingJob = await store.getJob(jobId, { includePreview: false });
   if (!existingJob) return res.status(404).json({ error: 'Job not found.', requestId });
   if (isTerminalJob(existingJob)) {
     return res.status(409).json({ error: 'Cannot add documents to a terminal job.', requestId });
@@ -218,7 +223,7 @@ async function handleCreateChunk(req, res, requestId, store, jobId, documentId) 
   const validation = validateCreateChunkInput(body);
   if (!validation.valid) return res.status(400).json({ error: validation.reason, requestId });
 
-  const job = await store.getJob(jobId);
+  const job = await store.getJob(jobId, { includePreview: false });
   if (!job) return res.status(404).json({ error: 'Job not found.', requestId });
   if (isTerminalJob(job)) {
     return res.status(409).json({ error: 'Cannot add chunks to a terminal job.', requestId });
@@ -241,7 +246,7 @@ async function handleCreateChunk(req, res, requestId, store, jobId, documentId) 
 async function handleChunkList(req, res, requestId, store, jobId) {
   if (req.method !== 'GET') return res.status(405).json({ error: 'Method not allowed.', requestId });
   if (!validPrefixedId(jobId, 'job_')) return res.status(400).json({ error: 'Invalid job id.', requestId });
-  const job = await store.getJob(jobId);
+  const job = await store.getJob(jobId, { includePreview: false });
   if (!job) return res.status(404).json({ error: 'Job not found.', requestId });
   const chunks = await store.listChunks(jobId);
   return res.status(200).json({ chunks, requestId });
@@ -254,7 +259,7 @@ async function handleChunkPatch(req, res, requestId, store, jobId, chunkId) {
   }
   const body = parseBody(req, res, requestId);
   if (!body) return;
-  const job = await store.getJob(jobId);
+  const job = await store.getJob(jobId, { includePreview: false });
   if (!job) return res.status(404).json({ error: 'Job not found.', requestId });
   if (isTerminalJob(job)) {
     return res.status(409).json({ error: 'Cannot modify chunks on a terminal job.', requestId });
@@ -297,10 +302,10 @@ async function handleFinalizeUploads(req, res, requestId, store, jobId) {
   if (req.method !== 'POST') return res.status(405).json({ error: 'Method not allowed.', requestId });
   if (!validPrefixedId(jobId, 'job_')) return res.status(400).json({ error: 'Invalid job id.', requestId });
   const chunks = await store.listChunks(jobId);
-  const checks = await Promise.all(chunks.map(async chunk => ({
+  const checks = await runWithConcurrency(chunks, 8, async chunk => ({
     chunk,
     usable: await chunkCanFinalize(chunk),
-  })));
+  }));
   const invalidUploaded = checks.filter(item => !item.usable).map(item => item.chunk);
   if (invalidUploaded.length) {
     return res.status(409).json({
@@ -315,11 +320,11 @@ async function handleFinalizeUploads(req, res, requestId, store, jobId) {
     return res.status(409).json({
       error: 'Uploads are not complete.',
       pendingChunks: result.pendingChunks,
-      job: result.job,
+      job: publicJob(result.job),
       requestId,
     });
   }
-  return res.status(200).json({ job: result.job, pendingChunks: 0, requestId });
+  return res.status(200).json({ job: publicJob(result.job), pendingChunks: 0, requestId });
 }
 
 function publicStatus(snapshot) {
@@ -344,7 +349,7 @@ async function handleAbstractionStart(req, res, requestId, store, jobId) {
   if (setupError) {
     return res.status(503).json({ error: setupError, fallback: 'browser_abstraction', requestId });
   }
-  const job = await store.getJob(jobId);
+  const job = await store.getJob(jobId, { includePreview: false });
   if (!job) return res.status(404).json({ error: 'Job not found.', requestId });
   if (job.status === 'canceled') {
     return res.status(409).json({ error: 'Job has been canceled.', requestId });
@@ -354,7 +359,7 @@ async function handleAbstractionStart(req, res, requestId, store, jobId) {
   const config = getWorkflowConfig();
   return res.status(202).json({
     status: publicStatus(snapshot),
-    job: snapshot.job,
+    job: publicJob(snapshot.job),
     workflow: { driver: config.driver, batchLimit: config.batchLimit, concurrency: config.concurrency },
     requestId,
   });
@@ -364,12 +369,12 @@ async function handleAbstractionStatus(req, res, requestId, store, jobId) {
   if (req.method !== 'GET') return res.status(405).json({ error: 'Method not allowed.', requestId });
   if (!requireServerAbstractionPassword(req, res, requestId)) return;
   if (!validPrefixedId(jobId, 'job_')) return res.status(400).json({ error: 'Invalid job id.', requestId });
-  const job = await store.getJob(jobId);
+  const job = await store.getJob(jobId, { includePreview: false });
   if (!job) return res.status(404).json({ error: 'Job not found.', requestId });
   const snapshot = await abstractionSnapshot(jobId, { store });
   return res.status(200).json({
     status: publicStatus(snapshot),
-    job: snapshot.job || job,
+    job: publicJob(snapshot.job || job),
     requestId,
   });
 }
@@ -382,7 +387,7 @@ async function handleAbstractionProcess(req, res, requestId, store, jobId) {
   if (setupError) {
     return res.status(503).json({ error: setupError, fallback: 'browser_abstraction', requestId });
   }
-  const job = await store.getJob(jobId);
+  const job = await store.getJob(jobId, { includePreview: false });
   if (!job) return res.status(404).json({ error: 'Job not found.', requestId });
   if (job.status === 'canceled') {
     return res.status(409).json({ error: 'Job has been canceled.', requestId });
@@ -393,7 +398,7 @@ async function handleAbstractionProcess(req, res, requestId, store, jobId) {
   const result = await processAbstractionBatch(jobId, { store });
   return res.status(200).json({
     status: publicStatus(result),
-    job: result.job || job,
+    job: publicJob(result.job || job),
     hasMore: result.hasMore,
     completedInBatch: result.completedInBatch,
     failedInBatch: result.failedInBatch,
@@ -412,7 +417,7 @@ async function handleJobCancel(req, res, requestId, store, jobId) {
   if (req.body && !body) return;
   const reason = typeof body?.reason === 'string' ? body.reason.slice(0, 500) : undefined;
   const { job, alreadyCanceled } = await cancelAbstractionJob(jobId, { store, reason });
-  return res.status(200).json({ job, alreadyCanceled: Boolean(alreadyCanceled), requestId });
+  return res.status(200).json({ job: publicJob(job), alreadyCanceled: Boolean(alreadyCanceled), requestId });
 }
 
 async function handleRetryFailedChunks(req, res, requestId, store, jobId) {
@@ -427,7 +432,7 @@ async function handleRetryFailedChunks(req, res, requestId, store, jobId) {
   return res.status(200).json({
     reset: result.reset,
     status: publicStatus(result.snapshot),
-    job: result.snapshot?.job,
+    job: publicJob(result.snapshot?.job),
     requeuedAt: result.requeuedAt,
     requestId,
   });
@@ -437,7 +442,7 @@ async function handleAbstractList(req, res, requestId, store, jobId) {
   if (req.method !== 'GET') return res.status(405).json({ error: 'Method not allowed.', requestId });
   if (!requireServerAbstractionPassword(req, res, requestId)) return;
   if (!validPrefixedId(jobId, 'job_')) return res.status(400).json({ error: 'Invalid job id.', requestId });
-  const job = await store.getJob(jobId);
+  const job = await store.getJob(jobId, { includePreview: false });
   if (!job) return res.status(404).json({ error: 'Job not found.', requestId });
   const abstracts = store.listDocumentAbstracts ? await store.listDocumentAbstracts(jobId) : [];
   return res.status(200).json({ abstracts: abstracts.map(publicAbstract), requestId });
@@ -529,7 +534,7 @@ async function handleSynthesisStart(req, res, requestId, store, jobId) {
   if (setupError) {
     return res.status(503).json({ error: setupError, fallback: 'browser_synthesis', requestId });
   }
-  const job = await store.getJob(jobId);
+  const job = await store.getJob(jobId, { includePreview: false });
   if (!job) return res.status(404).json({ error: 'Job not found.', requestId });
   if (job.status === 'canceled' || job.status === 'complete') {
     return res.status(409).json({ error: job.status === 'canceled' ? 'Job has been canceled.' : 'Job is already complete.', requestId });
@@ -547,7 +552,7 @@ async function handleSynthesisStart(req, res, requestId, store, jobId) {
   kickWorkflowOnStart(jobId, 'synthesis', { store, waitUntil: req.waitUntil });
   return res.status(202).json({
     status: publicSynthesisStatusBody(snapshot),
-    job: snapshot.job,
+    job: publicJob(snapshot.job),
     workflow: { driver: workflow.driver },
     requestId,
   });
@@ -557,7 +562,7 @@ async function handleSynthesisStatus(req, res, requestId, store, jobId) {
   if (req.method !== 'GET') return res.status(405).json({ error: 'Method not allowed.', requestId });
   if (!requireServerAbstractionPassword(req, res, requestId)) return;
   if (!validPrefixedId(jobId, 'job_')) return res.status(400).json({ error: 'Invalid job id.', requestId });
-  const job = await store.getJob(jobId);
+  const job = await store.getJob(jobId, { includePreview: false });
   if (!job) return res.status(404).json({ error: 'Job not found.', requestId });
   const detail = req.query?.detail === '1' || req.query?.detail === 'true';
   const snapshot = await synthesisSnapshot(jobId, {
@@ -568,7 +573,7 @@ async function handleSynthesisStatus(req, res, requestId, store, jobId) {
   });
   return res.status(200).json({
     status: publicSynthesisStatusBody(snapshot),
-    job: snapshot.job || job,
+    job: publicJob(snapshot.job || job),
     requestId,
   });
 }
@@ -577,7 +582,7 @@ async function handleSynthesisPreview(req, res, requestId, store, jobId) {
   if (req.method !== 'GET') return res.status(405).json({ error: 'Method not allowed.', requestId });
   if (!requireServerAbstractionPassword(req, res, requestId)) return;
   if (!validPrefixedId(jobId, 'job_')) return res.status(400).json({ error: 'Invalid job id.', requestId });
-  const job = await store.getJob(jobId);
+  const job = await store.getJob(jobId, { includePreview: false });
   if (!job) return res.status(404).json({ error: 'Job not found.', requestId });
   if (!store.getSynthesisPreview) {
     return res.status(200).json({ preview: { text: '', complete: false, bytesReceived: 0 }, requestId });
@@ -598,7 +603,7 @@ async function handleSynthesisProcess(req, res, requestId, store, jobId) {
   if (setupError) {
     return res.status(503).json({ error: setupError, fallback: 'browser_synthesis', requestId });
   }
-  const job = await store.getJob(jobId);
+  const job = await store.getJob(jobId, { includePreview: false });
   if (!job) return res.status(404).json({ error: 'Job not found.', requestId });
   if (job.status === 'canceled' || job.status === 'complete') {
     return res.status(409).json({ error: job.status === 'canceled' ? 'Job has been canceled.' : 'Job is already complete.', requestId });
@@ -614,7 +619,7 @@ async function handleSynthesisProcess(req, res, requestId, store, jobId) {
   }
   return res.status(200).json({
     status: publicSynthesisStatusBody({ status: result.status, raw: result.rawStatus }),
-    job: result.rawStatus?.job || job,
+    job: publicJob(result.rawStatus?.job || job),
     completedInBatch: result.completedInBatch,
     failedInBatch: result.failedInBatch,
     retryScheduledInBatch: result.retryScheduledInBatch,
@@ -630,7 +635,7 @@ async function handleSynthesisProcess(req, res, requestId, store, jobId) {
 async function handleJobResult(req, res, requestId, store, jobId) {
   if (!['GET', 'POST'].includes(req.method)) return res.status(405).json({ error: 'Method not allowed.', requestId });
   if (!validPrefixedId(jobId, 'job_')) return res.status(400).json({ error: 'Invalid job id.', requestId });
-  const job = await store.getJob(jobId);
+  const job = await store.getJob(jobId, { includePreview: false });
   if (!job) return res.status(404).json({ error: 'Job not found.', requestId });
   if (req.method === 'POST') {
     if (job.status === 'canceled') {
@@ -650,7 +655,7 @@ async function handleJobResult(req, res, requestId, store, jobId) {
     }
     const result = await store.saveJobResult(jobId, validation.payload);
     if (!result) {
-      const latestJob = await store.getJob(jobId);
+      const latestJob = await store.getJob(jobId, { includePreview: false });
       if (!latestJob) return res.status(404).json({ error: 'Job not found.', requestId });
       return res.status(409).json({ error: `Cannot save result because job status is ${latestJob.status}.`, requestId });
     }
@@ -665,20 +670,20 @@ async function handleJobResult(req, res, requestId, store, jobId) {
       console.log(JSON.stringify(fallbackPayload));
       console.log(JSON.stringify({ ...fallbackPayload, event: 'synthesis_driver_browser_fallback' }));
     }
-    const updatedJob = await store.getJob(jobId);
+    const updatedJob = await store.getJob(jobId, { includePreview: false });
     return res.status(200).json({
       result: publicJobResult(result),
-      job: updatedJob || job,
+      job: publicJob(updatedJob || job),
       requestId,
     });
   }
   const result = store.getJobResult ? await store.getJobResult(jobId) : null;
   if (!result) {
-    return res.status(404).json({ error: 'Final title opinion is not available yet for this job.', requestId, job });
+    return res.status(404).json({ error: 'Final title opinion is not available yet for this job.', requestId, job: publicJob(job) });
   }
   return res.status(200).json({
     result: publicJobResult(result),
-    job,
+    job: publicJob(job),
     requestId,
   });
 }
@@ -691,7 +696,7 @@ async function handleFollowup(req, res, requestId, store, jobId) {
   if (!body) return;
   const validation = validateFollowupRequestInput(body);
   if (!validation.valid) return res.status(400).json({ error: validation.reason, requestId });
-  const job = await store.getJob(jobId);
+  const job = await store.getJob(jobId, { includePreview: false });
   if (!job) return res.status(404).json({ error: 'Job not found.', requestId });
   if (job.status === 'canceled') {
     return res.status(409).json({ error: 'Cannot ask follow-up questions on a canceled job.', requestId });
@@ -708,8 +713,9 @@ async function handleFollowup(req, res, requestId, store, jobId) {
       requestId,
     });
   } catch (err) {
-    if (err?.statusCode) {
-      return res.status(err.statusCode).json({ error: err.message, requestId });
+    const statusCode = Number(err?.statusCode);
+    if (statusCode && (err instanceof JobApiError || err?.expose === true || (statusCode >= 400 && statusCode < 500))) {
+      return res.status(statusCode).json({ error: err.message, requestId });
     }
     throw err;
   }
@@ -781,15 +787,17 @@ export default async function handler(req, res) {
     if (parts.length === 2 && second === 'retry-failed') return await handleRetryFailedChunks(req, res, requestId, store, jobId);
     return res.status(404).json({ error: 'Job route not found.', requestId });
   } catch (err) {
-    if (err?.statusCode) {
-      return res.status(err.statusCode).json({ error: err.message, requestId });
+    const statusCode = Number(err?.statusCode) || 500;
+    if (err instanceof JobApiError || err?.expose === true || (statusCode >= 400 && statusCode < 500 && !err?.response && !err?.cause)) {
+      return res.status(statusCode).json({ error: err.message, requestId });
     }
     console.error(JSON.stringify({
       event: 'job_route_error',
       requestId,
       path: parts.join('/'),
-      reason: err?.message || String(err),
+      statusCode,
+      reason: redactSecrets(err),
     }));
-    return res.status(500).json({ error: 'Could not process job route.', requestId });
+    return res.status(statusCode >= 500 ? statusCode : 500).json({ error: 'Could not process job route.', requestId });
   }
 }

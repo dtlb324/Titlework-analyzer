@@ -15,7 +15,6 @@ import {
   resolveEscalationMaxTokens,
   resolveEscalationModel,
   processChunkAbstraction,
-  processJobAbstraction,
   shouldEscalateAbstract,
   tryReuseExistingAbstract,
   validateAbstractPersistenceInput,
@@ -37,6 +36,7 @@ import { dirname, join } from 'path';
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const root = join(__dirname, '..');
 const indexHtml = readFileSync(join(root, 'public/index.html'), 'utf8');
+const appJs = readFileSync(join(root, 'public/app.js'), 'utf8');
 const previousAppPassword = process.env.APP_PASSWORD;
 process.env.APP_PASSWORD = 'test-password';
 
@@ -620,15 +620,15 @@ test('abstraction prompt treats each PDF as one recorded instrument', () => {
 });
 
 test('browser abstraction fallback mirrors single-instrument prompt and token budget', () => {
-  assert(indexHtml.includes('abstracting a single courthouse instrument'), 'Expected browser prompt to include single-instrument instruction');
-  assert(!indexHtml.includes('INSTRUMENT 1 OF M'), 'Browser prompt should not ask for multi-instrument sub-sections');
-  assert(!indexHtml.includes('multiple clearly identifiable recorded instruments'), 'Browser prompt should not ask for multi-instrument detection');
-  assert(indexHtml.includes('const ABSTRACT_MAX_TOKENS = 2000'), 'Expected browser abstraction token default to match server default');
-  assert(indexHtml.includes("const ABSTRACT_MODEL = 'gemini-3.1-flash-lite'"), 'Expected browser fallback to use Gemini Flash Lite for abstraction');
-  assert(indexHtml.includes("const SYNTHESIS_PARTIAL_MODEL = 'gemini-3.1-flash-lite'"), 'Expected browser partial synthesis to use Gemini Flash Lite');
-  assert(!indexHtml.includes('claude-haiku-4-5'), 'Browser abstraction must not reference Claude Haiku');
-  assert(indexHtml.includes("const ABSTRACT_ESCALATION_MODEL = 'claude-sonnet-5-5'"), 'Expected browser fallback to define Sonnet 5.5 escalation model');
-  assert(indexHtml.includes('callAbstractionWithEscalation'), 'Expected browser fallback to use abstraction escalation helper');
+  assert(appJs.includes('abstracting a single courthouse instrument'), 'Expected browser prompt to include single-instrument instruction');
+  assert(!appJs.includes('INSTRUMENT 1 OF M'), 'Browser prompt should not ask for multi-instrument sub-sections');
+  assert(!appJs.includes('multiple clearly identifiable recorded instruments'), 'Browser prompt should not ask for multi-instrument detection');
+  assert(appJs.includes('const ABSTRACT_MAX_TOKENS = 2000'), 'Expected browser abstraction token default to match server default');
+  assert(appJs.includes("const ABSTRACT_MODEL = 'gemini-3.1-flash-lite'"), 'Expected browser fallback to use Gemini Flash Lite for abstraction');
+  assert(appJs.includes("const SYNTHESIS_PARTIAL_MODEL = 'gemini-3.1-flash-lite'"), 'Expected browser partial synthesis to use Gemini Flash Lite');
+  assert(!appJs.includes('claude-haiku-4-5'), 'Browser abstraction must not reference Claude Haiku');
+  assert(appJs.includes("const ABSTRACT_ESCALATION_MODEL = 'claude-sonnet-5-5'"), 'Expected browser fallback to define Sonnet 5.5 escalation model');
+  assert(appJs.includes('callAbstractionWithEscalation'), 'Expected browser fallback to use abstraction escalation helper');
 });
 
 test('GET /api/jobs/:id/abstracts returns saved abstracts in chunk order', async () => {
@@ -671,7 +671,9 @@ test('GET /api/jobs/:id/abstracts returns saved abstracts in chunk order', async
   assert(res.body.abstracts.map(item => item.abstractText).join(',') === 'first,second', 'Expected chunk-order abstracts');
   assert(res.body.abstracts[0].sequence_index === 0, 'Expected Phase 3 sequence_index field');
   assert(res.body.abstracts[0].display_name === 'A.pdf', 'Expected Phase 3 display_name field');
-  assert(res.body.abstracts[0].abstract_text === 'first', 'Expected Phase 3 abstract_text field');
+  assert(res.body.abstracts[0].abstractText === 'first', 'Expected single canonical abstractText field');
+  assert(!('abstract_text' in res.body.abstracts[0]), 'Expected duplicate abstract_text field removed');
+  assert(!('abstract' in res.body.abstracts[0]), 'Expected duplicate abstract field removed');
   assert(!JSON.stringify(res.body).includes('data:'), 'Abstract response must not include raw data URLs');
 });
 
@@ -742,15 +744,17 @@ test('POST /api/jobs/:id/chunks/:chunkId/retry refuses a canceled job', async ()
   assert(modelCalls === 0, `Expected no model call on a canceled job, got ${modelCalls}`);
 });
 
-test('processJobAbstraction preserves completed chunks when another chunk fails', async () => {
+test('processAbstractionBatch preserves completed chunks when another chunk fails', async () => {
   const store = createMemoryPhase3Store([
     makeChunk({ id: 'chk_ok', chunkOrder: 0, originalFilename: 'ok.pdf' }),
     makeChunk({ id: 'chk_bad', chunkOrder: 1, originalFilename: 'bad.pdf' }),
   ]);
   let modelCalls = 0;
 
-  const result = await processJobAbstraction('job_test_1', {
+  const result = await processAbstractionBatch('job_test_1', {
     store,
+    batchingEnabled: false,
+    concurrency: 1,
     blobLoader: async chunk => ({ bytes: Buffer.from(chunk.id), mediaType: chunk.mediaType }),
     modelClient: async () => {
       modelCalls += 1;
@@ -804,11 +808,11 @@ test('GET /api/jobs/:id/abstraction/status reports failed chunk list', async () 
 });
 
 test('frontend contains server-abstraction start, poll, fetch, and fallback hooks', () => {
-  assert(indexHtml.includes('startServerAbstraction'), 'Expected server abstraction start hook');
-  assert(indexHtml.includes('/abstraction/status'), 'Expected abstraction status polling endpoint');
-  assert(indexHtml.includes('/abstracts'), 'Expected saved abstracts fetch endpoint');
-  assert(indexHtml.includes('runDocumentAbstraction'), 'Expected browser abstraction fallback path preserved');
-  assert(indexHtml.includes('falling back to browser abstraction'), 'Expected user-visible fallback warning');
+  assert(appJs.includes('startServerAbstraction'), 'Expected server abstraction start hook');
+  assert(appJs.includes('/abstraction/status'), 'Expected abstraction status polling endpoint');
+  assert(appJs.includes('/abstracts'), 'Expected saved abstracts fetch endpoint');
+  assert(appJs.includes('runDocumentAbstraction'), 'Expected browser abstraction fallback path preserved');
+  assert(appJs.includes('falling back to browser abstraction'), 'Expected user-visible fallback warning');
 });
 
 
@@ -1727,7 +1731,7 @@ test('Phase 4: setup error when queue env not configured returns 503 with fallba
   if (previousGemini) process.env.GEMINI_API_KEY = previousGemini;
 });
 
-test('Phase 4: WORKFLOW_DRIVER=inngest without keys returns 503 setup error', async () => {
+test('Phase 4: unsupported WORKFLOW_DRIVER returns 503 setup error', async () => {
   process.env.WORKFLOW_DRIVER = 'inngest';
   const store = createMemoryPhase3Store([makeChunk()]);
   globalThis.__TITLE_ANALYZER_JOB_STORE__ = store;
@@ -1736,8 +1740,8 @@ test('Phase 4: WORKFLOW_DRIVER=inngest without keys returns 503 setup error', as
 
   const res = mockRes();
   await jobsRouteHandler(mockReq('POST', null, {}, { id: 'job_test_1' }, '/api/jobs/job_test_1/abstraction/start'), res);
-  assert(res.statusCode === 503, `Expected 503 for unconfigured Inngest driver, got ${res.statusCode}`);
-  assert(/INNGEST/.test(res.body.error || ''), `Expected Inngest setup error message, got ${res.body.error}`);
+  assert(res.statusCode === 503, `Expected 503 for unsupported workflow driver, got ${res.statusCode}`);
+  assert(/not supported/i.test(res.body.error || ''), `Expected unsupported driver setup error, got ${res.body.error}`);
 
   delete process.env.WORKFLOW_DRIVER;
 });
@@ -1860,8 +1864,8 @@ test('Phase 4: /abstraction/process drains another batch when /abstraction/start
 });
 
 test('Priority 6: browser ABSTRACT_PROMPT matches server ABSTRACTION_PROMPT verbatim', () => {
-  const match = indexHtml.match(/const ABSTRACT_PROMPT = `([\s\S]*?)`;/);
-  assert(match, 'Expected ABSTRACT_PROMPT template literal in public/index.html');
+  const match = appJs.match(/const ABSTRACT_PROMPT = `([\s\S]*?)`;/);
+  assert(match, 'Expected ABSTRACT_PROMPT template literal in public/app.js');
   assert(match[1] === ABSTRACTION_PROMPT, 'Expected browser ABSTRACT_PROMPT to match server ABSTRACTION_PROMPT verbatim');
   assert(!match[1].includes('or "not visible"'), 'Browser prompt must not instruct writing "not visible"');
   assert(match[1].includes('Never write "not visible"'), 'Browser prompt must explicitly forbid "not visible"');

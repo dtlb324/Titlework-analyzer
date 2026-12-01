@@ -1,35 +1,44 @@
 
 import { getClientIp } from './_lib/client-ip.js';
-import { publicRequestId, secureCompare } from './_lib/jobs.js';
-import { isProductionRuntime } from './_lib/runtime-info.js';
-import { delayAuthFailure, mutateSharedRateLimit } from './_lib/shared-rate-limit.js';
+import { clampInt, createTimeoutSignal } from './_lib/config-utils.js';
+import { publicRequestId, requireJobPassword, setJobSecurityHeaders } from './_lib/auth.js';
+import { mutateSharedRateLimit } from './_lib/shared-rate-limit.js';
 import {
   invokeModel,
-  isAnthropicModel,
-  isGeminiModel,
   mapModelResponseToAnalyzeProxy,
   modelApiKeyError,
   sanitizeModelClientError,
 } from './_lib/model-client.js';
-
-export const config = {
-  runtime: 'nodejs',
-  maxDuration: 60,
-};
 
 const RATE_LIMIT_WINDOW_MS = 60 * 1000;
 const RATE_LIMIT_MAX_REQUESTS = Math.min(
   Math.max(parseInt(process.env.ANALYZE_RATE_LIMIT_MAX || '300', 10) || 300, 10),
   600
 );
-const PASSWORD_RATE_LIMIT_MAX = 5;
 const DEFAULT_MAX_REQUEST_BYTES = 20_000_000;
 const DEFAULT_UPSTREAM_TIMEOUT_MS = 240_000;
+const MAX_SYSTEM_PROMPT_CHARS = 65_536;
 
-function clampInt(raw, fallback, min, max) {
-  const value = Number(raw);
-  if (!Number.isFinite(value)) return fallback;
-  return Math.max(min, Math.min(max, Math.floor(value)));
+const BASE_ALLOWED_MODELS = [
+  'claude-sonnet-4-5',
+  'claude-sonnet-4-6',
+  'claude-sonnet-5',
+  'claude-sonnet-5-5',
+  'gemini-3.1-flash-lite',
+  'gemini-2.5-flash',
+  'gemini-2.5-pro',
+  'gemini-2.0-flash',
+];
+
+function getAllowedAnalyzeModels() {
+  const allowed = new Set(BASE_ALLOWED_MODELS);
+  for (const envKey of ['ABSTRACT_MODEL', 'ABSTRACT_ESCALATION_MODEL', 'SYNTHESIS_MODEL', 'SYNTHESIS_PARTIAL_MODEL']) {
+    const configured = String(process.env[envKey] || '').trim();
+    if (configured && /^[A-Za-z0-9._-]{1,80}$/.test(configured) && !/^claude-haiku/i.test(configured)) {
+      allowed.add(configured);
+    }
+  }
+  return allowed;
 }
 
 function getAnalyzeConfig() {
@@ -57,15 +66,6 @@ function isAbortError(err) {
     || message.includes('Timeout');
 }
 
-function createTimeoutSignal(ms) {
-  if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
-    return { signal: AbortSignal.timeout(ms), cleanup() {} };
-  }
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), ms);
-  return { signal: controller.signal, cleanup: () => clearTimeout(timeout) };
-}
-
 function mutateAnalyzeRateLimit(ip, update) {
   return mutateSharedRateLimit({
     scope: 'analyze',
@@ -75,31 +75,40 @@ function mutateAnalyzeRateLimit(ip, update) {
   });
 }
 
+function validateSystemPrompt(system) {
+  if (system === undefined || system === null || system === '') return true;
+  if (typeof system === 'string') {
+    return system.length <= MAX_SYSTEM_PROMPT_CHARS;
+  }
+  if (!Array.isArray(system)) return false;
+  let totalChars = 0;
+  for (const block of system) {
+    if (!block || typeof block !== 'object' || Array.isArray(block)) return false;
+    if (block.type !== 'text' || typeof block.text !== 'string') return false;
+    totalChars += block.text.length;
+    if (totalChars > MAX_SYSTEM_PROMPT_CHARS) return false;
+  }
+  return true;
+}
+
 function validateRequestBody(body) {
   if (body && body.ping === true) return { valid: true, isPing: true };
   if (!body || !Array.isArray(body.messages)) {
     return { valid: false, reason: 'Invalid request structure.' };
   }
-  const allowedModels = [
-    'claude-sonnet-4-5',
-    'claude-sonnet-4-6',
-    'claude-sonnet-5',
-    'claude-opus-4-6',
-    'claude-opus-4-7',
-    'gemini-2.5-flash',
-    'gemini-2.5-pro',
-    'gemini-2.0-flash',
-  ];
   if (typeof body.model !== 'string' || !/^[A-Za-z0-9._-]{1,80}$/.test(body.model)) {
     return { valid: false, reason: 'Invalid or disallowed model.' };
   }
   if (/^claude-haiku/i.test(body.model)) {
     return { valid: false, reason: 'Invalid or disallowed model.' };
   }
-  if (!body.model || (!allowedModels.includes(body.model) && !isGeminiModel(body.model) && !isAnthropicModel(body.model))) {
+  if (!getAllowedAnalyzeModels().has(body.model)) {
     return { valid: false, reason: 'Invalid or disallowed model.' };
   }
-  if (body.max_tokens && (typeof body.max_tokens !== 'number' || body.max_tokens > 8000 || body.max_tokens < 1)) {
+  if (!validateSystemPrompt(body.system)) {
+    return { valid: false, reason: 'Invalid system prompt.' };
+  }
+  if (body.max_tokens && (typeof body.max_tokens !== 'number' || !Number.isFinite(body.max_tokens) || body.max_tokens > 8000 || body.max_tokens < 1)) {
     return { valid: false, reason: 'Invalid max_tokens value.' };
   }
   for (const msg of body.messages) {
@@ -120,11 +129,16 @@ function validateRequestBody(body) {
         if (!block.type || !['text', 'image', 'document'].includes(block.type)) {
           return { valid: false, reason: 'Invalid content block type.' };
         }
-        if (block.type === 'text' && Object.hasOwn(block, 'source')) {
-          return { valid: false, reason: 'Text blocks cannot include a source.' };
+        if (block.type === 'text') {
+          if (Object.hasOwn(block, 'source')) {
+            return { valid: false, reason: 'Text blocks cannot include a source.' };
+          }
+          if (typeof block.text !== 'string') {
+            return { valid: false, reason: 'Text blocks must contain string text.' };
+          }
         }
         if (block.type === 'image') {
-          if (!block.source || block.source.type !== 'base64') {
+          if (!block.source || block.source.type !== 'base64' || typeof block.source.data !== 'string' || !block.source.data || !/^[A-Za-z0-9+/=\s]+$/.test(block.source.data)) {
             return { valid: false, reason: 'Invalid image block.' };
           }
           const allowedImageTypes = ['image/jpeg', 'image/png', 'image/gif', 'image/webp'];
@@ -133,29 +147,20 @@ function validateRequestBody(body) {
           }
         }
         if (block.type === 'document') {
-          if (!block.source || block.source.type !== 'base64' || block.source.media_type !== 'application/pdf') {
+          if (!block.source || block.source.type !== 'base64' || block.source.media_type !== 'application/pdf' || typeof block.source.data !== 'string' || !block.source.data || !/^[A-Za-z0-9+/=\s]+$/.test(block.source.data)) {
             return { valid: false, reason: 'Invalid document block.' };
           }
         }
       }
+    } else if (typeof msg.content !== 'string') {
+      return { valid: false, reason: 'Invalid message content.' };
     }
   }
   return { valid: true, isPing: false };
 }
 
-function setSecurityHeaders(res) {
-  res.setHeader('X-Content-Type-Options', 'nosniff');
-  res.setHeader('X-Frame-Options', 'DENY');
-  res.setHeader('X-XSS-Protection', '1; mode=block');
-  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
-  res.setHeader('Content-Security-Policy', "default-src 'none'");
-  res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
-  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
-  res.setHeader('Pragma', 'no-cache');
-}
-
 export default async function handler(req, res) {
-  setSecurityHeaders(res);
+  setJobSecurityHeaders(res);
   const requestId = publicRequestId(req.headers['x-request-id']);
   const startedAt = Date.now();
   res.setHeader('X-Request-Id', requestId);
@@ -167,43 +172,9 @@ export default async function handler(req, res) {
 
   const ip = getClientIp(req);
 
-  const requiredPassword = process.env.APP_PASSWORD;
-  if (!requiredPassword && isProductionRuntime()) {
-    logRequestEvent('api_reject', { requestId, status: 401, reason: 'password_not_configured', latencyMs: Date.now() - startedAt });
-    return res.status(401).json({ error: 'APP_PASSWORD is required.', requestId });
-  }
-  if (requiredPassword) {
-    const rawProvided = req.headers['x-app-password'];
-    const providedPassword = Array.isArray(rawProvided) ? rawProvided[0] : rawProvided;
-    if (!providedPassword) {
-      logRequestEvent('api_reject', { requestId, status: 401, reason: 'missing_password', ip, latencyMs: Date.now() - startedAt });
-      return res.status(401).json({ error: 'Password required.', requestId });
-    }
-    let outcome;
-    try {
-      outcome = await mutateAnalyzeRateLimit(ip, entry => {
-        if (entry.failedAuth >= PASSWORD_RATE_LIMIT_MAX) return 'locked';
-        if (secureCompare(providedPassword, requiredPassword)) return 'ok';
-        entry.failedAuth += 1;
-        return 'invalid';
-      });
-    } catch {
-      await delayAuthFailure();
-      res.setHeader('Retry-After', '5');
-      logRequestEvent('api_reject', { requestId, status: 503, reason: 'rate_limiter_unavailable', ip, latencyMs: Date.now() - startedAt });
-      return res.status(503).json({ error: 'Rate limiter unavailable. Try again.', requestId });
-    }
-    if (outcome === 'locked') {
-      await delayAuthFailure();
-      res.setHeader('Retry-After', '60');
-      logRequestEvent('api_reject', { requestId, status: 429, reason: 'password_rate_limit', ip, latencyMs: Date.now() - startedAt });
-      return res.status(429).json({ error: 'Too many failed attempts. Wait 60 seconds and try again.', requestId });
-    }
-    if (outcome !== 'ok') {
-      await delayAuthFailure();
-      logRequestEvent('api_reject', { requestId, status: 401, reason: 'invalid_password', ip, latencyMs: Date.now() - startedAt });
-      return res.status(401).json({ error: 'Invalid password.', requestId });
-    }
+  if (!(await requireJobPassword(req, res, requestId))) {
+    logRequestEvent('api_reject', { requestId, status: res.statusCode || 401, reason: 'auth_rejected', ip, latencyMs: Date.now() - startedAt });
+    return;
   }
 
   let body = req.body;

@@ -1,12 +1,20 @@
 import { createHash } from 'crypto';
+import { neon } from '@neondatabase/serverless';
 import { readOpsJson, storageIsConfigured, writeOpsJson } from './storage.js';
 
 export const AUTH_FAIL_DELAY_MS = 500;
 export const RATE_LIMIT_READ_TTL_MS = 1000;
+const MAX_CACHE_ENTRIES = 10_000;
+const PRUNE_INTERVAL_MS = 10_000;
 const RATE_LIMIT_SCOPES = new Set(['jobs', 'analyze']);
 const memoryMaps = new Map();
 const readCache = new Map();
 const inflight = new Map();
+let lastMemoryPruneAt = 0;
+let lastReadCachePruneAt = 0;
+let cachedRateLimitSql = null;
+let cachedRateLimitUrl = '';
+const rateLimitTableReadyBySql = new WeakMap();
 
 export class SharedRateLimitError extends Error {
   constructor(message = 'Rate limiter unavailable.') {
@@ -19,6 +27,16 @@ export class SharedRateLimitError extends Error {
 
 export function delayAuthFailure() {
   return new Promise(resolve => setTimeout(resolve, AUTH_FAIL_DELAY_MS));
+}
+
+function lruSet(map, key, value, maxEntries = MAX_CACHE_ENTRIES) {
+  if (map.has(key)) map.delete(key);
+  map.set(key, value);
+  while (map.size > maxEntries) {
+    const oldestKey = map.keys().next().value;
+    if (oldestKey === undefined) break;
+    map.delete(oldestKey);
+  }
 }
 
 function scopeMap(scope) {
@@ -36,11 +54,16 @@ export function resetSharedRateLimits(scope = null) {
   }
   memoryMaps.clear();
   readCache.clear();
+  lastMemoryPruneAt = 0;
+  lastReadCachePruneAt = 0;
+}
+
+function ipHash(scope, ip) {
+  return createHash('sha256').update(`${scope}:${ip}`).digest('hex');
 }
 
 function hashedObjectKey(scope, ip) {
-  const hash = createHash('sha256').update(`${scope}:${ip}`).digest('hex');
-  return `ops/rate-limits/${scope}/${hash}.json`;
+  return `ops/rate-limits/${scope}/${ipHash(scope, ip)}.json`;
 }
 
 function cacheKey(scope, ip) {
@@ -62,8 +85,8 @@ function cloneEntry(entry) {
 function normalizeEntry(data, now, windowMs) {
   const entry = {
     count: Math.max(0, Number(data?.count) || 0),
-    failedAuth: Math.max(0, Number(data?.failedAuth) || 0),
-    windowStart: Number(data?.windowStart) || now,
+    failedAuth: Math.max(0, Number(data?.failedAuth ?? data?.failed_auth) || 0),
+    windowStart: Number(data?.windowStart ?? data?.window_start) || now,
   };
   if (now - entry.windowStart > windowMs) return freshEntry(now);
   return entry;
@@ -74,8 +97,36 @@ function isPreconditionFailure(err) {
   return code === 412 || /precondition/i.test(String(err?.message || ''));
 }
 
-function usesSharedStore() {
-  return Boolean(globalThis.__TITLE_ANALYZER_RATE_LIMIT_BACKEND__) || storageIsConfigured();
+function isRateLimitRetryable(err) {
+  const code = Number(err?.code || err?.statusCode || 0);
+  return code === 429;
+}
+
+function getRateLimitDatabaseUrl() {
+  return process.env.DATABASE_URL || process.env.POSTGRES_URL || process.env.POSTGRES_PRISMA_URL || '';
+}
+
+function getRateLimitSql() {
+  if (globalThis.__TITLE_ANALYZER_RATE_LIMIT_SQL__) {
+    return globalThis.__TITLE_ANALYZER_RATE_LIMIT_SQL__;
+  }
+  const url = getRateLimitDatabaseUrl();
+  if (!url) return null;
+  if (!cachedRateLimitSql || cachedRateLimitUrl !== url) {
+    cachedRateLimitSql = neon(url);
+    cachedRateLimitUrl = url;
+  }
+  return cachedRateLimitSql;
+}
+
+function backendMode() {
+  if (globalThis.__TITLE_ANALYZER_RATE_LIMIT_BACKEND__) return 'injected';
+  if (globalThis.__TITLE_ANALYZER_RATE_LIMIT_SQL__) return 'postgres';
+  const explicit = String(process.env.RATE_LIMIT_BACKEND || '').trim().toLowerCase();
+  if (explicit === 'gcs') return storageIsConfigured() ? 'gcs' : 'memory';
+  if (getRateLimitDatabaseUrl()) return 'postgres';
+  if (storageIsConfigured()) return 'gcs';
+  return 'memory';
 }
 
 async function readBackend(scope, ip) {
@@ -97,13 +148,12 @@ async function writeBackend(scope, ip, entry, generation) {
   await writeOpsJson(hashedObjectKey(scope, ip), entry, { generation });
 }
 
-function rememberCache(scope, ip, entry, generation, now, extra = {}) {
+function rememberCache(scope, ip, entry, now, extra = {}) {
   const key = cacheKey(scope, ip);
   const prev = readCache.get(key) || {};
   const pendingCount = extra.pendingCount ?? 0;
-  readCache.set(key, {
+  lruSet(readCache, key, {
     entry: cloneEntry(entry),
-    generation: Number(generation) || 0,
     at: now,
     flushedAt: extra.flushedAt ?? prev.flushedAt ?? 0,
     pendingCount,
@@ -114,6 +164,10 @@ function rememberCache(scope, ip, entry, generation, now, extra = {}) {
 }
 
 function pruneReadCache(now, windowMs) {
+  if (now - lastReadCachePruneAt < PRUNE_INTERVAL_MS && readCache.size <= MAX_CACHE_ENTRIES) {
+    return;
+  }
+  lastReadCachePruneAt = now;
   const maxAge = Math.max(windowMs * 2, RATE_LIMIT_READ_TTL_MS * 2);
   for (const [storedKey, cached] of readCache.entries()) {
     if (cached.pendingCount > 0 && (now - (cached.pendingWindowStart ?? cached.entry.windowStart)) <= windowMs) {
@@ -128,9 +182,12 @@ function mutateMemory(scope, ip, windowMs, update) {
   const map = scopeMap(scope);
   const entry = normalizeEntry(map.get(ip), now, windowMs);
   const result = update(entry, now);
-  map.set(ip, entry);
-  for (const [storedIp, storedEntry] of map.entries()) {
-    if (now - storedEntry.windowStart > windowMs * 2) map.delete(storedIp);
+  lruSet(map, ip, entry);
+  if (now - lastMemoryPruneAt >= PRUNE_INTERVAL_MS || map.size >= MAX_CACHE_ENTRIES) {
+    lastMemoryPruneAt = now;
+    for (const [storedIp, storedEntry] of map.entries()) {
+      if (now - storedEntry.windowStart > windowMs * 2) map.delete(storedIp);
+    }
   }
   return result;
 }
@@ -146,6 +203,7 @@ function previewUpdate(entry, now, windowMs, update) {
     strikeChanged: copy.failedAuth !== before.failedAuth,
     windowChanged: windowReset || copy.windowStart !== before.windowStart,
     countDelta: copy.count - before.count,
+    strikeDelta: copy.failedAuth - before.failedAuth,
   };
 }
 
@@ -175,23 +233,92 @@ async function rmwShared(scope, ip, windowMs, update) {
       }
       const result = update(entry, now);
       await writeBackend(scope, ip, entry, generation);
-      rememberCache(scope, ip, entry, generation + 1, now, { flushedAt: now, pendingCount: 0 });
+      rememberCache(scope, ip, entry, now, { flushedAt: now, pendingCount: 0 });
       pruneReadCache(now, windowMs);
       return result;
     } catch (err) {
       if (isPreconditionFailure(err)) continue;
+      if (isRateLimitRetryable(err) && attempt < 7) {
+        const delayMs = Math.min(500, 25 * (2 ** Math.min(attempt, 4))) + Math.floor(Math.random() * 25);
+        await new Promise(resolve => setTimeout(resolve, delayMs));
+        continue;
+      }
       failSharedRateLimit(scope, err);
     }
   }
   throw new SharedRateLimitError();
 }
 
-async function refreshShared(scope, ip, windowMs) {
+async function ensureRateLimitTable(sql) {
+  let ready = rateLimitTableReadyBySql.get(sql);
+  if (!ready) {
+    ready = (async () => {
+      await sql`
+        CREATE TABLE IF NOT EXISTS rate_limits (
+          scope text NOT NULL,
+          ip_hash text NOT NULL,
+          count integer NOT NULL DEFAULT 0,
+          failed_auth integer NOT NULL DEFAULT 0,
+          window_start bigint NOT NULL,
+          updated_at timestamptz NOT NULL DEFAULT now(),
+          PRIMARY KEY (scope, ip_hash)
+        )
+      `;
+    })().catch(err => {
+      rateLimitTableReadyBySql.delete(sql);
+      throw err;
+    });
+    rateLimitTableReadyBySql.set(sql, ready);
+  }
+  await ready;
+}
+
+async function readPostgresRecord(sql, scope, hash) {
+  await ensureRateLimitTable(sql);
+  const rows = await sql`
+    SELECT count, failed_auth, window_start
+    FROM rate_limits
+    WHERE scope = ${scope} AND ip_hash = ${hash}
+    LIMIT 1
+  `;
+  return rows?.[0] || null;
+}
+
+async function upsertPostgresDelta(sql, scope, hash, { countDelta, strikeDelta, windowMs, now }) {
+  await ensureRateLimitTable(sql);
+  const safeCountDelta = Math.max(0, Math.floor(Number(countDelta) || 0));
+  const safeStrikeDelta = Math.max(0, Math.floor(Number(strikeDelta) || 0));
+  const rows = await sql`
+    INSERT INTO rate_limits (scope, ip_hash, count, failed_auth, window_start, updated_at)
+    VALUES (${scope}, ${hash}, ${safeCountDelta}, ${safeStrikeDelta}, ${now}, now())
+    ON CONFLICT (scope, ip_hash) DO UPDATE
+    SET
+      count = CASE
+        WHEN (${now}::bigint - rate_limits.window_start) > ${windowMs}::bigint THEN ${safeCountDelta}
+        ELSE rate_limits.count + ${safeCountDelta}
+      END,
+      failed_auth = CASE
+        WHEN (${now}::bigint - rate_limits.window_start) > ${windowMs}::bigint THEN ${safeStrikeDelta}
+        ELSE rate_limits.failed_auth + ${safeStrikeDelta}
+      END,
+      window_start = CASE
+        WHEN (${now}::bigint - rate_limits.window_start) > ${windowMs}::bigint THEN ${now}::bigint
+        ELSE rate_limits.window_start
+      END,
+      updated_at = now()
+    RETURNING count, failed_auth, window_start
+  `;
+  return rows?.[0] || null;
+}
+
+async function refreshShared(scope, ip, windowMs, mode) {
   try {
     const now = Date.now();
-    const record = await readBackend(scope, ip);
-    const entry = normalizeEntry(record?.data, now, windowMs);
-    rememberCache(scope, ip, entry, Number(record?.generation) || 0, now, { flushedAt: 0, pendingCount: 0 });
+    const recordData = mode === 'postgres'
+      ? await readPostgresRecord(getRateLimitSql(), scope, ipHash(scope, ip))
+      : (await readBackend(scope, ip))?.data;
+    const entry = normalizeEntry(recordData, now, windowMs);
+    rememberCache(scope, ip, entry, now, { flushedAt: 0, pendingCount: 0 });
     pruneReadCache(now, windowMs);
     return entry;
   } catch (err) {
@@ -199,17 +326,71 @@ async function refreshShared(scope, ip, windowMs) {
   }
 }
 
+async function flushPostgres(scope, ip, windowMs, update) {
+  const sql = getRateLimitSql();
+  const hash = ipHash(scope, ip);
+  const key = cacheKey(scope, ip);
+  try {
+    const now = Date.now();
+    let cached = readCache.get(key);
+    let baseEntry;
+    if (cached && (now - cached.at) <= RATE_LIMIT_READ_TTL_MS) {
+      baseEntry = cloneEntry(cached.entry);
+    } else {
+      const record = await readPostgresRecord(sql, scope, hash);
+      baseEntry = normalizeEntry(record, now, windowMs);
+      if (
+        cached?.pendingCount > 0
+        && (now - (cached.pendingWindowStart ?? cached.entry.windowStart)) <= windowMs
+      ) {
+        baseEntry.count += cached.pendingCount;
+      }
+    }
+    const preview = previewUpdate(baseEntry, now, windowMs, update);
+    const pendingInWindow = (
+      cached?.pendingCount > 0
+      && (now - (cached.pendingWindowStart ?? cached.entry.windowStart)) <= windowMs
+    ) ? cached.pendingCount : 0;
+    const countDelta = Math.max(0, preview.countDelta) + pendingInWindow;
+    const strikeDelta = Math.max(0, preview.strikeDelta);
+    if (countDelta === 0 && strikeDelta === 0 && !preview.windowChanged) {
+      rememberCache(scope, ip, preview.next, now, { flushedAt: now, pendingCount: 0 });
+      pruneReadCache(now, windowMs);
+      return preview.result;
+    }
+    const row = await upsertPostgresDelta(sql, scope, hash, {
+      countDelta,
+      strikeDelta,
+      windowMs,
+      now,
+    });
+    const persisted = normalizeEntry(row, now, windowMs);
+    rememberCache(scope, ip, persisted, now, { flushedAt: now, pendingCount: 0 });
+    pruneReadCache(now, windowMs);
+    // Re-evaluate against persisted totals for count-threshold checks so concurrent instances agree.
+    if (countDelta > 0 && strikeDelta === 0) {
+      const checkEntry = cloneEntry(persisted);
+      checkEntry.count = Math.max(0, persisted.count - 1);
+      return update(checkEntry, now);
+    }
+    return preview.result;
+  } catch (err) {
+    failSharedRateLimit(scope, err);
+  }
+}
+
 /**
- * Shared IP limiter. GCS (or a test backend) is the source of truth for strikes
- * and flushed counts. Fresh in-process cache avoids a GCS RMW on unchanged
- * auth/rate reads. Non-412 store errors fail closed.
+ * Shared IP limiter. Postgres (when DATABASE_URL is configured) or GCS (or a test backend)
+ * is the source of truth for strikes and flushed counts. Fresh in-process cache avoids remote
+ * calls on unchanged auth/rate reads. Non-retryable store errors fail closed.
  */
 export async function mutateSharedRateLimit({ scope, ip, windowMs, update }) {
   if (!RATE_LIMIT_SCOPES.has(scope)) {
     throw new Error(`Unknown rate-limit scope: ${scope}`);
   }
   const keyIp = String(ip || 'unknown');
-  if (!usesSharedStore()) {
+  const mode = backendMode();
+  if (mode === 'memory') {
     return mutateMemory(scope, keyIp, windowMs, update);
   }
 
@@ -220,9 +401,11 @@ export async function mutateSharedRateLimit({ scope, ip, windowMs, update }) {
     const fresh = cached && (now - cached.at) <= RATE_LIMIT_READ_TTL_MS;
     if (!fresh) {
       if (cached?.pendingCount > 0) {
-        return await rmwShared(scope, keyIp, windowMs, update);
+        return mode === 'postgres'
+          ? await flushPostgres(scope, keyIp, windowMs, update)
+          : await rmwShared(scope, keyIp, windowMs, update);
       }
-      await refreshShared(scope, keyIp, windowMs);
+      await refreshShared(scope, keyIp, windowMs, mode);
       cached = readCache.get(key);
     }
     const preview = previewUpdate(cached.entry, Date.now(), windowMs, update);
@@ -236,9 +419,12 @@ export async function mutateSharedRateLimit({ scope, ip, windowMs, update }) {
       cached.pendingCount = (cached.pendingCount || 0) + preview.countDelta;
       cached.pendingWindowStart = cached.pendingWindowStart ?? preview.next.windowStart;
       cached.at = Date.now();
+      lruSet(readCache, key, cached);
       return preview.result;
     }
-    return await rmwShared(scope, keyIp, windowMs, update);
+    return mode === 'postgres'
+      ? await flushPostgres(scope, keyIp, windowMs, update)
+      : await rmwShared(scope, keyIp, windowMs, update);
   };
 
   const previous = inflight.get(key);

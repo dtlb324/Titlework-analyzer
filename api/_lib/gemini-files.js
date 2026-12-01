@@ -1,4 +1,6 @@
 
+import { clampInt, createTimeoutSignal } from './config-utils.js';
+
 const DEFAULT_GEMINI_BASE_URL = 'https://generativelanguage.googleapis.com';
 const DEFAULT_UPLOAD_BASE_URL = 'https://generativelanguage.googleapis.com/upload';
 const DEFAULT_UPLOAD_TIMEOUT_MS = 120_000;
@@ -19,56 +21,8 @@ function extractGeminiErrorMessage(errorField, fallback) {
   return fallback;
 }
 
-function createTimeoutSignal(ms, externalSignal) {
-  const timeoutMs = Number(ms);
-  const effectiveMs = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : DEFAULT_UPLOAD_TIMEOUT_MS;
-  let timer = null;
-  let timeoutSignal;
-  if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
-    timeoutSignal = AbortSignal.timeout(effectiveMs);
-  } else {
-    const controller = new AbortController();
-    timer = setTimeout(() => controller.abort(), effectiveMs);
-    timeoutSignal = controller.signal;
-  }
-  let signal = timeoutSignal;
-  let cleanupExternal = null;
-  if (externalSignal) {
-    if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.any === 'function') {
-      signal = AbortSignal.any([externalSignal, timeoutSignal]);
-    } else {
-      const combined = new AbortController();
-      const abortCombined = () => combined.abort();
-      if (externalSignal.aborted || timeoutSignal.aborted) {
-        combined.abort();
-      } else {
-        externalSignal.addEventListener('abort', abortCombined, { once: true });
-        timeoutSignal.addEventListener('abort', abortCombined, { once: true });
-      }
-      signal = combined.signal;
-      cleanupExternal = () => {
-        externalSignal.removeEventListener('abort', abortCombined);
-        timeoutSignal.removeEventListener('abort', abortCombined);
-      };
-    }
-  }
-  return {
-    signal,
-    cleanup() {
-      if (timer) clearTimeout(timer);
-      if (cleanupExternal) cleanupExternal();
-    },
-  };
-}
-
 function geminiApiKey() {
   return process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || '';
-}
-
-function clampInt(raw, fallback, min, max) {
-  const value = Number(raw);
-  if (!Number.isFinite(value)) return fallback;
-  return Math.max(min, Math.min(max, Math.floor(value)));
 }
 
 export function getGeminiFileApiConfig() {

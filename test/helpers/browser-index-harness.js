@@ -6,9 +6,8 @@ import { webcrypto } from 'node:crypto';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const html = readFileSync(join(root, 'public/index.html'), 'utf8');
-const htmlIds = new Set([...html.matchAll(/\bid="([^"]+)"/g)].map(m => m[1]));
-const scriptStart = html.lastIndexOf('<script>\nconst MAX_FILES') + '<script>\n'.length;
-const scriptSource = html.slice(scriptStart, html.indexOf('</script>', scriptStart));
+const scriptSource = readFileSync(join(root, 'public/app.js'), 'utf8');
+const htmlIds = new Set([...`${html}\n${scriptSource}`.matchAll(/\bid="([^"]+)"/g)].map(m => m[1]));
 
 export class StubElement {
   constructor(id) {

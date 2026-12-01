@@ -13,11 +13,6 @@ import {
   storageIsConfigured,
 } from '../_lib/storage.js';
 
-export const config = {
-  runtime: 'nodejs',
-  maxDuration: 15,
-};
-
 export default async function handler(req, res) {
   setJobSecurityHeaders(res);
   const requestId = publicRequestId(req.headers['x-request-id']);
@@ -73,7 +68,7 @@ export default async function handler(req, res) {
     if (!ALLOWED_CONTENT_TYPES.includes(mediaType)) {
       return res.status(400).json({ error: 'Unsupported upload content type.', requestId });
     }
-    const job = await store.getJob(jobId);
+    const job = await store.getJob(jobId, { includePreview: false });
     const chunk = job && store.getChunk
       ? await store.getChunk(jobId, chunkId)
       : (job ? (await store.listChunks(jobId)).find(item => item.id === chunkId) : null);

@@ -266,23 +266,25 @@ test('index.html serves pinned jsPDF and pdf-lib locally with verified SRI hashe
     const html = await home.text();
     assert.doesNotMatch(html, /cdnjs\.cloudflare\.com/);
     assert.doesNotMatch(html, /<script\b[^>]*\bsrc=["']https?:/i);
-    assert.match(html, /http-equiv="Content-Security-Policy"[^>]*script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'(?=;|")/);
+    assert.match(html, /http-equiv="Content-Security-Policy"[^>]*script-src 'self' 'wasm-unsafe-eval'(?=;|")/);
 
     const externalScripts = [...html.matchAll(/<script\b([^>]*\bsrc="([^"]+)"[^>]*)><\/script>/g)];
-    assert.deepEqual(externalScripts.map(m => m[2]), ['/vendor/jspdf/jspdf.umd.min.js', '/vendor/pdf-lib/pdf-lib.min.js']);
+    assert.deepEqual(externalScripts.map(m => m[2]), ['/vendor/jspdf/jspdf.umd.min.js', '/vendor/pdf-lib/pdf-lib.min.js', '/app.js']);
 
     const hashes = new Map();
-    for (const [, attrs, src] of externalScripts) {
+    for (const [, attrs, src] of externalScripts.filter(([, , src]) => src.startsWith('/vendor/'))) {
       const integrity = attrs.match(/\bintegrity="(sha384-[A-Za-z0-9+/=]+)"/)?.[1];
       assert.ok(integrity, `${src} must carry a sha384 integrity attribute`);
       assert.match(attrs, /\bcrossorigin="anonymous"/);
       const res = await fetch(`${base}${src}`);
       assert.equal(res.status, 200, `${src} must return 200`);
       assert.equal(res.headers.get('content-type'), 'text/javascript; charset=utf-8');
-      assert.equal(res.headers.get('cache-control'), 'no-cache');
+      assert.equal(res.headers.get('cache-control'), 'public, max-age=86400');
       assert.equal(res.headers.get('x-content-type-options'), 'nosniff');
       const bytes = Buffer.from(await res.arrayBuffer());
-      assert.equal(Number(res.headers.get('content-length')), bytes.byteLength);
+      if (res.headers.get('content-encoding') !== 'gzip') {
+        assert.equal(Number(res.headers.get('content-length')), bytes.byteLength);
+      }
       const actual = `sha384-${createHash('sha384').update(bytes).digest('base64')}`;
       assert.equal(actual, integrity, `${src} bytes must match its SRI attribute`);
       hashes.set(src, { integrity, bytes });
@@ -291,8 +293,11 @@ test('index.html serves pinned jsPDF and pdf-lib locally with verified SRI hashe
       assert.equal(Number(head.headers.get('content-length')), bytes.byteLength);
     }
 
-    assert.match(html, /const JSPDF_SRC = '\/vendor\/jspdf\/jspdf\.umd\.min\.js';/);
-    const retryHash = html.match(/const JSPDF_INTEGRITY = '([^']+)';/)?.[1];
+    const appJsRes = await fetch(`${base}/app.js`);
+    assert.equal(appJsRes.status, 200);
+    const appJsText = await appJsRes.text();
+    assert.match(appJsText, /const JSPDF_SRC = '\/vendor\/jspdf\/jspdf\.umd\.min\.js';/);
+    const retryHash = appJsText.match(/const JSPDF_INTEGRITY = '([^']+)';/)?.[1];
     assert.equal(retryHash, hashes.get('/vendor/jspdf/jspdf.umd.min.js').integrity);
 
     const ctx = {

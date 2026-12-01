@@ -1,10 +1,25 @@
-import { publicRequestId, requireJobPassword, setJobSecurityHeaders } from './jobs.js';
+import { publicRequestId, requireJobPassword, setJobSecurityHeaders } from './auth.js';
 
 const DEFAULT_MAX_BODY_BYTES = 25 * 1024 * 1024;
+const RESULT_MAX_BODY_BYTES = 5 * 1024 * 1024;
+const METADATA_MAX_BODY_BYTES = 2 * 1024 * 1024;
 
 function configuredMaxBodyBytes() {
   const raw = Number(process.env.CLOUD_RUN_MAX_BODY_BYTES || DEFAULT_MAX_BODY_BYTES);
   return Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : DEFAULT_MAX_BODY_BYTES;
+}
+
+export function maxBodyBytesForPath(pathname = '') {
+  if (pathname === '/api/analyze' || pathname === '/api/ocr-compare') {
+    return configuredMaxBodyBytes();
+  }
+  if (pathname.startsWith('/api/jobs/') && pathname.endsWith('/result')) {
+    return Math.min(configuredMaxBodyBytes(), RESULT_MAX_BODY_BYTES);
+  }
+  if (pathname === '/api/jobs' || pathname.startsWith('/api/jobs/') || pathname === '/api/blob/upload') {
+    return Math.min(configuredMaxBodyBytes(), METADATA_MAX_BODY_BYTES);
+  }
+  return configuredMaxBodyBytes();
 }
 
 function discardRequestBody(req) {
@@ -17,8 +32,10 @@ export async function readNodeRequestBody(req, maxBodyBytes = configuredMaxBodyB
   for await (const chunk of req) {
     total += chunk.length;
     if (total > maxBodyBytes) {
+      discardRequestBody(req);
       const error = new Error('Request body too large.');
       error.statusCode = 413;
+      error.expose = true;
       throw error;
     }
     chunks.push(chunk);
@@ -33,11 +50,13 @@ export async function readNodeRequestBody(req, maxBodyBytes = configuredMaxBodyB
     } catch {
       const error = new Error('Invalid JSON in request body.');
       error.statusCode = 400;
+      error.expose = true;
       throw error;
     }
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
       const error = new Error('JSON request body must be an object.');
       error.statusCode = 400;
+      error.expose = true;
       throw error;
     }
     return parsed;
@@ -51,6 +70,7 @@ function decodePathSegment(segment) {
   } catch {
     const error = new Error('Malformed URL path.');
     error.statusCode = 400;
+    error.expose = true;
     throw error;
   }
 }
@@ -113,7 +133,9 @@ export async function callApiHandler(handler, req, res, url) {
     discardRequestBody(req);
     return;
   }
-  const body = await readNodeRequestBody(req);
+  preAuthReq._authenticated = true;
+  const body = await readNodeRequestBody(req, maxBodyBytesForPath(url.pathname));
   const apiReq = createApiRequest(req, url, body);
+  apiReq._authenticated = true;
   await handler(apiReq, apiRes);
 }

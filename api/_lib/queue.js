@@ -1,5 +1,6 @@
 
 import { isInvalidJobStatusTransition } from './jobs.js';
+import { clampInt } from './config-utils.js';
 import { ABSTRACTION_WAVE_RAW_BYTES, abstractionReadLimit, defaultBlobLoader, processChunkAbstraction } from './abstraction.js';
 import {
   isAbstractionBatchingEnabled,
@@ -20,34 +21,24 @@ const DEFAULT_MAX_ATTEMPTS = clampInt(process.env.ABSTRACTION_MAX_ATTEMPTS, 5, 1
 const DEFAULT_STALE_LEASE_MS = clampInt(process.env.WORKFLOW_STALE_LEASE_MS, DEFAULT_LEASE_MS + 60_000, 5_000, 600_000);
 const DEFAULT_KICK_BUDGET_MS = clampInt(process.env.WORKFLOW_KICK_BUDGET_MS, 50_000, 5_000, 55_000);
 
-function clampInt(raw, fallback, min, max) {
-  const value = Number(raw);
-  if (!Number.isFinite(value)) return fallback;
-  return Math.max(min, Math.min(max, Math.floor(value)));
-}
-
 export function getWorkflowConfig() {
+  const upstreamTimeoutMs = clampInt(process.env.ABSTRACTION_UPSTREAM_TIMEOUT_MS || process.env.SYNTHESIS_UPSTREAM_TIMEOUT_MS || process.env.CLOUD_RUN_UPSTREAM_TIMEOUT_MS, DEFAULT_UPSTREAM_TIMEOUT_MS, 10_000, 300_000);
+  const leaseMs = clampInt(process.env.WORKFLOW_LEASE_MS, upstreamTimeoutMs + 60_000, 5_000, 600_000);
   return {
     driver: (process.env.WORKFLOW_DRIVER || 'inprocess').toLowerCase(),
-    batchLimit: DEFAULT_BATCH_LIMIT,
-    concurrency: DEFAULT_CONCURRENCY,
-    budgetMs: DEFAULT_BUDGET_MS,
-    leaseMs: DEFAULT_LEASE_MS,
-    maxAttempts: DEFAULT_MAX_ATTEMPTS,
-    staleLeaseMs: DEFAULT_STALE_LEASE_MS,
+    batchLimit: clampInt(process.env.WORKFLOW_BATCH_LIMIT, DEFAULT_BATCH_LIMIT, 1, 64),
+    concurrency: clampInt(process.env.WORKFLOW_CONCURRENCY, DEFAULT_CONCURRENCY, 1, 16),
+    budgetMs: clampInt(process.env.WORKFLOW_BUDGET_MS, DEFAULT_BUDGET_MS, 1_000, 55 * 60_000),
+    leaseMs,
+    maxAttempts: clampInt(process.env.ABSTRACTION_MAX_ATTEMPTS, DEFAULT_MAX_ATTEMPTS, 1, 12),
+    staleLeaseMs: clampInt(process.env.WORKFLOW_STALE_LEASE_MS, leaseMs + 60_000, 5_000, 600_000),
   };
 }
 
 export function workflowSetupError() {
   const driver = (process.env.WORKFLOW_DRIVER || 'inprocess').toLowerCase();
   if (driver === 'inprocess') return null;
-  if (driver === 'inngest') {
-    if (!process.env.INNGEST_EVENT_KEY || !process.env.INNGEST_SIGNING_KEY) {
-      return 'WORKFLOW_DRIVER=inngest requires INNGEST_EVENT_KEY and INNGEST_SIGNING_KEY. Configure both env vars or unset WORKFLOW_DRIVER to use the in-process queue.';
-    }
-    return 'WORKFLOW_DRIVER=inngest is not implemented in this deployment. Set WORKFLOW_DRIVER=inprocess (default) to use the durable Postgres-backed queue.';
-  }
-  return `WORKFLOW_DRIVER=${driver} is not supported. Use "inprocess" (default) or configure Inngest.`;
+  return `WORKFLOW_DRIVER=${driver} is not supported. Use "inprocess" (default) to use the durable Postgres-backed queue.`;
 }
 
 function createWorkerId() {
@@ -630,6 +621,23 @@ export async function abstractionSnapshot(jobId, options = {}) {
     await store.resetStaleProcessingChunks(jobId, options.staleLeaseMs || DEFAULT_STALE_LEASE_MS);
   }
   return await getAbstractionSnapshot(store, jobId);
+}
+
+export async function drainBackgroundWork({ timeoutMs = 20_000 } = {}) {
+  const pending = [...backgroundPromises.values(), ...synthesisBackgroundPromises.values()];
+  if (!pending.length) return;
+  let timer = null;
+  try {
+    await Promise.race([
+      Promise.allSettled(pending),
+      new Promise(resolve => {
+        timer = setTimeout(resolve, Math.max(100, Number(timeoutMs) || 20_000));
+        if (typeof timer.unref === 'function') timer.unref();
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 export { DEFAULT_LEASE_MS, DEFAULT_MAX_ATTEMPTS, DEFAULT_BATCH_LIMIT, DEFAULT_CONCURRENCY, DEFAULT_BUDGET_MS, DEFAULT_STALE_LEASE_MS };

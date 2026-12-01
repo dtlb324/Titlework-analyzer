@@ -629,10 +629,10 @@ test('M8: ready transitions, continuation doc counts, newest followups, turns=0,
   assert.equal(isValidStatusTransition('ready', 'complete'), true);
   assert.equal(isValidStatusTransition('ready', 'partial_failed'), true);
 
-  // importContinuationAbstracts calls refreshDocumentCounts and NOT refreshAbstractionCounts
+  // importContinuationAbstracts batches document count updates and does NOT call refreshAbstractionCounts
   const importStart = jobsSource.indexOf('async importContinuationAbstracts(');
   const importBody = jobsSource.slice(importStart, jobsSource.indexOf('\n    async ', importStart + 1));
-  assert(importBody.includes('refreshDocumentCounts(targetJobId, docId)'));
+  assert(importBody.includes('refreshDocumentCountsBatch('));
   assert(!importBody.includes('refreshAbstractionCounts('));
 
   // listFollowupMessages selects newest limit ordered ASC

@@ -7,8 +7,8 @@ import handler from '../api/analyze.js';
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const root = join(__dirname, '..');
 const indexHtml = readFileSync(join(root, 'public/index.html'), 'utf8');
-const scriptStart = indexHtml.lastIndexOf('<script>\nconst MAX_FILES');
-const script = indexHtml.slice(scriptStart + 8, indexHtml.indexOf('</script>', scriptStart));
+const script = readFileSync(join(root, 'public/app.js'), 'utf8');
+const css = readFileSync(join(root, 'public/app.css'), 'utf8');
 
 function mockReq(body, headers = {}) {
   return {
@@ -41,11 +41,8 @@ function test(name, fn) {
   tests.push({ name, fn });
 }
 
-test('index.html JavaScript parses', () => {
-  const tmp = join(root, '.tmp-index-script.js');
-  writeFileSync(tmp, script);
-  const result = spawnSync('node', ['--check', tmp], { encoding: 'utf8' });
-  unlinkSync(tmp);
+test('app.js and inline HTML parse cleanly', () => {
+  const result = spawnSync('node', ['--check', join(root, 'public/app.js')], { encoding: 'utf8' });
   assert(result.status === 0, `Syntax error: ${result.stderr}`);
 });
 
@@ -304,10 +301,10 @@ test('Phase 6: job stepper replaces close-tab banner above progress', () => {
     'Job leave banner should be removed from the job view');
   assert(!script.includes('jobLeaveBanner'),
     'Progress renderer should not toggle the removed job leave banner');
-  assert(indexHtml.includes('#jobHeader { margin-bottom:.45rem; }'),
+  assert(css.includes('#jobHeader { margin-bottom:.45rem; }'),
     'Job header should have a tight banner-specific bottom margin above the stepper');
-  assert(indexHtml.includes('.job-stepper {') &&
-         indexHtml.includes('margin:0 0 1rem'),
+  assert(css.includes('.job-stepper {') &&
+         css.includes('margin:0 0 1rem'),
     'Job stepper should sit immediately below the job banner');
 });
 
@@ -336,25 +333,25 @@ test('Phase 6: job header uses footer actions and editable job name', () => {
   assert(script.includes('async function saveJobName'), 'Missing saveJobName() helper');
   assert(script.includes('subjectTract: nextName'), 'Rename should persist through subjectTract for recent jobs');
   assert(script.includes('rememberRecentJob(updated)'), 'Rename should refresh the recent jobs cache');
-  assert(indexHtml.includes('#jobHeaderActionsFooter .btn-primary') &&
-         indexHtml.includes('width:auto') &&
-         indexHtml.includes('margin-top:0'),
+  assert(css.includes('#jobHeaderActionsFooter .btn-primary') &&
+         css.includes('width:auto') &&
+         css.includes('margin-top:0'),
     'Job header action buttons should not inherit full-width primary CTA styling');
 });
 
 test('Phase 6: status badge CSS classes exist', () => {
-  assert(indexHtml.includes('.status-badge'), 'Missing .status-badge style');
-  assert(indexHtml.includes('.status-badge--complete'), 'Missing complete badge style');
-  assert(indexHtml.includes('.status-badge--failed'), 'Missing failed badge style');
-  assert(indexHtml.includes('.status-badge--partial'), 'Missing partial badge style');
+  assert(css.includes('.status-badge'), 'Missing .status-badge style');
+  assert(css.includes('.status-badge--complete'), 'Missing complete badge style');
+  assert(css.includes('.status-badge--failed'), 'Missing failed badge style');
+  assert(css.includes('.status-badge--partial'), 'Missing partial badge style');
 });
 
 test('Phase 6: job stepper renders visual stage cards with active progress accent', () => {
-  assert(indexHtml.includes('.job-stepper .step-card'), 'Stepper should render each stage as a card');
-  assert(indexHtml.includes('.job-stepper .step-meta'), 'Stepper cards should include Done/Now/Next metadata');
-  assert(indexHtml.includes('.job-stepper .step-progress'), 'Active step should include a progress accent');
-  assert(indexHtml.includes('.job-stepper .step-spinner'), 'Active step should have a spinner style');
-  assert(indexHtml.includes('@keyframes step-spin'), 'Active step spinner should animate clockwise');
+  assert(css.includes('.job-stepper .step-card'), 'Stepper should render each stage as a card');
+  assert(css.includes('.job-stepper .step-meta'), 'Stepper cards should include Done/Now/Next metadata');
+  assert(css.includes('.job-stepper .step-progress'), 'Active step should include a progress accent');
+  assert(css.includes('.job-stepper .step-spinner'), 'Active step should have a spinner style');
+  assert(css.includes('@keyframes step-spin'), 'Active step spinner should animate clockwise');
   assert(script.includes("const meta = i < activeIdx ? 'Done' : i === activeIdx ? 'Now' : 'Next';"),
     'Stepper renderer should label each phase by progress state');
   assert(script.includes('step-card active') && script.includes('step-progress'),

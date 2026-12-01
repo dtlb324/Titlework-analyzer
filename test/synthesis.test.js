@@ -41,6 +41,7 @@ import {
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const root = join(__dirname, '..');
 const indexHtml = readFileSync(join(root, 'public/index.html'), 'utf8');
+const appJs = readFileSync(join(root, 'public/app.js'), 'utf8');
 const previousAppPassword = process.env.APP_PASSWORD;
 process.env.APP_PASSWORD = 'test-password';
 process.env.ANTHROPIC_API_KEY = process.env.ANTHROPIC_API_KEY || 'sk-ant-test';
@@ -1838,13 +1839,13 @@ test('Cancellation during /synthesis/process returns 409 and runs no work', asyn
 });
 
 test('Frontend contains server-synthesis start/poll/result hooks and browser fallback', () => {
-  assert(indexHtml.includes('startServerSynthesis'), 'Expected server synthesis start hook');
-  assert(indexHtml.includes('/synthesis/status'), 'Expected synthesis status polling endpoint');
-  assert(indexHtml.includes('/synthesis/process'), 'Expected synthesis process endpoint hook');
-  assert(indexHtml.includes('fetchServerJobResult'), 'Expected final result fetch helper');
-  assert(indexHtml.includes('falling back to browser synthesis'), 'Expected browser fallback warning');
-  assert(indexHtml.includes('askServerFollowup'), 'Expected server follow-up hook');
-  assert(indexHtml.includes('hierarchicalSynthesis'), 'Expected browser fallback synthesis preserved');
+  assert(appJs.includes('startServerSynthesis'), 'Expected server synthesis start hook');
+  assert(appJs.includes('/synthesis/status'), 'Expected synthesis status polling endpoint');
+  assert(appJs.includes('/synthesis/process'), 'Expected synthesis process endpoint hook');
+  assert(appJs.includes('fetchServerJobResult'), 'Expected final result fetch helper');
+  assert(appJs.includes('falling back to browser synthesis'), 'Expected browser fallback warning');
+  assert(appJs.includes('askServerFollowup'), 'Expected server follow-up hook');
+  assert(appJs.includes('hierarchicalSynthesis'), 'Expected browser fallback synthesis preserved');
 });
 
 test('buildFollowupMessages keeps the full opinion after dropping the last history turn', () => {
