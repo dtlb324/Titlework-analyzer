@@ -714,7 +714,7 @@ async function handleFollowup(req, res, requestId, store, jobId) {
     });
   } catch (err) {
     const statusCode = Number(err?.statusCode);
-    if (statusCode && (err instanceof JobApiError || err?.expose === true || (statusCode >= 400 && statusCode < 500))) {
+    if (statusCode && (err?.expose === true || (statusCode >= 400 && statusCode < 500))) {
       return res.status(statusCode).json({ error: err.message, requestId });
     }
     throw err;
@@ -788,7 +788,7 @@ export default async function handler(req, res) {
     return res.status(404).json({ error: 'Job route not found.', requestId });
   } catch (err) {
     const statusCode = Number(err?.statusCode) || 500;
-    if (err instanceof JobApiError || err?.expose === true || (statusCode >= 400 && statusCode < 500 && !err?.response && !err?.cause)) {
+    if (err?.expose === true || (statusCode >= 400 && statusCode < 500 && !err?.response && !err?.cause)) {
       return res.status(statusCode).json({ error: err.message, requestId });
     }
     console.error(JSON.stringify({

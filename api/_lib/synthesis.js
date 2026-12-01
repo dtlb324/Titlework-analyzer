@@ -15,7 +15,6 @@ export function resolveFinalSynthesisModel() {
   return configured || DEFAULT_FINAL_SYNTHESIS_MODEL;
 }
 
-const DEFAULT_SYNTHESIS_MODEL = resolveFinalSynthesisModel();
 const DEFAULT_PARTIAL_SYNTHESIS_MODEL_ID = 'gemini-3.1-flash-lite';
 const REMOVED_PARTIAL_SYNTHESIS_MODELS = new Set([
   'claude-haiku-4-5',
@@ -34,7 +33,6 @@ export function resolvePartialSynthesisModel() {
   return configured;
 }
 
-const DEFAULT_PARTIAL_SYNTHESIS_MODEL = resolvePartialSynthesisModel();
 function defaultSynthesisBatchLimit() {
   const workflowBatch = clampInt(process.env.WORKFLOW_BATCH_LIMIT, 12, 1, 64);
   return clampInt(process.env.SYNTHESIS_BATCH_LIMIT, Math.min(4, workflowBatch), 1, 16);

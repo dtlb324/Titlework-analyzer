@@ -279,7 +279,7 @@ test('index.html serves pinned jsPDF and pdf-lib locally with verified SRI hashe
       const res = await fetch(`${base}${src}`);
       assert.equal(res.status, 200, `${src} must return 200`);
       assert.equal(res.headers.get('content-type'), 'text/javascript; charset=utf-8');
-      assert.equal(res.headers.get('cache-control'), 'public, max-age=86400');
+      assert.equal(res.headers.get('cache-control'), 'no-cache');
       assert.equal(res.headers.get('x-content-type-options'), 'nosniff');
       const bytes = Buffer.from(await res.arrayBuffer());
       if (res.headers.get('content-encoding') !== 'gzip') {

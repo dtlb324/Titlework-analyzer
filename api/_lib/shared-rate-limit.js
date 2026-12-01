@@ -6,6 +6,7 @@ export const AUTH_FAIL_DELAY_MS = 500;
 export const RATE_LIMIT_READ_TTL_MS = 1000;
 const MAX_CACHE_ENTRIES = 10_000;
 const PRUNE_INTERVAL_MS = 10_000;
+const RATE_LIMIT_TABLE_ADVISORY_LOCK_ID = 741852964;
 const RATE_LIMIT_SCOPES = new Set(['jobs', 'analyze']);
 const memoryMaps = new Map();
 const readCache = new Map();
@@ -183,7 +184,7 @@ function mutateMemory(scope, ip, windowMs, update) {
   const entry = normalizeEntry(map.get(ip), now, windowMs);
   const result = update(entry, now);
   lruSet(map, ip, entry);
-  if (now - lastMemoryPruneAt >= PRUNE_INTERVAL_MS || map.size >= MAX_CACHE_ENTRIES) {
+  if (now - lastMemoryPruneAt >= PRUNE_INTERVAL_MS) {
     lastMemoryPruneAt = now;
     for (const [storedIp, storedEntry] of map.entries()) {
       if (now - storedEntry.windowStart > windowMs * 2) map.delete(storedIp);
@@ -249,21 +250,52 @@ async function rmwShared(scope, ip, windowMs, update) {
   throw new SharedRateLimitError();
 }
 
+function isMissingRateLimitsTableError(err) {
+  const code = String(err?.code || '');
+  const message = String(err?.message || '');
+  return code === '42P01' || /relation\s+"?rate_limits"?\s+does not exist/i.test(message);
+}
+
+function isConcurrentTableCreateError(err) {
+  return String(err?.code || '') === '23505';
+}
+
 async function ensureRateLimitTable(sql) {
   let ready = rateLimitTableReadyBySql.get(sql);
   if (!ready) {
     ready = (async () => {
-      await sql`
-        CREATE TABLE IF NOT EXISTS rate_limits (
-          scope text NOT NULL,
-          ip_hash text NOT NULL,
-          count integer NOT NULL DEFAULT 0,
-          failed_auth integer NOT NULL DEFAULT 0,
-          window_start bigint NOT NULL,
-          updated_at timestamptz NOT NULL DEFAULT now(),
-          PRIMARY KEY (scope, ip_hash)
-        )
-      `;
+      try {
+        if (typeof sql.transaction === 'function') {
+          await sql.transaction(txn => [
+            txn`SELECT pg_advisory_xact_lock(${RATE_LIMIT_TABLE_ADVISORY_LOCK_ID})`,
+            txn`
+              CREATE TABLE IF NOT EXISTS rate_limits (
+                scope text NOT NULL,
+                ip_hash text NOT NULL,
+                count integer NOT NULL DEFAULT 0,
+                failed_auth integer NOT NULL DEFAULT 0,
+                window_start bigint NOT NULL,
+                updated_at timestamptz NOT NULL DEFAULT now(),
+                PRIMARY KEY (scope, ip_hash)
+              )
+            `,
+          ]);
+        } else {
+          await sql`
+            CREATE TABLE IF NOT EXISTS rate_limits (
+              scope text NOT NULL,
+              ip_hash text NOT NULL,
+              count integer NOT NULL DEFAULT 0,
+              failed_auth integer NOT NULL DEFAULT 0,
+              window_start bigint NOT NULL,
+              updated_at timestamptz NOT NULL DEFAULT now(),
+              PRIMARY KEY (scope, ip_hash)
+            )
+          `;
+        }
+      } catch (err) {
+        if (!isConcurrentTableCreateError(err)) throw err;
+      }
     })().catch(err => {
       rateLimitTableReadyBySql.delete(sql);
       throw err;
@@ -273,42 +305,60 @@ async function ensureRateLimitTable(sql) {
   await ready;
 }
 
+async function withRateLimitTable(sql, fn) {
+  if (rateLimitTableReadyBySql.has(sql)) {
+    await rateLimitTableReadyBySql.get(sql);
+    return await fn();
+  }
+  try {
+    const result = await fn();
+    rateLimitTableReadyBySql.set(sql, Promise.resolve());
+    return result;
+  } catch (err) {
+    if (!isMissingRateLimitsTableError(err)) throw err;
+    await ensureRateLimitTable(sql);
+    return await fn();
+  }
+}
+
 async function readPostgresRecord(sql, scope, hash) {
-  await ensureRateLimitTable(sql);
-  const rows = await sql`
-    SELECT count, failed_auth, window_start
-    FROM rate_limits
-    WHERE scope = ${scope} AND ip_hash = ${hash}
-    LIMIT 1
-  `;
-  return rows?.[0] || null;
+  return await withRateLimitTable(sql, async () => {
+    const rows = await sql`
+      SELECT count, failed_auth, window_start
+      FROM rate_limits
+      WHERE scope = ${scope} AND ip_hash = ${hash}
+      LIMIT 1
+    `;
+    return rows?.[0] || null;
+  });
 }
 
 async function upsertPostgresDelta(sql, scope, hash, { countDelta, strikeDelta, windowMs, now }) {
-  await ensureRateLimitTable(sql);
   const safeCountDelta = Math.max(0, Math.floor(Number(countDelta) || 0));
   const safeStrikeDelta = Math.max(0, Math.floor(Number(strikeDelta) || 0));
-  const rows = await sql`
-    INSERT INTO rate_limits (scope, ip_hash, count, failed_auth, window_start, updated_at)
-    VALUES (${scope}, ${hash}, ${safeCountDelta}, ${safeStrikeDelta}, ${now}, now())
-    ON CONFLICT (scope, ip_hash) DO UPDATE
-    SET
-      count = CASE
-        WHEN (${now}::bigint - rate_limits.window_start) > ${windowMs}::bigint THEN ${safeCountDelta}
-        ELSE rate_limits.count + ${safeCountDelta}
-      END,
-      failed_auth = CASE
-        WHEN (${now}::bigint - rate_limits.window_start) > ${windowMs}::bigint THEN ${safeStrikeDelta}
-        ELSE rate_limits.failed_auth + ${safeStrikeDelta}
-      END,
-      window_start = CASE
-        WHEN (${now}::bigint - rate_limits.window_start) > ${windowMs}::bigint THEN ${now}::bigint
-        ELSE rate_limits.window_start
-      END,
-      updated_at = now()
-    RETURNING count, failed_auth, window_start
-  `;
-  return rows?.[0] || null;
+  return await withRateLimitTable(sql, async () => {
+    const rows = await sql`
+      INSERT INTO rate_limits (scope, ip_hash, count, failed_auth, window_start, updated_at)
+      VALUES (${scope}, ${hash}, ${safeCountDelta}, ${safeStrikeDelta}, ${now}, now())
+      ON CONFLICT (scope, ip_hash) DO UPDATE
+      SET
+        count = CASE
+          WHEN (${now}::bigint - rate_limits.window_start) > ${windowMs}::bigint THEN ${safeCountDelta}
+          ELSE rate_limits.count + ${safeCountDelta}
+        END,
+        failed_auth = CASE
+          WHEN (${now}::bigint - rate_limits.window_start) > ${windowMs}::bigint THEN ${safeStrikeDelta}
+          ELSE rate_limits.failed_auth + ${safeStrikeDelta}
+        END,
+        window_start = CASE
+          WHEN (${now}::bigint - rate_limits.window_start) > ${windowMs}::bigint THEN ${now}::bigint
+          ELSE rate_limits.window_start
+        END,
+        updated_at = now()
+      RETURNING count, failed_auth, window_start
+    `;
+    return rows?.[0] || null;
+  });
 }
 
 async function refreshShared(scope, ip, windowMs, mode) {
@@ -367,10 +417,15 @@ async function flushPostgres(scope, ip, windowMs, update) {
     const persisted = normalizeEntry(row, now, windowMs);
     rememberCache(scope, ip, persisted, now, { flushedAt: now, pendingCount: 0 });
     pruneReadCache(now, windowMs);
-    // Re-evaluate against persisted totals for count-threshold checks so concurrent instances agree.
-    if (countDelta > 0 && strikeDelta === 0) {
+    // Re-evaluate against persisted totals so concurrent instances agree on both lockout and count thresholds.
+    if (strikeDelta > 0) {
       const checkEntry = cloneEntry(persisted);
-      checkEntry.count = Math.max(0, persisted.count - 1);
+      checkEntry.failedAuth = Math.max(0, persisted.failedAuth - strikeDelta);
+      return update(checkEntry, now);
+    }
+    if (countDelta > 0) {
+      const checkEntry = cloneEntry(persisted);
+      checkEntry.count = Math.max(0, persisted.count - Math.max(0, preview.countDelta));
       return update(checkEntry, now);
     }
     return preview.result;

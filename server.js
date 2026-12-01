@@ -133,7 +133,11 @@ function streamFile(req, res, filePath) {
   stream.pipe(res);
 }
 
-function sendStaticFile(req, res, filePath, fileStat, contentType, cacheControl = null) {
+function normalizeEtag(value) {
+  return String(value || '').trim().replace(/^W\//, '');
+}
+
+function sendStaticFile(req, res, filePath, fileStat, contentType, cacheControl = 'no-cache') {
   const etag = `W/"${fileStat.size}-${Math.trunc(fileStat.mtimeMs)}"`;
   const lastModified = fileStat.mtime.toUTCString();
   const baseHeaders = {
@@ -144,8 +148,9 @@ function sendStaticFile(req, res, filePath, fileStat, contentType, cacheControl 
     ...(cacheControl ? { 'cache-control': cacheControl } : {}),
     ...staticSecurityHeaders(),
   };
+  const normalizedEtag = normalizeEtag(etag);
   const ifNoneMatch = String(req.headers['if-none-match'] || '').trim();
-  if (ifNoneMatch && ifNoneMatch.split(',').map(v => v.trim()).some(v => v === etag || v === '*')) {
+  if (ifNoneMatch && ifNoneMatch.split(',').map(v => v.trim()).some(v => v === '*' || normalizeEtag(v) === normalizedEtag)) {
     res.writeHead(304, baseHeaders);
     res.end();
     return;
@@ -220,7 +225,7 @@ export function createServer({ ocrCompareModelClient } = {}) {
         if (!filePath) return sendJson(res, 404, { error: 'Not found.' });
         const fileStat = await stat(filePath);
         const contentType = /\.(mjs|js)$/.test(filePath) ? 'text/javascript; charset=utf-8' : filePath.endsWith('.wasm') ? 'application/wasm' : 'application/octet-stream';
-        return sendStaticFile(req, res, filePath, fileStat, contentType, 'public, max-age=86400');
+        return sendStaticFile(req, res, filePath, fileStat, contentType, 'no-cache');
       }
       return await serveStatic(req, res, url);
     } catch (err) {
@@ -276,7 +281,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
       process.on('SIGINT', () => shutdown('SIGINT'));
     })
     .catch(err => {
-      console.error(JSON.stringify({ event: 'server_start_error', reason: err?.message || String(err) }));
+      console.error(JSON.stringify({ event: 'server_start_error', reason: redactSecrets(err) }));
       process.exit(1);
     });
 }

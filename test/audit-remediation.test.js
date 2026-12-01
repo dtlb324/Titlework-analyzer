@@ -9,7 +9,7 @@ import analyzeHandler from '../api/analyze.js';
 import jobPathHandler from '../api/jobs/[...path].js';
 import { JOB_RATE_LIMIT_MAX_REQUESTS, resetJobRateLimits } from '../api/_lib/auth.js';
 import { redactSecrets } from '../api/_lib/config-utils.js';
-import { createPostgresJobStore } from '../api/_lib/jobs.js';
+import { JobApiError, createPostgresJobStore } from '../api/_lib/jobs.js';
 import * as abstractionModule from '../api/_lib/abstraction.js';
 import { drainBackgroundWork, workflowSetupError } from '../api/_lib/queue.js';
 import { CURRENT_SCHEMA_VERSION, createSchemaEnsurer } from '../api/_lib/schema.js';
@@ -153,39 +153,47 @@ test('Security: job route masks unhandled internal errors with secrets', async (
   await withEnv({ APP_PASSWORD: 'pw', DATABASE_URL: undefined, POSTGRES_URL: undefined, POSTGRES_PRISMA_URL: undefined }, async () => {
     resetJobRateLimits();
     resetSharedRateLimits();
+    let throwMode = 'raw';
     globalThis.__TITLE_ANALYZER_JOB_STORE__ = {
       async getJob() {
+        if (throwMode === 'jobApi500') {
+          throw new JobApiError('postgres://u:topsecret@host/db internal failure', 500);
+        }
         const err = new Error('connect postgres://u:topsecret@host/db failed with sk-ant-secret123');
         err.statusCode = 500;
         throw err;
       },
     };
     try {
-      const req = {
-        method: 'GET',
-        url: '/api/jobs/job_123',
-        headers: { 'x-app-password': 'pw' },
-        socket: { remoteAddress: '127.0.0.1' },
-        _authenticated: true,
-      };
-      const res = mockRes();
-      await jobPathHandler(req, res);
-      assert.equal(res.statusCode, 500);
-      assert.equal(res.body.error, 'Could not process job route.');
-      assert(!JSON.stringify(res.body).includes('topsecret'));
-      assert(!JSON.stringify(res.body).includes('sk-ant-secret123'));
+      for (const mode of ['raw', 'jobApi500']) {
+        throwMode = mode;
+        const req = {
+          method: 'GET',
+          url: '/api/jobs/job_123',
+          headers: { 'x-app-password': 'pw' },
+          socket: { remoteAddress: '127.0.0.1' },
+          _authenticated: true,
+        };
+        const res = mockRes();
+        await jobPathHandler(req, res);
+        assert.equal(res.statusCode, 500);
+        assert.equal(res.body.error, 'Could not process job route.');
+        assert(!JSON.stringify(res.body).includes('topsecret'));
+        assert(!JSON.stringify(res.body).includes('sk-ant-secret123'));
+      }
     } finally {
       delete globalThis.__TITLE_ANALYZER_JOB_STORE__;
     }
   });
 });
 
-test('Security + Perf: server serves hardened CSP, healthz headers, ETag/304, gzip, and vendor cache headers', async () => {
+test('Security + Perf: server serves hardened CSP, healthz headers, ETag/304, gzip, and no-cache static/vendor headers', async () => {
   const server = createServer();
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   try {
     const indexRes = await rawHttp(server, '/');
     assert.equal(indexRes.statusCode, 200);
+    assert.equal(indexRes.headers['cache-control'], 'no-cache');
     const csp = indexRes.headers['content-security-policy'];
     assert(csp && csp.includes("script-src 'self' 'wasm-unsafe-eval'"), 'Expected strict script-src CSP');
     assert(!/script-src[^;]*'unsafe-inline'/.test(csp), 'script-src must not allow unsafe-inline');
@@ -199,6 +207,7 @@ test('Security + Perf: server serves hardened CSP, healthz headers, ETag/304, gz
 
     const appJsRes = await rawHttp(server, '/app.js', { 'accept-encoding': 'gzip' });
     assert.equal(appJsRes.statusCode, 200);
+    assert.equal(appJsRes.headers['cache-control'], 'no-cache');
     assert.equal(appJsRes.headers['content-encoding'], 'gzip');
     assert(gunzipSync(appJsRes.buffer).toString('utf8').includes('bindUiEventHandlers'));
     assert(appJsRes.headers.etag, 'Expected ETag on /app.js');
@@ -206,9 +215,14 @@ test('Security + Perf: server serves hardened CSP, healthz headers, ETag/304, gz
     const notModified = await rawHttp(server, '/app.js', { 'if-none-match': appJsRes.headers.etag });
     assert.equal(notModified.statusCode, 304);
 
+    const weakStrippedNotModified = await rawHttp(server, '/app.js', {
+      'if-none-match': appJsRes.headers.etag.replace(/^W\//, ''),
+    });
+    assert.equal(weakStrippedNotModified.statusCode, 304);
+
     const vendorRes = await rawHttp(server, '/vendor/pdf-lib/pdf-lib.min.js');
     assert.equal(vendorRes.statusCode, 200);
-    assert.equal(vendorRes.headers['cache-control'], 'public, max-age=86400');
+    assert.equal(vendorRes.headers['cache-control'], 'no-cache');
   } finally {
     await new Promise(resolve => server.close(resolve));
   }
@@ -286,7 +300,22 @@ test('Perf: createSchemaEnsurer uses 1-query schema_meta fast path after initial
 
 test('Perf: shared rate limiter Postgres backend persists strikes and counts atomically on PGlite', async () => {
   const { sql, db } = await createPgliteSql();
-  globalThis.__TITLE_ANALYZER_RATE_LIMIT_SQL__ = sql;
+  const ddlQueries = [];
+  const trackSql = (strings, ...values) => {
+    const queryText = strings.join('?');
+    if (/CREATE TABLE/i.test(queryText)) ddlQueries.push(queryText);
+    return sql(strings, ...values);
+  };
+  trackSql.transaction = fn => sql.transaction(txn => {
+    const wrappedTxn = (strings, ...values) => {
+      const queryText = strings.join('?');
+      if (/CREATE TABLE/i.test(queryText)) ddlQueries.push(queryText);
+      return txn(strings, ...values);
+    };
+    return fn(wrappedTxn);
+  });
+
+  globalThis.__TITLE_ANALYZER_RATE_LIMIT_SQL__ = trackSql;
   resetSharedRateLimits();
   try {
     const over1 = await mutateSharedRateLimit({
@@ -299,7 +328,19 @@ test('Perf: shared rate limiter Postgres backend persists strikes and counts ato
       },
     });
     assert.equal(over1, false);
-    // Clear in-memory readCache to verify durable Postgres persistence
+    assert.equal(ddlQueries.length, 1, 'Expected lazy DDL to create rate_limits once on missing table');
+
+    // Clear in-memory readCache and use a fresh sql wrapper (simulating a cold container) to verify 0 DDL queries
+    const coldQueries = [];
+    const coldSql = Object.assign(
+      (strings, ...values) => {
+        const queryText = strings.join('?');
+        if (/CREATE TABLE/i.test(queryText)) coldQueries.push(queryText);
+        return sql(strings, ...values);
+      },
+      { transaction: sql.transaction },
+    );
+    globalThis.__TITLE_ANALYZER_RATE_LIMIT_SQL__ = coldSql;
     resetSharedRateLimits();
     const over2 = await mutateSharedRateLimit({
       scope: 'jobs',
@@ -311,9 +352,138 @@ test('Perf: shared rate limiter Postgres backend persists strikes and counts ato
       },
     });
     assert.equal(over2, true, 'Expected second request after cache clear to read count=1 -> 2 > 1 from Postgres');
+    assert.equal(coldQueries.length, 0, 'Expected cold instance to perform 0 DDL queries when rate_limits exists');
+
+    // Simulate instance A locking out an IP while instance B has a fresh cache (failedAuth = 0)
+    const lockoutIp = '198.51.100.77';
+    // Prime instance B cache and ensure the Postgres row exists with failed_auth = 0
+    const initialCheck = await mutateSharedRateLimit({
+      scope: 'jobs',
+      ip: lockoutIp,
+      windowMs: 60_000,
+      update: entry => {
+        entry.count += 1;
+        return entry.failedAuth >= 5 ? 'locked' : 'ok';
+      },
+    });
+    assert.equal(initialCheck, 'ok');
+    // Simulate another instance persisting 5 failed auth strikes directly in Postgres
+    await sql`
+      UPDATE rate_limits
+      SET failed_auth = 5, window_start = ${Date.now()}
+      WHERE scope = 'jobs'
+    `;
+    // Instance B still has a fresh cache (failedAuth = 0) and receives a bad password attempt
+    const strikeOutcome = await mutateSharedRateLimit({
+      scope: 'jobs',
+      ip: lockoutIp,
+      windowMs: 60_000,
+      update: entry => {
+        if (entry.failedAuth >= 5) return 'locked';
+        entry.failedAuth += 1;
+        return 'invalid';
+      },
+    });
+    assert.equal(strikeOutcome, 'locked', 'Expected strike re-evaluation against persisted failed_auth=5 to return locked');
   } finally {
     delete globalThis.__TITLE_ANALYZER_RATE_LIMIT_SQL__;
     resetSharedRateLimits();
+    await db.close();
+  }
+});
+
+test('Perf + Quality: importContinuationAbstracts deduplicates concurrently and guards terminal jobs', async () => {
+  const { sql, db } = await createPgliteSql();
+  const store = createPostgresJobStore({ sql });
+  try {
+    const source = await store.createJob({ subjectTract: 'Src', contextNotes: '', totalDocuments: 2 });
+    const d1 = await store.createDocument(source.id, {
+      originalFilename: 'doc1.pdf',
+      mediaType: 'application/pdf',
+      sizeBytes: 100,
+      uploadStatus: 'uploaded',
+      fingerprint: 'fp_d1',
+    });
+    const d2 = await store.createDocument(source.id, {
+      originalFilename: 'doc2.pdf',
+      mediaType: 'application/pdf',
+      sizeBytes: 200,
+      uploadStatus: 'uploaded',
+      fingerprint: 'fp_d2',
+    });
+    const c1 = await store.createChunk(source.id, d1.id, {
+      chunkOrder: 0,
+      originalFilename: 'doc1.pdf',
+      mediaType: 'application/pdf',
+      sizeBytes: 100,
+      fingerprint: 'fp_c1',
+      uploadStatus: 'uploaded',
+      blobKey: `jobs/${source.id}/chunks/c1/doc1.pdf`,
+      blobUrl: 'https://storage.googleapis.com/b/c1',
+    });
+    const c2 = await store.createChunk(source.id, d2.id, {
+      chunkOrder: 1,
+      originalFilename: 'doc2.pdf',
+      mediaType: 'application/pdf',
+      sizeBytes: 200,
+      fingerprint: 'fp_c2',
+      uploadStatus: 'uploaded',
+      blobKey: `jobs/${source.id}/chunks/c2/doc2.pdf`,
+      blobUrl: 'https://storage.googleapis.com/b/c2',
+    });
+    await store.saveDocumentAbstract({
+      jobId: source.id,
+      documentId: d1.id,
+      chunkId: c1.id,
+      abstractText: 'Abstract 1',
+      modelUsed: 'gemini-3.1-flash-lite',
+      payloadBytes: 0,
+      latencyMs: 0,
+      status: 'completed',
+      attemptCount: 1,
+    });
+    await store.saveDocumentAbstract({
+      jobId: source.id,
+      documentId: d2.id,
+      chunkId: c2.id,
+      abstractText: 'Abstract 2',
+      modelUsed: 'gemini-3.1-flash-lite',
+      payloadBytes: 40,
+      latencyMs: 12,
+      status: 'completed',
+      attemptCount: 1,
+    });
+    // Saving all abstracts rolls source job status to 'synthesizing' automatically.
+    await store.updateJob(source.id, { status: 'complete' });
+
+    const target = await store.createJob({ subjectTract: 'Tgt', contextNotes: '', totalDocuments: 2 });
+    const [resA, resB] = await Promise.all([
+      store.importContinuationAbstracts(target.id, source.id),
+      store.importContinuationAbstracts(target.id, source.id),
+    ]);
+    assert.equal(resA.imported + resB.imported, 2, 'Expected concurrent continuation imports to import exactly 2 chunks total');
+    assert.equal(resA.nextChunkOrder, 2);
+    assert.equal(resB.nextChunkOrder, 2);
+
+    const resC = await store.importContinuationAbstracts(target.id, source.id);
+    assert.equal(resC.imported, 0);
+    assert.equal(resC.nextChunkOrder, 2);
+
+    const targetChunks = await store.listChunks(target.id);
+    assert.equal(targetChunks.length, 2);
+    assert.deepEqual(targetChunks.map(c => c.chunkOrder), [0, 1]);
+    const targetAbstracts = await store.listDocumentAbstracts(target.id);
+    assert.equal(targetAbstracts.length, 2);
+
+    // Terminal target job must reject import and insert zero rows
+    const canceledTarget = await store.createJob({ subjectTract: 'Canceled', contextNotes: '', totalDocuments: 1 });
+    await store.cancelJob(canceledTarget.id, 'User canceled');
+    await assert.rejects(
+      () => store.importContinuationAbstracts(canceledTarget.id, source.id),
+      err => err instanceof JobApiError && err.statusCode === 409,
+    );
+    assert.equal((await store.listChunks(canceledTarget.id)).length, 0);
+  } finally {
     await db.close();
   }
 });

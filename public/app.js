@@ -3153,7 +3153,9 @@ async function submitJobFollowup(job, result, questionOverride) {
         const list = jobFollowupHistoryByJob.get(job.id) || [];
         list.push({ question: q, answer, opinionHash: rdHash(result.finalTitleOpinion) });
         setBoundedMap(jobFollowupHistoryByJob, job.id, list);
-        setBoundedMap(jobFollowupPendingByJob, job.id, (jobFollowupPendingByJob.get(job.id) || []).filter(p => p !== entry));
+        const remainingPending = (jobFollowupPendingByJob.get(job.id) || []).filter(p => p !== entry);
+        if (remainingPending.length) setBoundedMap(jobFollowupPendingByJob, job.id, remainingPending);
+        else jobFollowupPendingByJob.delete(job.id);
       }
     }
   } catch (err) {

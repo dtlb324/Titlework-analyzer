@@ -97,7 +97,7 @@ export function validateLockfileParity(rootDir = ROOT_DIR) {
     return { valid: false, error: `package-lock.json version (${lock.version}) does not match package.json (${pkg.version}).` };
   }
   const rootPkgVersion = lock.packages?.['']?.version;
-  if (rootPkgVersion && rootPkgVersion !== pkg.version) {
+  if (lock.packages?.[''] && rootPkgVersion !== pkg.version) {
     return { valid: false, error: `package-lock.json packages[""].version (${rootPkgVersion}) does not match package.json (${pkg.version}).` };
   }
   return { valid: true, version: pkg.version };

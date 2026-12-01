@@ -2320,36 +2320,18 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
       if (!completed.length) {
         return { imported: 0, sourceJobId, targetJobId };
       }
-      const maxOrderRows = await sql`
-        SELECT COALESCE(MAX(chunk_order), -1)::integer AS max_order
-        FROM document_chunks
-        WHERE job_id = ${targetJobId}
-      `;
-      let orderOffset = (Number(maxOrderRows?.[0]?.max_order) ?? -1) + 1;
-
-      const sourceDocumentKeys = [...new Set(
-        completed.map(row => `continuation:${sourceJobId}:${row.documentId || row.chunkId}`)
-      )];
-      const existingDocRows = await sql`
-        SELECT id, fingerprint FROM job_documents
-        WHERE job_id = ${targetJobId}
-          AND fingerprint = ANY(${sourceDocumentKeys}::text[])
-      `;
-      const documentIdsBySource = new Map();
-      for (const existing of existingDocRows) {
-        if (existing?.fingerprint && !documentIdsBySource.has(existing.fingerprint)) {
-          documentIdsBySource.set(existing.fingerprint, existing.id);
-        }
-      }
-
+      const seenDocKeys = new Set();
       const docsToInsert = [];
+      const seenChunkKeys = new Set();
+      const chunksToInsert = [];
+      const abstractsToInsert = [];
+
       for (const row of completed) {
         const sourceDocumentKey = `continuation:${sourceJobId}:${row.documentId || row.chunkId}`;
-        if (!documentIdsBySource.has(sourceDocumentKey)) {
-          const docId = `doc_${randomUUID()}`;
-          documentIdsBySource.set(sourceDocumentKey, docId);
+        if (!seenDocKeys.has(sourceDocumentKey)) {
+          seenDocKeys.add(sourceDocumentKey);
           docsToInsert.push({
-            id: docId,
+            id: `doc_${randomUUID()}`,
             original_filename: row.sourceFilename || row.originalFilename || row.chunkId,
             media_type: 'application/pdf',
             size_bytes: 0,
@@ -2361,40 +2343,18 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
             upload_status: 'uploaded',
           });
         }
-      }
-
-      const importFingerprints = [...new Set(
-        completed.map(row => `continuation:${sourceJobId}:${row.chunkId}`)
-      )];
-      const existingChunkRows = await sql`
-        SELECT document_id, fingerprint FROM document_chunks
-        WHERE job_id = ${targetJobId}
-          AND fingerprint = ANY(${importFingerprints}::text[])
-      `;
-      const existingChunkKeys = new Set(
-        existingChunkRows.map(row => `${row.document_id}::${row.fingerprint}`)
-      );
-
-      const chunksToInsert = [];
-      const abstractsToInsert = [];
-      const touchedDocumentIds = new Set();
-      let imported = 0;
-
-      for (const row of completed) {
-        const sourceDocumentKey = `continuation:${sourceJobId}:${row.documentId || row.chunkId}`;
-        const documentId = documentIdsBySource.get(sourceDocumentKey);
         const importFingerprint = `continuation:${sourceJobId}:${row.chunkId}`;
-        const dedupKey = `${documentId}::${importFingerprint}`;
-        if (existingChunkKeys.has(dedupKey)) continue;
-        existingChunkKeys.add(dedupKey);
+        const dedupKey = `${sourceDocumentKey}::${importFingerprint}`;
+        if (seenChunkKeys.has(dedupKey)) continue;
+        seenChunkKeys.add(dedupKey);
 
         const chunkId = `chk_${randomUUID()}`;
         const chunkFilename = row.originalFilename || row.sourceFilename || row.chunkId;
         const blobKey = buildChunkBlobKey(targetJobId, chunkId, chunkFilename);
         chunksToInsert.push({
+          seq: chunksToInsert.length,
           id: chunkId,
-          document_id: documentId,
-          chunk_order: orderOffset,
+          source_doc_fingerprint: sourceDocumentKey,
           original_filename: chunkFilename,
           blob_key: blobKey,
           blob_url: row.blobUrl || null,
@@ -2406,7 +2366,6 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
         });
         abstractsToInsert.push({
           id: `abs_${randomUUID()}`,
-          document_id: documentId,
           chunk_id: chunkId,
           abstract_text: row.abstractText,
           model_used: row.modelUsed || null,
@@ -2416,93 +2375,158 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
           output_tokens: row.outputTokens ?? null,
           attempt_count: row.attemptCount || 1,
         });
-        orderOffset += 1;
-        imported += 1;
-        touchedDocumentIds.add(documentId);
       }
 
-      const buildWriteQueries = q => {
-        const queries = [];
-        if (docsToInsert.length) {
-          queries.push(q`
-            INSERT INTO job_documents (
-              id, job_id, original_filename, media_type, size_bytes,
-              page_start, page_end, split_from, fingerprint, checksum_sha256, upload_status
-            )
-            SELECT
-              d.id, ${targetJobId}, d.original_filename, d.media_type, d.size_bytes,
-              d.page_start, d.page_end, d.split_from, d.fingerprint, d.checksum_sha256, d.upload_status
-            FROM jsonb_to_recordset(${JSON.stringify(docsToInsert)}::jsonb) AS d(
-              id text, original_filename text, media_type text, size_bytes integer,
-              page_start integer, page_end integer, split_from text,
-              fingerprint text, checksum_sha256 text, upload_status text
-            )
-          `);
-          queries.push(q`
-            UPDATE analysis_jobs
-            SET status = 'uploading', current_phase = 'Uploading document chunks', updated_at = now()
+      const sourceDocumentKeys = [...seenDocKeys];
+
+      const buildWriteQueries = q => [
+        q`
+          SELECT id, status
+          FROM analysis_jobs
+          WHERE id = ${targetJobId}
+          FOR UPDATE
+        `,
+        q`
+          INSERT INTO job_documents (
+            id, job_id, original_filename, media_type, size_bytes,
+            page_start, page_end, split_from, fingerprint, checksum_sha256, upload_status
+          )
+          SELECT
+            d.id, ${targetJobId}, d.original_filename, d.media_type, d.size_bytes,
+            d.page_start, d.page_end, d.split_from, d.fingerprint, d.checksum_sha256, d.upload_status
+          FROM jsonb_to_recordset(${JSON.stringify(docsToInsert)}::jsonb) AS d(
+            id text, original_filename text, media_type text, size_bytes integer,
+            page_start integer, page_end integer, split_from text,
+            fingerprint text, checksum_sha256 text, upload_status text
+          )
+          WHERE EXISTS (
+            SELECT 1 FROM analysis_jobs
             WHERE id = ${targetJobId}
-              AND status = 'created'
-          `);
-        }
-        if (chunksToInsert.length) {
-          queries.push(q`
-            INSERT INTO document_chunks (
-              id, job_id, document_id, chunk_order, original_filename, blob_key,
-              blob_url, media_type, size_bytes, page_start, page_end, split_from,
-              fingerprint, checksum_sha256, upload_status, abstraction_status,
-              abstraction_completed_at, model_used
-            )
+              AND status NOT IN ('complete', 'partial_failed', 'failed', 'canceled')
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM job_documents jd
+            WHERE jd.job_id = ${targetJobId}
+              AND jd.fingerprint = d.fingerprint
+          )
+        `,
+        q`
+          UPDATE analysis_jobs
+          SET status = 'uploading', current_phase = 'Uploading document chunks', updated_at = now()
+          WHERE id = ${targetJobId}
+            AND status = 'created'
+            AND EXISTS (SELECT 1 FROM job_documents WHERE job_id = ${targetJobId})
+        `,
+        q`
+          WITH resolved_docs AS (
+            SELECT DISTINCT ON (fingerprint) id, fingerprint
+            FROM job_documents
+            WHERE job_id = ${targetJobId}
+              AND fingerprint = ANY(${sourceDocumentKeys}::text[])
+            ORDER BY fingerprint, created_at ASC, id ASC
+          ),
+          base_order AS (
+            SELECT COALESCE(MAX(chunk_order), -1)::integer AS max_order
+            FROM document_chunks
+            WHERE job_id = ${targetJobId}
+          ),
+          candidates AS (
             SELECT
-              c.id, ${targetJobId}, c.document_id, c.chunk_order, c.original_filename, c.blob_key,
-              c.blob_url, 'application/pdf', 0, c.page_start, c.page_end, c.split_from,
-              c.fingerprint, NULL, 'uploaded', 'completed', now(), c.model_used
+              c.seq, c.id, rd.id AS document_id, c.original_filename, c.blob_key, c.blob_url,
+              c.page_start, c.page_end, c.split_from, c.fingerprint, c.model_used
             FROM jsonb_to_recordset(${JSON.stringify(chunksToInsert)}::jsonb) AS c(
-              id text, document_id text, chunk_order integer, original_filename text,
+              seq integer, id text, source_doc_fingerprint text, original_filename text,
               blob_key text, blob_url text, page_start integer, page_end integer,
               split_from text, fingerprint text, model_used text
             )
-          `);
-          queries.push(q`
-            INSERT INTO document_abstracts (
-              id, job_id, document_id, chunk_id, abstract_text, model_used,
-              payload_bytes, latency_ms, input_tokens, output_tokens,
-              status, attempt_count, error_type, error_message
+            JOIN resolved_docs rd ON rd.fingerprint = c.source_doc_fingerprint
+            WHERE EXISTS (
+              SELECT 1 FROM analysis_jobs
+              WHERE id = ${targetJobId}
+                AND status NOT IN ('complete', 'partial_failed', 'failed', 'canceled')
             )
-            SELECT
-              a.id, ${targetJobId}, a.document_id, a.chunk_id, a.abstract_text, a.model_used,
-              a.payload_bytes, a.latency_ms, a.input_tokens, a.output_tokens,
-              'completed', a.attempt_count, NULL, NULL
-            FROM jsonb_to_recordset(${JSON.stringify(abstractsToInsert)}::jsonb) AS a(
-              id text, document_id text, chunk_id text, abstract_text text, model_used text,
-              payload_bytes integer, latency_ms integer, input_tokens integer, output_tokens integer,
-              attempt_count integer
+            AND NOT EXISTS (
+              SELECT 1 FROM document_chunks dc
+              WHERE dc.job_id = ${targetJobId}
+                AND dc.document_id = rd.id
+                AND dc.fingerprint = c.fingerprint
             )
-            ON CONFLICT (chunk_id) DO UPDATE
-            SET
-              abstract_text = EXCLUDED.abstract_text,
-              model_used = EXCLUDED.model_used,
-              status = 'completed',
-              updated_at = now()
-          `);
-        }
-        return queries;
-      };
+          )
+          INSERT INTO document_chunks (
+            id, job_id, document_id, chunk_order, original_filename, blob_key,
+            blob_url, media_type, size_bytes, page_start, page_end, split_from,
+            fingerprint, checksum_sha256, upload_status, abstraction_status,
+            abstraction_completed_at, model_used
+          )
+          SELECT
+            cand.id, ${targetJobId}, cand.document_id,
+            (SELECT max_order FROM base_order) + (ROW_NUMBER() OVER (ORDER BY cand.seq))::integer,
+            cand.original_filename, cand.blob_key, cand.blob_url, 'application/pdf', 0,
+            cand.page_start, cand.page_end, cand.split_from,
+            cand.fingerprint, NULL, 'uploaded', 'completed', now(), cand.model_used
+          FROM candidates cand
+          RETURNING id, document_id, chunk_order
+        `,
+        q`
+          INSERT INTO document_abstracts (
+            id, job_id, document_id, chunk_id, abstract_text, model_used,
+            payload_bytes, latency_ms, input_tokens, output_tokens,
+            status, attempt_count, error_type, error_message
+          )
+          SELECT
+            a.id, ${targetJobId}, dc.document_id, a.chunk_id, a.abstract_text, a.model_used,
+            a.payload_bytes, a.latency_ms, a.input_tokens, a.output_tokens,
+            'completed', a.attempt_count, NULL, NULL
+          FROM jsonb_to_recordset(${JSON.stringify(abstractsToInsert)}::jsonb) AS a(
+            id text, chunk_id text, abstract_text text, model_used text,
+            payload_bytes integer, latency_ms integer, input_tokens integer, output_tokens integer,
+            attempt_count integer
+          )
+          JOIN document_chunks dc ON dc.id = a.chunk_id AND dc.job_id = ${targetJobId}
+          ON CONFLICT (chunk_id) DO UPDATE
+          SET
+            abstract_text = EXCLUDED.abstract_text,
+            model_used = EXCLUDED.model_used,
+            status = 'completed',
+            updated_at = now()
+        `,
+        q`
+          SELECT COALESCE(MAX(chunk_order), -1)::integer AS max_order
+          FROM document_chunks
+          WHERE job_id = ${targetJobId}
+        `,
+      ];
 
-      if (docsToInsert.length || chunksToInsert.length) {
-        if (typeof sql.transaction === 'function') {
-          await sql.transaction(buildWriteQueries);
-        } else {
-          for (const stmt of buildWriteQueries(sql)) {
-            await stmt;
-          }
+      let results;
+      if (typeof sql.transaction === 'function') {
+        results = await sql.transaction(buildWriteQueries);
+      } else {
+        results = [];
+        for (const stmt of buildWriteQueries(sql)) {
+          results.push(await stmt);
         }
       }
-      if (touchedDocumentIds.size) {
-        await refreshDocumentCountsBatch(targetJobId, [...touchedDocumentIds]);
+
+      const lockedJob = results[0]?.[0];
+      if (!lockedJob) {
+        throw new JobApiError('Target job not found.', 404);
       }
-      await refreshUploadCounts(targetJobId);
-      return { imported, sourceJobId, targetJobId, nextChunkOrder: orderOffset };
+      if (TERMINAL_STATUSES.has(lockedJob.status)) {
+        throw new JobApiError('Cannot import continuation abstracts into a terminal job.', 409);
+      }
+
+      const insertedChunks = results[3] || [];
+      const imported = insertedChunks.length;
+      const touchedDocumentIds = [...new Set(insertedChunks.map(row => row.document_id).filter(Boolean))];
+      const nextChunkOrder = Number(results[5]?.[0]?.max_order ?? -1) + 1;
+
+      if (touchedDocumentIds.length) {
+        await refreshDocumentCountsBatch(targetJobId, touchedDocumentIds);
+      }
+      if (imported > 0) {
+        await refreshUploadCounts(targetJobId);
+      }
+      return { imported, sourceJobId, targetJobId, nextChunkOrder };
     },
 
     async finalizeUploads(jobId) {

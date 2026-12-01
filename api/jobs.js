@@ -1,3 +1,4 @@
+import { redactSecrets } from './_lib/config-utils.js';
 import {
   publicRequestId,
   enforceJobRateLimit,
@@ -42,7 +43,7 @@ export default async function handler(req, res) {
     console.error(JSON.stringify({
       event: 'job_create_error',
       requestId,
-      reason: err?.message || String(err),
+      reason: redactSecrets(err),
     }));
     return res.status(500).json({ error: 'Could not create job metadata.', requestId });
   }

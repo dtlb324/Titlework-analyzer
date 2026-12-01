@@ -1,3 +1,4 @@
+import { redactSecrets } from '../_lib/config-utils.js';
 import {
   publicRequestId,
   enforceJobRateLimit,
@@ -94,7 +95,7 @@ export default async function handler(req, res) {
     console.error(JSON.stringify({
       event: 'gcs_upload_sign_error',
       requestId,
-      reason: err?.message || String(err),
+      reason: redactSecrets(err),
     }));
     return res.status(err?.statusCode || 400).json({ error: 'Could not prepare durable upload.', requestId });
   }
