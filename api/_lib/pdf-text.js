@@ -1,9 +1,5 @@
 
-function clampInt(raw, fallback, min, max) {
-  const value = Number(raw);
-  if (!Number.isFinite(value)) return fallback;
-  return Math.max(min, Math.min(max, Math.floor(value)));
-}
+import { clampInt, clampNumber } from './config-utils.js';
 
 export function getPdfTextConfig() {
   const strict = process.env.ABSTRACTION_PDF_TEXT_STRICT !== 'false';
@@ -48,12 +44,6 @@ export function getPdfTextConfig() {
     ),
     maxExtractedChars: clampInt(process.env.ABSTRACTION_PDF_TEXT_MAX_CHARS, 500_000, 10_000, 2_000_000),
   };
-}
-
-function clampNumber(raw, fallback, min, max) {
-  const value = Number(raw);
-  if (!Number.isFinite(value)) return fallback;
-  return Math.max(min, Math.min(max, value));
 }
 
 function normalizeBytes(payload) {

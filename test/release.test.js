@@ -219,6 +219,7 @@ test('verifyRelease checks Cloud Run parity, env configuration, and API health',
                 { name: 'GEMINI_API_KEY', valueFrom: { secretKeyRef: { name: 'gemini' } } },
                 { name: 'ANTHROPIC_API_KEY', valueFrom: { secretKeyRef: { name: 'anthropic' } } },
                 { name: 'APP_PASSWORD', valueFrom: { secretKeyRef: { name: 'app-password' } } },
+                { name: 'INTERNAL_DRAIN_TOKEN', valueFrom: { secretKeyRef: { name: 'drain-token' } } },
               ],
             }],
           },
@@ -238,6 +239,7 @@ test('verifyRelease checks Cloud Run parity, env configuration, and API health',
                 { name: 'GEMINI_API_KEY', valueFrom: { secretKeyRef: { name: 'gemini' } } },
                 { name: 'ANTHROPIC_API_KEY', valueFrom: { secretKeyRef: { name: 'anthropic' } } },
                 { name: 'APP_PASSWORD', valueFrom: { secretKeyRef: { name: 'app-password' } } },
+                { name: 'INTERNAL_DRAIN_TOKEN', valueFrom: { secretKeyRef: { name: 'drain-token' } } },
               ],
             }],
           },
@@ -389,11 +391,17 @@ function workflowNodeVersion(workflow, label) {
 
 function dockerfileNodeVersion(dockerfile) {
   const froms = dockerfile.split('\n').map(line => line.trim()).filter(line => line.startsWith('FROM '));
-  assert(froms.length === 1, `Expected one FROM in Dockerfile, found ${froms.length}`);
-  const ref = froms[0].slice('FROM '.length).split(/\s+/)[0].split('@')[0];
-  const match = ref.match(/^node:([^-]+)-.+$/);
-  assert(match, `Expected Dockerfile FROM node:<version>-..., got ${froms[0]}`);
-  return match[1];
+  assert(froms.length >= 1, `Expected at least one FROM in Dockerfile, found ${froms.length}`);
+  const versions = froms.map(line => {
+    const ref = line.slice('FROM '.length).split(/\s+/)[0].split('@')[0];
+    const match = ref.match(/^node:([^-]+)-.+$/);
+    assert(match, `Expected Dockerfile FROM node:<version>-..., got ${line}`);
+    return match[1];
+  });
+  for (const v of versions) {
+    assert(v === versions[0], `Expected all Dockerfile stages to use Node ${versions[0]}, got ${v}`);
+  }
+  return versions[0];
 }
 
 function versionMajor(version) {

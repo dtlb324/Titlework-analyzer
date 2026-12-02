@@ -1,4 +1,5 @@
 
+import { clampInt } from './config-utils.js';
 import { callLeaseMs, chunkLeaseLostError, isChunkLeaseLostError, renewChunkLeases } from './abstraction-lease.js';
 import {
   ABSTRACTION_PROMPT,
@@ -6,6 +7,7 @@ import {
   addUsage,
   buildAbstractMessagesForChunks,
   buildEscalationQualityContext,
+  claimChunkWithLease,
   classifyAbstractionError,
   computeRetryBackoff,
   estimateAbstractPayloadBytes,
@@ -14,6 +16,9 @@ import {
   extractRetryAfterMs,
   getAbstractionConfig,
   isAbstractionEscalationEnabled,
+  isCsvChunk,
+  isImageChunk,
+  isPdfChunk,
   parseBatchAbstracts,
   persistCompletedAbstract,
   processChunkAbstraction,
@@ -35,26 +40,9 @@ const MAX_PAYLOAD_BYTES = REQUEST_ENVELOPE_SAFE_BYTES - 350_000;
 const MAX_DOCS_PER_BATCH = clampInt(process.env.ABSTRACTION_BATCH_MAX_DOCS, 6, 1, 48);
 const LARGE_CHUNK_BYTES = clampInt(process.env.ABSTRACTION_BATCH_LARGE_BYTES, 2_000_000, 100_000, 8_000_000);
 const MAX_BATCH_PAGE_SPAN = clampInt(process.env.ABSTRACTION_BATCH_MAX_PAGE_SPAN, 32, 4, 120);
-function clampInt(raw, fallback, min, max) {
-  const value = Number(raw);
-  if (!Number.isFinite(value)) return fallback;
-  return Math.max(min, Math.min(max, Math.floor(value)));
-}
 
 export function isAbstractionBatchingEnabled() {
   return process.env.ABSTRACTION_BATCH_ENABLED !== 'false';
-}
-
-function isImageChunk(chunk) {
-  return Boolean(chunk?.renderedImages) || /^image\/[-+.a-z0-9]+$/i.test(chunk?.mediaType || '');
-}
-
-function isPdfChunk(chunk) {
-  return !chunk?.renderedImages && (chunk?.mediaType === 'application/pdf' || /\.pdf$/i.test(chunk?.originalFilename || ''));
-}
-
-function isCsvChunk(chunk) {
-  return !chunk?.renderedImages && (chunk?.mediaType === 'text/csv' || /\.csv$/i.test(chunk?.originalFilename || ''));
 }
 
 function isTextBatchableItem(item) {
@@ -67,7 +55,7 @@ export function estimateChunkPayloadBytes(chunk, payloadBytes = null, delivery =
 }
 
 export function chunkRequiresSoloBatch(chunk, estimatedPayload = null) {
-  if (isImageChunk(chunk)) return true;
+  if (chunk?.renderedImages || isImageChunk(chunk)) return true;
   if (isPdfChunk(chunk)) {
     const largePdfSoloBytes = clampInt(process.env.GEMINI_FILE_API_MIN_BYTES, 1_500_000, 250_000, 10_000_000);
     if (Number.isFinite(Number(chunk?.sizeBytes)) && Number(chunk.sizeBytes) >= largePdfSoloBytes) {
@@ -128,16 +116,6 @@ export function planAbstractionWork(chunks) {
   }
 
   return { batches, singles };
-}
-
-async function claimChunkWithLease(store, chunk, workerId, leaseMs, maxAttempts) {
-  if (store.claimChunkForAbstraction) {
-    return await store.claimChunkForAbstraction(chunk.jobId, chunk.id, { workerId, leaseMs, maxAttempts });
-  }
-  if (store.markChunkAbstractionProcessing) {
-    return await store.markChunkAbstractionProcessing(chunk.jobId, chunk.id);
-  }
-  return chunk;
 }
 
 async function completeReusedAbstract(store, chunk, workerId, reuse, sequenceIndex, startedAt) {

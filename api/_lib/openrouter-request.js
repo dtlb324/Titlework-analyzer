@@ -1,4 +1,6 @@
 
+import { createTimeoutSignal } from './config-utils.js';
+
 const OPENROUTER_BASE_URL = 'https://openrouter.ai/api/v1';
 
 function openRouterApiKey() {
@@ -221,15 +223,6 @@ export function openRouterErrorText(error) {
   return typeof code === 'string' || typeof code === 'number' ? `OpenRouter error ${code}` : '';
 }
 
-function createDefaultTimeoutSignal(ms) {
-  if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
-    return { signal: AbortSignal.timeout(ms), cleanup() {} };
-  }
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), ms);
-  return { signal: controller.signal, cleanup: () => clearTimeout(timeout) };
-}
-
 /** POST one non-streaming chat completion and return OpenRouter's parsed JSON (usage, cost and routed model intact). */
 export async function postOpenRouterChat(request, options = {}) {
   const keyError = openRouterApiKeyError();
@@ -254,7 +247,7 @@ export async function postOpenRouterChat(request, options = {}) {
   const timeoutMs = Number(options.timeoutMs) || 240_000;
   const timeout = options.createTimeoutSignal
     ? options.createTimeoutSignal(timeoutMs)
-    : createDefaultTimeoutSignal(timeoutMs);
+    : createTimeoutSignal(timeoutMs);
 
   try {
     const response = await fetch(url, {

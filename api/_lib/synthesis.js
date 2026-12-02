@@ -1,5 +1,6 @@
 
 import { createHash } from 'crypto';
+import { clampInt, createTimeoutSignal } from './config-utils.js';
 import { invokeModel, isAnthropicModel, isGeminiModel, geminiApiKeyError, modelApiKeyError, shouldUseOpenRouter, sanitizeModelClientError } from './model-client.js';
 import { buildMergeUserMessageContent } from './anthropic-request.js';
 import { runWithConcurrency } from './concurrency.js';
@@ -14,7 +15,6 @@ export function resolveFinalSynthesisModel() {
   return configured || DEFAULT_FINAL_SYNTHESIS_MODEL;
 }
 
-const DEFAULT_SYNTHESIS_MODEL = resolveFinalSynthesisModel();
 const DEFAULT_PARTIAL_SYNTHESIS_MODEL_ID = 'gemini-3.1-flash-lite';
 const REMOVED_PARTIAL_SYNTHESIS_MODELS = new Set([
   'claude-haiku-4-5',
@@ -33,7 +33,6 @@ export function resolvePartialSynthesisModel() {
   return configured;
 }
 
-const DEFAULT_PARTIAL_SYNTHESIS_MODEL = resolvePartialSynthesisModel();
 function defaultSynthesisBatchLimit() {
   const workflowBatch = clampInt(process.env.WORKFLOW_BATCH_LIMIT, 12, 1, 64);
   return clampInt(process.env.SYNTHESIS_BATCH_LIMIT, Math.min(4, workflowBatch), 1, 16);
@@ -66,12 +65,6 @@ const DEFAULT_COMPACTION_MIN_SEGMENTS = 6;
 const DEFAULT_COMPACTION_MIN_MERGE_TOKENS = 40_000;
 const MIN_FINAL_OPINION_CHARS = 500;
 const MIN_SEGMENT_SUMMARY_CHARS = 200;
-
-function clampInt(raw, fallback, min, max) {
-  const value = Number(raw);
-  if (!Number.isFinite(value)) return fallback;
-  return Math.max(min, Math.min(max, Math.floor(value)));
-}
 
 export function summarizeSynthesisWarningFlags(warnings = []) {
   const text = (warnings || []).map(w => String(w)).join('\n');
@@ -308,21 +301,26 @@ Rules:
 export const FOLLOWUP_PROMPT = SYNTHESIS_PROMPT;
 
 export function getSynthesisConfig(overrides = {}) {
+  const upstreamTimeoutMs = clampInt(process.env.SYNTHESIS_UPSTREAM_TIMEOUT_MS || process.env.CLOUD_RUN_UPSTREAM_TIMEOUT_MS, DEFAULT_UPSTREAM_TIMEOUT_MS, 10_000, 300_000);
+  const requestEnvelopeSafeBytes = clampInt(process.env.REQUEST_ENVELOPE_SAFE_BYTES, DEFAULT_REQUEST_ENVELOPE_SAFE_BYTES, 100_000, 20_000_000);
+  const requestOverheadBytes = clampInt(process.env.REQUEST_OVERHEAD_BYTES, DEFAULT_REQUEST_OVERHEAD_BYTES, 0, 1_000_000);
+  const concurrency = clampInt(process.env.SYNTHESIS_CONCURRENCY || process.env.WORKFLOW_CONCURRENCY, DEFAULT_SYNTHESIS_CONCURRENCY, 1, 16);
+  const mergeConcurrency = clampInt(process.env.SYNTHESIS_MERGE_CONCURRENCY || process.env.WORKFLOW_CONCURRENCY, DEFAULT_MERGE_CONCURRENCY, 1, 8);
   return {
-    model: overrides.model || DEFAULT_SYNTHESIS_MODEL,
-    maxTokens: overrides.maxTokens || DEFAULT_SYNTHESIS_MAX_TOKENS,
-    chunkSize: overrides.chunkSize || DEFAULT_SYNTHESIS_CHUNK_SIZE,
-    partialModel: overrides.partialModel || DEFAULT_PARTIAL_SYNTHESIS_MODEL,
-    partialMaxTokens: overrides.partialMaxTokens || DEFAULT_PARTIAL_MAX_TOKENS,
-    requestEnvelopeSafeBytes: overrides.requestEnvelopeSafeBytes || DEFAULT_REQUEST_ENVELOPE_SAFE_BYTES,
-    requestOverheadBytes: overrides.requestOverheadBytes || DEFAULT_REQUEST_OVERHEAD_BYTES,
-    maxAttempts: overrides.maxAttempts || DEFAULT_MAX_ATTEMPTS,
+    model: overrides.model || resolveFinalSynthesisModel(),
+    maxTokens: overrides.maxTokens || clampInt(process.env.SYNTHESIS_MAX_TOKENS, DEFAULT_SYNTHESIS_MAX_TOKENS, 256, 32000),
+    chunkSize: overrides.chunkSize || clampInt(process.env.SYNTHESIS_CHUNK_SIZE, DEFAULT_SYNTHESIS_CHUNK_SIZE, 1, 250),
+    partialModel: overrides.partialModel || resolvePartialSynthesisModel(),
+    partialMaxTokens: overrides.partialMaxTokens || clampInt(process.env.SYNTHESIS_PARTIAL_MAX_TOKENS, DEFAULT_PARTIAL_MAX_TOKENS, 512, 32000),
+    requestEnvelopeSafeBytes: overrides.requestEnvelopeSafeBytes || requestEnvelopeSafeBytes,
+    requestOverheadBytes: overrides.requestOverheadBytes || requestOverheadBytes,
+    maxAttempts: overrides.maxAttempts || clampInt(process.env.SYNTHESIS_MAX_ATTEMPTS, DEFAULT_MAX_ATTEMPTS, 1, 10),
     followupHistoryTurns: overrides.followupHistoryTurns !== undefined && Number.isFinite(Number(overrides.followupHistoryTurns))
       ? Math.max(0, Math.floor(Number(overrides.followupHistoryTurns)))
-      : DEFAULT_FOLLOWUP_HISTORY_TURNS,
-    upstreamTimeoutMs: overrides.upstreamTimeoutMs || DEFAULT_UPSTREAM_TIMEOUT_MS,
-    concurrency: overrides.concurrency || DEFAULT_SYNTHESIS_CONCURRENCY,
-    mergeConcurrency: overrides.mergeConcurrency || DEFAULT_MERGE_CONCURRENCY,
+      : clampInt(process.env.SYNTHESIS_FOLLOWUP_HISTORY_TURNS, DEFAULT_FOLLOWUP_HISTORY_TURNS, 0, 20),
+    upstreamTimeoutMs: overrides.upstreamTimeoutMs || upstreamTimeoutMs,
+    concurrency: overrides.concurrency || concurrency,
+    mergeConcurrency: overrides.mergeConcurrency || mergeConcurrency,
   };
 }
 
@@ -459,22 +457,30 @@ export function buildSynthesisChunks(abstracts, tract, ctx, preamble, systemProm
       : effectiveSynthesisChunkSize(abstracts.length, configOverrides),
   };
   const estimateModel = systemPrompt === SYNTHESIS_PROMPT ? config.model : config.partialModel;
+  const effectivePrompt = systemPrompt || SYNTHESIS_PROMPT;
+  const baseInput = buildAbstractInput([], tract, ctx, preamble);
+  const baseRequestBytes = estimateRequestBytes(
+    estimateModel,
+    config.maxTokens,
+    effectivePrompt,
+    [{ role: 'user', content: baseInput }],
+  );
   const chunks = [];
   let current = [];
+  let currentBytes = baseRequestBytes;
   for (const abstract of abstracts) {
-    const candidate = [...current, abstract];
-    const candidateInput = buildAbstractInput(candidate, tract, ctx, preamble);
-    const candidateBytes = estimateRequestBytes(
-      estimateModel,
-      config.maxTokens,
-      systemPrompt || SYNTHESIS_PROMPT,
-      [{ role: 'user', content: candidateInput }],
-    );
+    const nextPos = current.length + 1;
+    const entryText = `### Document ${nextPos}: ${abstract.filename}\n\n${abstract.abstract}\n\n---\n\n`;
+    const entryBytes = utf8ByteLength(JSON.stringify(entryText)) - 2;
+    const candidateBytes = currentBytes + entryBytes;
     if (current.length && (current.length >= config.chunkSize || candidateBytes > config.requestEnvelopeSafeBytes)) {
       chunks.push(current);
       current = [abstract];
+      const firstEntry = `### Document 1: ${abstract.filename}\n\n${abstract.abstract}\n\n---\n\n`;
+      currentBytes = baseRequestBytes + utf8ByteLength(JSON.stringify(firstEntry)) - 2;
     } else {
-      current = candidate;
+      current.push(abstract);
+      currentBytes = candidateBytes;
     }
   }
   if (current.length) chunks.push(current);
@@ -505,27 +511,18 @@ function computeAbstractDigest(item) {
 
 export function planSynthesisSegments(abstracts, tract, contextNotes, configOverrides = {}) {
   const preamble = `Below are ${abstracts.length} document abstracts. Synthesize into a complete title opinion.`;
-  let chunkLists = buildSynthesisChunks(
+  const baseConfig = getSynthesisConfig(configOverrides);
+  const forceMultiSegment = shouldForceMultiSegmentPlanning(abstracts.length);
+  // Uses forceChunkSize = baseConfig.chunkSize: jobs with abstracts.length <= chunkSize stay single-pass
+  // (one Sonnet call), while jobs with abstracts.length > chunkSize split into multi-segment partial synthesis.
+  const chunkLists = buildSynthesisChunks(
     abstracts,
     tract,
     contextNotes,
     preamble,
     SYNTHESIS_PROMPT,
-    configOverrides,
+    forceMultiSegment ? { ...configOverrides, forceChunkSize: baseConfig.chunkSize } : configOverrides,
   );
-  if (shouldForceMultiSegmentPlanning(abstracts.length)) {
-    const baseConfig = getSynthesisConfig(configOverrides);
-    // Uses forceChunkSize = baseConfig.chunkSize: jobs with abstracts.length <= chunkSize stay single-pass
-    // (one Sonnet call), while jobs with abstracts.length > chunkSize split into multi-segment partial synthesis.
-    chunkLists = buildSynthesisChunks(
-      abstracts,
-      tract,
-      contextNotes,
-      preamble,
-      SYNTHESIS_PROMPT,
-      { ...configOverrides, forceChunkSize: baseConfig.chunkSize },
-    );
-  }
   let cursor = 0;
   const segments = chunkLists.map((chunk, index) => {
     const start = cursor;
@@ -537,9 +534,8 @@ export function planSynthesisSegments(abstracts, tract, contextNotes, configOver
       contextNotes,
       `Below are document abstracts ${start + 1}-${end + 1} of ${abstracts.length}. Produce a partial chain-of-title segment.`,
     );
-    const config = getSynthesisConfig(configOverrides);
-    const segmentModel = chunkLists.length === 1 ? config.model : config.partialModel;
-    const segmentMaxTokens = chunkLists.length === 1 ? config.maxTokens : config.partialMaxTokens;
+    const segmentModel = chunkLists.length === 1 ? baseConfig.model : baseConfig.partialModel;
+    const segmentMaxTokens = chunkLists.length === 1 ? baseConfig.maxTokens : baseConfig.partialMaxTokens;
     const segmentPrompt = chunkLists.length === 1 ? SYNTHESIS_PROMPT : PARTIAL_SYNTHESIS_PROMPT;
     const estimatedBytes = estimateRequestBytes(
       segmentModel,
@@ -557,15 +553,6 @@ export function planSynthesisSegments(abstracts, tract, contextNotes, configOver
     };
   });
   return { segments, totalSegments: segments.length };
-}
-
-function createTimeoutSignal(ms) {
-  if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
-    return { signal: AbortSignal.timeout(ms), cleanup() {} };
-  }
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), ms);
-  return { signal: controller.signal, cleanup: () => clearTimeout(timeout) };
 }
 
 function classifyError(err) {
@@ -2130,12 +2117,14 @@ export async function answerFollowupQuestion(jobId, question, options = {}) {
     const wrapped = new Error(sanitizeErrorMessage(err));
     wrapped.statusCode = err?.statusCode || err?.status || 502;
     wrapped.errorType = classifyError(err);
+    wrapped.expose = true;
     throw wrapped;
   }
   if (response.stopReason === 'max_tokens') {
     const err = new Error('Model output was truncated at the token limit (max_tokens).');
     err.code = 'output_truncated';
     err.statusCode = 502;
+    err.expose = true;
     throw err;
   }
   const usage = extractUsage(response.usage);

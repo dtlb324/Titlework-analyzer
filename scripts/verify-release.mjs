@@ -70,21 +70,37 @@ function envEntryIsConfigured(entry) {
   return typeof entry.value === 'string' && entry.value.trim().length > 0;
 }
 
-export function validateRequiredEnv(service) {
+export function validateRequiredEnv(service, { role = 'api' } = {}) {
   const envEntries = firstContainer(service).env || [];
   const providerEntry = envEntries.find(entry => entry?.name === 'MODEL_PROVIDER');
   const usesOpenRouter = typeof providerEntry?.value === 'string'
     && providerEntry.value.trim().toLowerCase() === 'openrouter';
-  const groups = usesOpenRouter
+  let groups = usesOpenRouter
     ? [
         ...REQUIRED_ENV_GROUPS.filter(group => group.label !== 'Gemini API key' && group.label !== 'Anthropic API key'),
         { label: 'OpenRouter API key', names: ['OPENROUTER_API_KEY'] },
       ]
     : REQUIRED_ENV_GROUPS;
+  if (role === 'worker') {
+    groups = [...groups, { label: 'internal drain token', names: ['INTERNAL_DRAIN_TOKEN'] }];
+  }
   const missing = groups
     .filter(group => !group.names.some(name => envEntryIsConfigured(envEntries.find(entry => entry?.name === name))))
     .map(group => group.label);
   return { valid: missing.length === 0, missing };
+}
+
+export function validateLockfileParity(rootDir = ROOT_DIR) {
+  const pkg = JSON.parse(readFileSync(join(rootDir, 'package.json'), 'utf8'));
+  const lock = JSON.parse(readFileSync(join(rootDir, 'package-lock.json'), 'utf8'));
+  if (lock.version !== pkg.version) {
+    return { valid: false, error: `package-lock.json version (${lock.version}) does not match package.json (${pkg.version}).` };
+  }
+  const rootPkgVersion = lock.packages?.['']?.version;
+  if (lock.packages?.[''] && rootPkgVersion !== pkg.version) {
+    return { valid: false, error: `package-lock.json packages[""].version (${rootPkgVersion}) does not match package.json (${pkg.version}).` };
+  }
+  return { valid: true, version: pkg.version };
 }
 
 export function compareServiceParity(api, worker) {
@@ -130,7 +146,7 @@ async function collectServiceFacts({ project, region, service, name, describeSer
     service,
     revision: revisionName || null,
     digest: extractImageDigest(revisionJson) || extractImageDigest(serviceJson),
-    env: validateRequiredEnv(serviceJson),
+    env: validateRequiredEnv(serviceJson, { role: name }),
   };
 }
 
@@ -149,6 +165,10 @@ export async function verifyHealth(url, expected, fetchImpl = globalThis.fetch) 
 
 export async function verifyRelease(options) {
   const packageVersion = options.packageVersion || readPackageVersion();
+  if (!options.packageVersion) {
+    const lockParity = validateLockfileParity(options.rootDir || ROOT_DIR);
+    if (!lockParity.valid) throw new Error(lockParity.error);
+  }
   const tagCheck = validateTagVersion(options.tag, packageVersion);
   if (!tagCheck.valid) throw new Error(tagCheck.error);
 

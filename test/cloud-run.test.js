@@ -119,7 +119,7 @@ test('Cloud Run deployment files define a production start command and container
 
   const dockerfile = readFileSync(join(root, 'Dockerfile'), 'utf8');
   assert(dockerfile.includes('npm ci --omit=dev'), 'Expected Dockerfile to install production dependencies');
-  assert(dockerfile.includes('CMD ["npm", "start"]'), 'Expected Dockerfile to use npm start');
+  assert(dockerfile.includes('CMD ["node", "server.js"]'), 'Expected Dockerfile to invoke node server.js directly');
 });
 
 let passed = 0;

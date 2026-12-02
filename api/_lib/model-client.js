@@ -1,5 +1,6 @@
 import { buildMessagesRequestBody } from './anthropic-request.js';
 import { consumeAnthropicMessageStream } from './anthropic-stream.js';
+import { createTimeoutSignal, redactSecrets } from './config-utils.js';
 import { geminiApiKeyError, invokeGeminiGenerateContent, isGeminiModel } from './gemini-request.js';
 import {
   invokeOpenRouterModel,
@@ -42,11 +43,7 @@ export function abstractionApiKeyError(model) {
 }
 
 function sanitizeProviderErrorMessage(err) {
-  return String(err?.message || err || 'Unknown error')
-    .replace(/sk-ant-[A-Za-z0-9_-]+/g, '[REDACTED]')
-    .replace(/AIza[0-9A-Za-z_-]{20,}/g, '[REDACTED]')
-    .replace(/sk-or-[A-Za-z0-9_-]+/g, '[REDACTED]')
-    .slice(0, 1000);
+  return redactSecrets(err, 1000);
 }
 
 function extractProviderErrorMessage(errorField, fallback) {
@@ -61,15 +58,6 @@ function extractProviderErrorMessage(errorField, fallback) {
     } catch {}
   }
   return fallback;
-}
-
-function createDefaultTimeoutSignal(ms) {
-  if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
-    return { signal: AbortSignal.timeout(ms), cleanup() {} };
-  }
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), ms);
-  return { signal: controller.signal, cleanup: () => clearTimeout(timeout) };
 }
 
 export async function invokeAnthropicModelStream(request, options = {}) {
@@ -97,7 +85,7 @@ export async function invokeAnthropicModelStream(request, options = {}) {
   const timeoutMs = Number(options.timeoutMs) || 240_000;
   const timeout = options.createTimeoutSignal
     ? options.createTimeoutSignal(timeoutMs)
-    : createDefaultTimeoutSignal(timeoutMs);
+    : createTimeoutSignal(timeoutMs);
   try {
     const response = await fetch('https://api.anthropic.com/v1/messages', {
       method: 'POST',
@@ -154,7 +142,7 @@ export async function invokeAnthropicModel(request, options = {}) {
   const timeoutMs = Number(options.timeoutMs) || 240_000;
   const timeout = options.createTimeoutSignal
     ? options.createTimeoutSignal(timeoutMs)
-    : createDefaultTimeoutSignal(timeoutMs);
+    : createTimeoutSignal(timeoutMs);
   try {
     const response = await fetch('https://api.anthropic.com/v1/messages', {
       method: 'POST',
@@ -208,7 +196,7 @@ async function invokeOpenRouterModelStream(request, options = {}) {
   const timeoutMs = Number(options.timeoutMs) || 240_000;
   const timeout = options.createTimeoutSignal
     ? options.createTimeoutSignal(timeoutMs)
-    : createDefaultTimeoutSignal(timeoutMs);
+    : createTimeoutSignal(timeoutMs);
   try {
     const response = await fetch('https://openrouter.ai/api/v1/chat/completions', {
       method: 'POST',

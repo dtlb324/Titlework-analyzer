@@ -8,8 +8,7 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const root = join(__dirname, '..');
 const indexHtml = readFileSync(join(root, 'public/index.html'), 'utf8');
 const readme = readFileSync(join(root, 'README.md'), 'utf8');
-const scriptStart = indexHtml.lastIndexOf('<script>\nconst MAX_FILES');
-const script = indexHtml.slice(scriptStart + 8, indexHtml.indexOf('</script>', scriptStart));
+const script = readFileSync(join(root, 'public/app.js'), 'utf8');
 
 function assert(condition, message) {
   if (!condition) throw new Error(message);

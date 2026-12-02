@@ -16,10 +16,13 @@ in `README.md` — follow it; this file is a pointer, not a copy.
   `K_SERVICE`) fails closed when the token is unset. The production caller
   is Cloud Scheduler; it must send the header (see
   `docs/worker-synthesis-scheduler-runbook.md`).
-- Data: Neon Postgres. `api/_lib/jobs.js` validates, stores, and migrates
-  inline in `ensureSchema` (`CREATE TABLE IF NOT EXISTS` and
-  `ADD COLUMN IF NOT EXISTS`). No migration files. GCS signed URLs live in
-  `api/_lib/storage.js`; the browser uploads straight to the bucket.
+- Data: Neon Postgres. `api/_lib/jobs.js` validates (via `api/_lib/validators.js`),
+  stores, and runs `createSchemaEnsurer` (`api/_lib/schema.js`), which uses a
+  1-query `schema_meta` fast path (`CURRENT_SCHEMA_VERSION`) and an advisory
+  lock for `CREATE TABLE IF NOT EXISTS` / `ADD COLUMN IF NOT EXISTS` DDL.
+  No migration files — bump `CURRENT_SCHEMA_VERSION` whenever DDL changes.
+  GCS signed URLs live in `api/_lib/storage.js`; the browser uploads straight to
+  the bucket.
 - AI: `gemini-3.1-flash-lite` abstracts each chunk (`api/_lib/abstraction.js`)
   and writes partial synthesis on large jobs. `claude-sonnet-5-5` writes the
   final opinion, answers follow-ups, and re-reads low-confidence abstracts
@@ -28,7 +31,7 @@ in `README.md` — follow it; this file is a pointer, not a copy.
   (`shouldUseOpenRouter` in `api/_lib/openrouter-request.js`, used by
   `api/_lib/model-client.js`). A model id that already contains `/` takes
   that route too. `claude-sonnet-5-5` maps to OpenRouter `anthropic/claude-sonnet-5.5`.
-- Frontend is one file: `public/index.html` (~8.7k lines).
+- Frontend is split into `public/index.html`, `public/app.css`, and `public/app.js`.
 
 ### Commands
 
@@ -134,10 +137,12 @@ read them.
 
 ### Production vs local
 
-- Production sets `WORKER_DISABLED=true` (loop off, `--min-instances 0`).
+- Production sets `WORKER_DISABLED=true` (loop off, `--min-instances 0`) on
+  the worker and `WORKFLOW_KICK_ON_START=false` on the API service.
   The release workflow does not create a Cloud Scheduler job. An open
   browser tab drives work: `/abstraction/process` and `/synthesis/process`
-  kick a bounded batch (`WORKFLOW_KICK_ON_START`). Optional scheduler setup
+  process batches while the browser polls (or `kickWorkflowOnStart` kicks a
+  bounded batch when enabled). Optional scheduler setup
   is `docs/worker-synthesis-scheduler-runbook.md`. The worker service needs
   `INTERNAL_DRAIN_TOKEN` before that scheduler can call `POST /internal/drain`.
 - Elsewhere, run `npm run dev:worker`, or leave the tab open so the same
