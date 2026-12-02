@@ -563,7 +563,7 @@ test('H14: local abstraction checkpoints expire after a day and are pruned at st
     assert.equal(app.ctx.loadAbstractionCheckpoint(files, 0, 'home').entries.length, 0);
     assert.equal(storage.getItem(key), null);
     app.ctx.pruneExpiredAbstractionCheckpoints();
-    assert.deepEqual(storage.keys().sort(), ['title-analyzer-abstraction:fresh', 'unrelated-key']);
+    assert.deepEqual(storage.keys().sort(), ['title-analyzer-abstraction:fresh', 'title-analyzer-abstraction:legacy', 'unrelated-key']);
     assert.deepEqual(legacyLocal.keys().sort(), ['unrelated-key']);
   } finally {
     disposeAll();

@@ -1068,8 +1068,12 @@ function getCheckpointStorage() {
   return null;
 }
 
-function purgeLegacyAbstractionCheckpoints() {
+// Older builds kept checkpoints in localStorage. Move each one that is still fresh into this tab's
+// sessionStorage so a retry after the upgrade reuses it, then remove the legacy copy. Only expired or
+// unreadable ones are deleted. A fresh one that cannot be moved stays where it is.
+function migrateLegacyAbstractionCheckpoints() {
   const legacy = getStorage();
+  const session = getCheckpointStorage();
   if (!legacy) return;
   try {
     const keys = [];
@@ -1077,7 +1081,20 @@ function purgeLegacyAbstractionCheckpoints() {
       const key = legacy.key(i);
       if (key && key.startsWith(ABSTRACTION_CHECKPOINT_PREFIX)) keys.push(key);
     }
-    for (const key of keys) legacy.removeItem(key);
+    for (const key of keys) {
+      const raw = legacy.getItem(key);
+      let parsed = null;
+      try { parsed = JSON.parse(raw || 'null'); } catch {}
+      if (isFreshAbstractionCheckpoint(parsed) && Array.isArray(parsed.entries)) {
+        if (!session) continue;
+        try {
+          if (session.getItem(key) === null) session.setItem(key, raw);
+        } catch {
+          continue;
+        }
+      }
+      legacy.removeItem(key);
+    }
   } catch {}
 }
 
@@ -1120,7 +1137,7 @@ function isFreshAbstractionCheckpoint(parsed) {
 }
 
 function pruneExpiredAbstractionCheckpoints() {
-  purgeLegacyAbstractionCheckpoints();
+  migrateLegacyAbstractionCheckpoints();
   const storage = getCheckpointStorage();
   if (!storage) return;
   try {
@@ -5710,8 +5727,8 @@ async function runDocumentAbstraction(fileList, indexOffset, items, showAllProgr
   if (firstError) {
     const savedCount = checkpointEntries.size;
     const resumeHint = checkpointPersisted
-      ? `${savedCount} of ${fileList.length} document abstract(s) were saved locally; retry this same upload to skip completed batches and process only the remaining failures.`
-      : `${savedCount} of ${fileList.length} document abstract(s) completed before the failure, but this browser did not allow saving a local checkpoint. Keep the tab open and retry smaller batches if needed.`;
+      ? `${savedCount} of ${fileList.length} document abstract(s) were saved in this tab; retry this same upload in this tab to skip completed batches and process only the remaining failures. Closing the tab discards them.`
+      : `${savedCount} of ${fileList.length} document abstract(s) completed before the failure, but this browser did not allow saving progress for this tab. Keep the tab open and retry smaller batches if needed.`;
     throw new Error(`${firstError.message}. ${resumeHint}`);
   }
   clearAbstractionCheckpoint(checkpoint?.key);

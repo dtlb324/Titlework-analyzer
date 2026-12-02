@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { createSchemaEnsurer } from '../api/_lib/schema.js';
 import { mutateSharedRateLimit, resetSharedRateLimits } from '../api/_lib/shared-rate-limit.js';
 import { createPgliteSql } from './helpers/pglite-sql.js';
+import { loadIndex, disposeAll, jsonResponse } from './helpers/browser-index-harness.js';
 
 const tests = [];
 function test(name, fn) {
@@ -101,6 +102,92 @@ test('rate limit cache: a full cache never drops an unflushed count', async () =
     Date.now = realNow;
     delete globalThis.__TITLE_ANALYZER_RATE_LIMIT_BACKEND__;
     resetSharedRateLimits();
+  }
+});
+
+// ---- Item 1: saved abstraction progress survives the upgrade -------------------------------
+
+function listableStorage(entries = {}) {
+  const map = new Map(Object.entries(entries));
+  return {
+    get length() { return map.size; },
+    key: i => [...map.keys()][i] ?? null,
+    getItem: key => (map.has(key) ? map.get(key) : null),
+    setItem: (key, value) => map.set(key, String(value)),
+    removeItem: key => map.delete(key),
+    keys: () => [...map.keys()],
+  };
+}
+
+test('checkpoints: startup moves fresh legacy localStorage checkpoints to sessionStorage and deletes only expired ones', async () => {
+  const app = loadIndex({ fetchImpl: async () => jsonResponse(200, {}) });
+  try {
+    const files = [{ name: 'deed.csv', size: 15, type: 'text/csv', lastModified: 100, csvText: 'deed,fictional' }];
+    const key = app.ctx.getFileSignature(files, 0, 'initial');
+    const fresh = JSON.stringify({ savedAt: Date.now() - 60_000, entries: [{ localIndex: 0, filename: 'deed.csv', abstract: 'Saved abstract' }] });
+    const expired = JSON.stringify({ savedAt: Date.now() - 25 * 60 * 60 * 1000, entries: [{ localIndex: 0, abstract: 'old' }] });
+    const local = listableStorage({ [key]: fresh, 'title-analyzer-abstraction:old': expired, 'title-analyzer-abstraction:junk': 'not json', 'unrelated-key': 'kept' });
+    const session = listableStorage();
+    app.ctx.localStorage = local;
+    app.ctx.sessionStorage = session;
+    app.ctx.pruneExpiredAbstractionCheckpoints();
+    assert.deepEqual(local.keys().sort(), ['unrelated-key']);
+    assert.deepEqual(session.keys(), [key]);
+    const restored = app.ctx.loadAbstractionCheckpoint(files, 0, 'initial');
+    assert.equal(restored.entries.length, 1);
+    assert.equal(restored.entries[0].abstract, 'Saved abstract');
+  } finally {
+    disposeAll();
+  }
+});
+
+test('checkpoints: a legacy copy never overwrites a newer session checkpoint, and stays put if sessionStorage rejects the write', async () => {
+  const app = loadIndex({ fetchImpl: async () => jsonResponse(200, {}) });
+  try {
+    const legacyKey = 'title-analyzer-abstraction:legacy';
+    const legacy = JSON.stringify({ savedAt: Date.now(), entries: [{ localIndex: 0, abstract: 'legacy' }] });
+    const newer = JSON.stringify({ savedAt: Date.now(), entries: [{ localIndex: 0, abstract: 'newer' }] });
+    const local = listableStorage({ [legacyKey]: legacy });
+    const session = listableStorage({ [legacyKey]: newer });
+    app.ctx.localStorage = local;
+    app.ctx.sessionStorage = session;
+    app.ctx.pruneExpiredAbstractionCheckpoints();
+    assert.equal(session.getItem(legacyKey), newer);
+    assert.deepEqual(local.keys(), []);
+
+    const full = listableStorage();
+    full.setItem = () => { throw new Error('QuotaExceededError'); };
+    const keep = listableStorage({ [legacyKey]: legacy });
+    app.ctx.localStorage = keep;
+    app.ctx.sessionStorage = full;
+    app.ctx.pruneExpiredAbstractionCheckpoints();
+    assert.deepEqual(keep.keys(), [legacyKey], 'a checkpoint that could not be moved must not be deleted');
+  } finally {
+    disposeAll();
+  }
+});
+
+test('checkpoints: the retry message says saved progress is kept for this tab', async () => {
+  const requests = [];
+  const app = loadIndex({ fetchImpl: async (url, init = {}) => { requests.push(url); return jsonResponse(500, { error: 'down' }); } });
+  try {
+    const files = [
+      { name: 'a.csv', size: 15, type: 'text/csv', lastModified: 100, csvText: 'a,fictional' },
+      { name: 'b.csv', size: 15, type: 'text/csv', lastModified: 100, csvText: 'b,fictional' },
+    ];
+    const { key } = app.ctx.loadAbstractionCheckpoint(files, 0, 'initial');
+    app.ctx.saveAbstractionCheckpoint(key, [{ localIndex: 0, filename: 'a.csv', abstract: 'Saved abstract' }]);
+    let message = '';
+    try {
+      await app.ctx.runDocumentAbstraction(files, 0, [], true, 'initial');
+    } catch (err) {
+      message = err.message;
+    }
+    assert.match(message, /saved in this tab/i);
+    assert.doesNotMatch(message, /saved locally/i);
+    assert.match(message, /retry this same upload/);
+  } finally {
+    disposeAll();
   }
 });
 

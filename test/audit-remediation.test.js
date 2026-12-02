@@ -251,7 +251,8 @@ test('Security: public/index.html and public/app.js have zero inline handlers an
   app.ctx.sessionStorage = makeStorage(sessionStore);
   try {
     app.ctx.pruneExpiredAbstractionCheckpoints();
-    assert.equal(localStore.has('title-analyzer-abstraction:legacy:1'), false, 'Expected legacy localStorage checkpoint purged');
+    assert.equal(localStore.has('title-analyzer-abstraction:legacy:1'), false, 'Expected legacy localStorage checkpoint removed');
+    assert.equal(sessionStore.has('title-analyzer-abstraction:legacy:1'), true, 'Expected fresh legacy checkpoint moved to sessionStorage');
     app.ctx.saveAbstractionCheckpoint('title-analyzer-abstraction:test:0', [{ abstract: 'ok' }]);
     assert.equal(sessionStore.has('title-analyzer-abstraction:test:0'), true, 'Expected checkpoint stored in sessionStorage');
     assert.equal(localStore.has('title-analyzer-abstraction:test:0'), false, 'Expected checkpoint not written to localStorage');
