@@ -16,15 +16,15 @@
     "audit:ui": "node scripts/audit/run.mjs"
   },
   "dependencies": {
-    "@google-cloud/storage": "^8.4.0",
-    "@neondatabase/serverless": "^1.2.0",
+    "@google-cloud/storage": "^9.0.0",
+    "@neondatabase/serverless": "^1.2.2",
     "jspdf": "4.2.1",
     "pdf-lib": "1.17.1",
-    "pdfjs-dist": "6.4.299",
-    "unpdf": "^2.0.1"
+    "pdfjs-dist": "6.5.438",
+    "unpdf": "^2.2.3"
   },
   "devDependencies": {
-    "@electric-sql/pglite": "0.5.17",
+    "@electric-sql/pglite": "0.6.1",
     "playwright-core": "1.65.1"
   }
 }

@@ -14,7 +14,7 @@ Titlework Analyzer is a self-hosted web app for oil and gas landmen. Upload cour
 - **Naming:** The page heading is **Mineral Ownership Builder**, the browser tab title is **Mineral Title Analyzer**, and the npm package name is `title-analyzer`.
 - **Self-hosted only:** There is no public hosted instance. Run it locally or deploy your own copy to Google Cloud Run.
 - **Analytical aid only:** Output is an analytical aid, not a formal title opinion. Verify all conclusions against the source instruments before drilling, leasing, or division order decisions.
-- **Runtime:** Node.js 26.x (`package.json` engines; CI and `Dockerfile` pin Node.js 26.13.0; no `.nvmrc`).
+- **Runtime:** Node.js 26.x (`package.json` engines; CI and `Dockerfile` pin Node.js 26.13.1; no `.nvmrc`).
 
 ## Contents
 
@@ -77,7 +77,7 @@ npm test
 - `npm test` runs the explicit chain of test scripts in `package.json` in order and stops at the first failure. There is no `npm run build` step and no coverage script.
 - `node test/smoke-server.js` starts a manual local server on `127.0.0.1:3456` (`npm test` does not start it).
 - `npm run audit:ui` runs the Playwright UI audit harness (`scripts/audit/run.mjs`).
-- CI (`.github/workflows/test.yml`) runs `npm ci`, `npm test`, and `docker build -t titlework-analyzer:test .` on Node.js 26.13.0 for pull requests and pushes to `Main` and `main`. `.github/workflows/secret-scan.yml` runs gitleaks on the same events.
+- CI (`.github/workflows/test.yml`) runs `npm ci`, `npm test`, and `docker build -t titlework-analyzer:test .` on Node.js 26.13.1 for pull requests and pushes to `Main` and `main`. `.github/workflows/secret-scan.yml` runs gitleaks on the same events.
 
 ---
 
@@ -321,7 +321,7 @@ git push origin "$VERSION"
 
 What `.github/workflows/release.yml` does:
 
-- **Without `DEPLOY_TO_CLOUD_RUN=true`:** Validates the tag, runs `npm test` on Node.js 26.13.0, and creates or updates the GitHub Release. A failed test blocks the release.
+- **Without `DEPLOY_TO_CLOUD_RUN=true`:** Validates the tag, runs `npm test` on Node.js 26.13.1, and creates or updates the GitHub Release. A failed test blocks the release.
 - **With `DEPLOY_TO_CLOUD_RUN=true`:** Builds one Docker image, pushes it to Artifact Registry, and runs `scripts/resolve-image-digest.mjs` to resolve the `linux/amd64` digest. Both the worker and API deploy from that same immutable image digest:
   - **Worker:** `npm run start:worker`, `--no-allow-unauthenticated`, `--min-instances 0`, `2Gi` memory, `3600s` timeout, `WORKER_DISABLED=true`.
   - **API:** `--allow-unauthenticated`, `1Gi` memory, `1800s` timeout.
@@ -561,7 +561,7 @@ docs/                   architecture notes, runbooks, and release notes
 .github/workflows/      test.yml, release.yml, secret-scan.yml
 server.js               web & API HTTP server
 worker.js               background queue worker
-Dockerfile              production container image (Node 26.13.0)
+Dockerfile              production container image (Node 26.13.1)
 package.json
 .env.example
 SECURITY.md
