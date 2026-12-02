@@ -2,7 +2,9 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
 import { createSchemaEnsurer } from '../api/_lib/schema.js';
-import { mutateSharedRateLimit, resetSharedRateLimits } from '../api/_lib/shared-rate-limit.js';
+import * as rateLimit from '../api/_lib/shared-rate-limit.js';
+import { createHash } from 'node:crypto';
+const { mutateSharedRateLimit, resetSharedRateLimits } = rateLimit;
 import { createPgliteSql } from './helpers/pglite-sql.js';
 import { loadIndex, disposeAll, jsonResponse } from './helpers/browser-index-harness.js';
 
@@ -99,6 +101,41 @@ test('rate limit cache: a full cache never drops an unflushed count', async () =
     now += 1001;
     assert.equal(await submit(), 3);
     assert.deepEqual([...records.values()].map(r => r.data.count), [3]);
+  } finally {
+    Date.now = realNow;
+    delete globalThis.__TITLE_ANALYZER_RATE_LIMIT_BACKEND__;
+    resetSharedRateLimits();
+  }
+});
+
+test('rate limit cache: a flood of pending IPs stays bounded and the evicted deltas are persisted', async () => {
+  const realNow = Date.now;
+  let now = 1_800_000_000_000;
+  Date.now = () => now;
+  const records = new Map();
+  resetSharedRateLimits();
+  globalThis.__TITLE_ANALYZER_RATE_LIMIT_BACKEND__ = {
+    read: async key => records.get(key) ?? { data: null, generation: 0 },
+    write: async (key, entry, generation) => { records.set(key, { data: { ...entry }, generation: generation + 1 }); },
+  };
+  const storedCount = ip => records.get(`ops/rate-limits/jobs/${createHash('sha256').update(`jobs:${ip}`).digest('hex')}.json`)?.data.count ?? 0;
+  try {
+    const request = ip => mutateSharedRateLimit({ scope: 'jobs', ip, windowMs: 60_000, update: e => ++e.count });
+    const flood = 10_300;
+    for (let i = 0; i < flood; i++) {
+      await request(`flood-${i}`); // flushed
+      await request(`flood-${i}`); // pending delta
+    }
+    // The oldest pending deltas were persisted before they were dropped, so no count is lost.
+    assert.equal(storedCount('flood-0'), 2);
+    assert.equal(storedCount('flood-299'), 2);
+    const stats = rateLimit.rateLimitCacheStats();
+    assert.ok(stats.pending <= 5_000, `pending entries grew to ${stats.pending}`);
+    assert.ok(stats.read + stats.pending <= 10_000, `cache grew to ${stats.read + stats.pending}`);
+    // Whatever is still pending is not in the backend yet, and nothing is in both places.
+    let held = 0;
+    for (let i = 0; i < flood; i++) if (storedCount(`flood-${i}`) === 1) held++;
+    assert.equal(held, stats.pending);
   } finally {
     Date.now = realNow;
     delete globalThis.__TITLE_ANALYZER_RATE_LIMIT_BACKEND__;

@@ -6,10 +6,15 @@ import { SCHEMA_ADVISORY_LOCK_ID, createRateLimitsTable } from './schema.js';
 export const AUTH_FAIL_DELAY_MS = 500;
 export const RATE_LIMIT_READ_TTL_MS = 1000;
 const MAX_CACHE_ENTRIES = 10_000;
+const MAX_PENDING_ENTRIES = MAX_CACHE_ENTRIES / 2;
 const PRUNE_INTERVAL_MS = 10_000;
 const RATE_LIMIT_SCOPES = new Set(['jobs', 'analyze']);
 const memoryMaps = new Map();
+// Entries with no unflushed count: plain LRU, evicted from the oldest end in O(1).
 const readCache = new Map();
+// Entries holding an unflushed count. Kept apart so eviction and pruning of readCache never walk past them.
+// Capped at MAX_PENDING_ENTRIES, and readCache shrinks to make room, so the two together stay near MAX_CACHE_ENTRIES. The oldest is persisted before it is dropped, so no count is lost.
+const pendingCache = new Map();
 const inflight = new Map();
 let lastMemoryPruneAt = 0;
 let lastReadCachePruneAt = 0;
@@ -35,9 +40,30 @@ function lruSet(map, key, value, maxEntries = MAX_CACHE_ENTRIES) {
   map.set(key, value);
   // Entries holding an unflushed count are never evicted: dropping one loses that count.
   // Pending entries leave the cache when they flush or when their window ends (pruneReadCache).
-  for (const [oldKey, oldValue] of map) {
-    if (map.size <= maxEntries) break;
-    if (oldKey !== key && !(oldValue?.pendingCount > 0)) map.delete(oldKey);
+  while (map.size > maxEntries) {
+    const oldKey = map.keys().next().value;
+    if (oldKey === key) break;
+    map.delete(oldKey);
+  }
+}
+
+export function rateLimitCacheStats() {
+  return { read: readCache.size, pending: pendingCache.size };
+}
+
+function getCached(key) {
+  return pendingCache.get(key) || readCache.get(key);
+}
+
+// A record lives in pendingCache while it holds an unflushed count, and in readCache otherwise.
+function storeCached(key, record) {
+  if (record.pendingCount > 0) {
+    readCache.delete(key);
+    if (pendingCache.has(key)) pendingCache.delete(key);
+    pendingCache.set(key, record);
+  } else {
+    pendingCache.delete(key);
+    lruSet(readCache, key, record, MAX_CACHE_ENTRIES - pendingCache.size);
   }
 }
 
@@ -49,13 +75,16 @@ function scopeMap(scope) {
 export function resetSharedRateLimits(scope = null) {
   if (scope) {
     memoryMaps.delete(scope);
-    for (const key of [...readCache.keys()]) {
-      if (key.startsWith(`${scope}:`)) readCache.delete(key);
+    for (const cache of [readCache, pendingCache]) {
+      for (const key of [...cache.keys()]) {
+        if (key.startsWith(`${scope}:`)) cache.delete(key);
+      }
     }
     return;
   }
   memoryMaps.clear();
   readCache.clear();
+  pendingCache.clear();
   lastMemoryPruneAt = 0;
   lastReadCachePruneAt = 0;
 }
@@ -152,9 +181,9 @@ async function writeBackend(scope, ip, entry, generation) {
 
 function rememberCache(scope, ip, entry, now, extra = {}) {
   const key = cacheKey(scope, ip);
-  const prev = readCache.get(key) || {};
+  const prev = getCached(key) || {};
   const pendingCount = extra.pendingCount ?? 0;
-  lruSet(readCache, key, {
+  storeCached(key, {
     entry: cloneEntry(entry),
     at: now,
     flushedAt: extra.flushedAt ?? prev.flushedAt ?? 0,
@@ -166,16 +195,17 @@ function rememberCache(scope, ip, entry, now, extra = {}) {
 }
 
 function pruneReadCache(now, windowMs) {
-  if (now - lastReadCachePruneAt < PRUNE_INTERVAL_MS && readCache.size <= MAX_CACHE_ENTRIES) {
-    return;
-  }
+  if (now - lastReadCachePruneAt < PRUNE_INTERVAL_MS) return;
   lastReadCachePruneAt = now;
   const maxAge = Math.max(windowMs * 2, RATE_LIMIT_READ_TTL_MS * 2);
   for (const [storedKey, cached] of readCache.entries()) {
-    if (cached.pendingCount > 0 && (now - (cached.pendingWindowStart ?? cached.entry.windowStart)) <= windowMs) {
-      continue;
-    }
     if ((now - cached.at) > maxAge) readCache.delete(storedKey);
+  }
+  // A pending entry stays until its window ends; after that its count no longer applies.
+  for (const [storedKey, cached] of pendingCache.entries()) {
+    if ((now - (cached.pendingWindowStart ?? cached.entry.windowStart)) > windowMs && (now - cached.at) > maxAge) {
+      pendingCache.delete(storedKey);
+    }
   }
 }
 
@@ -225,7 +255,7 @@ async function rmwShared(scope, ip, windowMs, update) {
       const record = await readBackend(scope, ip);
       const generation = Number(record?.generation) || 0;
       const now = Date.now();
-      const cached = readCache.get(key);
+      const cached = getCached(key);
       const entry = normalizeEntry(record?.data, now, windowMs);
       if (
         cached?.pendingCount > 0
@@ -363,7 +393,7 @@ async function flushPostgres(scope, ip, windowMs, update) {
   const key = cacheKey(scope, ip);
   try {
     const now = Date.now();
-    let cached = readCache.get(key);
+    let cached = getCached(key);
     let baseEntry;
     if (cached && (now - cached.at) <= RATE_LIMIT_READ_TTL_MS) {
       baseEntry = cloneEntry(cached.entry);
@@ -431,18 +461,14 @@ export async function mutateSharedRateLimit({ scope, ip, windowMs, update }) {
   }
 
   const key = cacheKey(scope, keyIp);
-  const run = async () => {
+  return await serialized(key, async () => {
     const now = Date.now();
-    let cached = readCache.get(key);
+    let cached = getCached(key);
     const fresh = cached && (now - cached.at) <= RATE_LIMIT_READ_TTL_MS;
     if (!fresh) {
-      if (cached?.pendingCount > 0) {
-        return mode === 'postgres'
-          ? await flushPostgres(scope, keyIp, windowMs, update)
-          : await rmwShared(scope, keyIp, windowMs, update);
-      }
+      if (cached?.pendingCount > 0) return await flushEntry(mode, scope, keyIp, windowMs, update);
       await refreshShared(scope, keyIp, windowMs, mode);
-      cached = readCache.get(key);
+      cached = getCached(key);
     }
     const preview = previewUpdate(cached.entry, Date.now(), windowMs, update);
     if (!preview.strikeChanged && !preview.windowChanged && preview.countDelta === 0) {
@@ -451,18 +477,30 @@ export async function mutateSharedRateLimit({ scope, ip, windowMs, update }) {
     if (!preview.strikeChanged && !preview.windowChanged && preview.countDelta > 0
       && cached.flushedAt > 0
       && (Date.now() - cached.flushedAt) <= RATE_LIMIT_READ_TTL_MS) {
+      // Holding a new pending delta: persist the oldest one first if the pending cache is full.
+      await makeRoomForPending(key, mode);
       cached.entry = preview.next;
       cached.pendingCount = (cached.pendingCount || 0) + preview.countDelta;
       cached.pendingWindowStart = cached.pendingWindowStart ?? preview.next.windowStart;
+      cached.scope = scope;
+      cached.ip = keyIp;
+      cached.windowMs = windowMs;
       cached.at = Date.now();
-      lruSet(readCache, key, cached);
+      storeCached(key, cached);
       return preview.result;
     }
-    return mode === 'postgres'
-      ? await flushPostgres(scope, keyIp, windowMs, update)
-      : await rmwShared(scope, keyIp, windowMs, update);
-  };
+    return await flushEntry(mode, scope, keyIp, windowMs, update);
+  });
+}
 
+function flushEntry(mode, scope, ip, windowMs, update) {
+  return mode === 'postgres'
+    ? flushPostgres(scope, ip, windowMs, update)
+    : rmwShared(scope, ip, windowMs, update);
+}
+
+// Calls for one key run one after another, so a flush never races a new pending delta for the same key.
+async function serialized(key, run) {
   const previous = inflight.get(key);
   const pending = previous ? previous.then(run, run) : run();
   inflight.set(key, pending);
@@ -470,5 +508,18 @@ export async function mutateSharedRateLimit({ scope, ip, windowMs, update }) {
     return await pending;
   } finally {
     if (inflight.get(key) === pending) inflight.delete(key);
+  }
+}
+
+// Persist the oldest pending delta and move it out of pendingCache. A store error fails the call closed
+// and leaves the delta in place.
+async function makeRoomForPending(key, mode) {
+  while (!pendingCache.has(key) && pendingCache.size >= MAX_PENDING_ENTRIES) {
+    const oldKey = pendingCache.keys().next().value;
+    await serialized(oldKey, async () => {
+      const current = pendingCache.get(oldKey);
+      if (!current) return;
+      await flushEntry(mode, current.scope, current.ip, current.windowMs, entry => entry.count);
+    });
   }
 }
