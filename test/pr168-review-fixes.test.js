@@ -328,6 +328,53 @@ test('session caches: sessionAbstractsByJob is unbounded, so a failed job keeps 
 });
 
 // ---------------------------------------------------------------------------------------------
+// Round 4: static server and rate-limit follow-ups
+
+async function withStaticServer(run) {
+  const { createServer } = await import('../server.js');
+  const { once } = await import('node:events');
+  const fs = await import('node:fs/promises');
+  const { request, Agent } = await import('node:http');
+  const name = `r4-fixture-${process.pid}.css`;
+  const file = new URL(`../public/${name}`, import.meta.url);
+  const server = createServer();
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const port = server.address().port;
+  const send = (path, headers = {}, { agent = false, body } = {}) => new Promise(resolve => {
+    const req = request({ host: '127.0.0.1', port, path, headers, agent, method: body ? 'POST' : 'GET' }, res => {
+      const chunks = [];
+      res.on('data', c => chunks.push(c));
+      res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks).toString('utf8') }));
+    });
+    req.on('error', e => resolve({ status: e.code }));
+    req.end(body);
+  });
+  try {
+    await run({ send, fs, file, path: `/${name}`, Agent });
+  } finally {
+    server.close();
+    await fs.unlink(file).catch(() => {});
+  }
+}
+
+test('static files: the ETag changes when the bytes change, even with the same size and mtime', async () => {
+  await withStaticServer(async ({ send, fs, file, path }) => {
+    const t = new Date('2026-01-01T00:00:00Z');
+    await fs.writeFile(file, 'a'.repeat(1600)); await fs.utimes(file, t, t);
+    const first = await send(path);
+    assert.equal(first.status, 200);
+    await fs.writeFile(file, 'b'.repeat(1600)); await fs.utimes(file, t, t);
+    const second = await send(path, { 'If-None-Match': first.headers.etag });
+    assert.equal(second.status, 200);
+    assert.equal(second.body, 'b'.repeat(1600));
+    assert.notEqual(second.headers.etag, first.headers.etag);
+    const third = await send(path, { 'If-None-Match': second.headers.etag });
+    assert.equal(third.status, 304);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
 
 let passed = 0;
 let failed = 0;

@@ -1,5 +1,6 @@
 import { createReadStream, existsSync } from 'fs';
-import { stat } from 'fs/promises';
+import { createHash } from 'crypto';
+import { readFile, stat } from 'fs/promises';
 import { createServer as createHttpServer } from 'http';
 import { extname, isAbsolute, join, normalize, relative, sep } from 'path';
 import { fileURLToPath } from 'url';
@@ -137,8 +138,22 @@ function normalizeEtag(value) {
   return String(value || '').trim().replace(/^W\//, '');
 }
 
-function sendStaticFile(req, res, filePath, fileStat, contentType, cacheControl = 'no-cache') {
-  const etag = `W/"${fileStat.size}-${Math.trunc(fileStat.mtimeMs)}"`;
+// Content hash per file. The cache key includes ctime, which a write always moves (utimes cannot
+// restore it), so a file rewritten with the same size and mtime is hashed again.
+const contentHashes = new Map();
+
+function contentHash(filePath, fileStat) {
+  const stamp = `${fileStat.size}:${fileStat.mtimeMs}:${fileStat.ctimeMs}:${fileStat.ino}`;
+  const cached = contentHashes.get(filePath);
+  if (cached?.stamp === stamp) return cached.hash;
+  const hash = readFile(filePath).then(bytes => createHash('sha256').update(bytes).digest('hex').slice(0, 16));
+  contentHashes.set(filePath, { stamp, hash });
+  hash.catch(() => { if (contentHashes.get(filePath)?.hash === hash) contentHashes.delete(filePath); });
+  return hash;
+}
+
+async function sendStaticFile(req, res, filePath, fileStat, contentType, cacheControl = 'no-cache') {
+  const etag = `W/"${fileStat.size}-${await contentHash(filePath, fileStat)}"`;
   const lastModified = fileStat.mtime.toUTCString();
   const baseHeaders = {
     'content-type': contentType,
@@ -195,7 +210,7 @@ async function serveStatic(req, res, url) {
   }
   if (!fileStat.isFile()) return sendJson(res, 404, { error: 'Not found.' });
   const contentType = MIME_TYPES.get(extname(filePath).toLowerCase()) || 'application/octet-stream';
-  return sendStaticFile(req, res, filePath, fileStat, contentType);
+  return await sendStaticFile(req, res, filePath, fileStat, contentType);
 }
 
 export function createServer({ ocrCompareModelClient } = {}) {
@@ -225,7 +240,7 @@ export function createServer({ ocrCompareModelClient } = {}) {
         if (!filePath) return sendJson(res, 404, { error: 'Not found.' });
         const fileStat = await stat(filePath);
         const contentType = /\.(mjs|js)$/.test(filePath) ? 'text/javascript; charset=utf-8' : filePath.endsWith('.wasm') ? 'application/wasm' : 'application/octet-stream';
-        return sendStaticFile(req, res, filePath, fileStat, contentType, 'no-cache');
+        return await sendStaticFile(req, res, filePath, fileStat, contentType, 'no-cache');
       }
       return await serveStatic(req, res, url);
     } catch (err) {
