@@ -1,4 +1,4 @@
-FROM node:26.13.0-trixie-slim@sha256:e4db4c914bf8ad241bd24804fc25d272d89bad97e68cdc8a1414862790a02c39 AS deps
+FROM node:26.13.1-trixie-slim@sha256:abe7e5a82b61a8ef67b315b85497c9e65173387ccf2f4a029248184b8e020be5 AS deps
 
 WORKDIR /app
 
@@ -11,7 +11,7 @@ RUN npm ci --omit=dev && \
     cp -r /app/node_modules/pdfjs-dist/wasm /app/node_modules/pdfjs-dist/iccs /app/node_modules/pdfjs-dist/standard_fonts /app/vendor/pdfjs/ && \
     rm -rf /app/node_modules/pdfjs-dist /app/node_modules/jspdf
 
-FROM node:26.13.0-trixie-slim@sha256:e4db4c914bf8ad241bd24804fc25d272d89bad97e68cdc8a1414862790a02c39
+FROM node:26.13.1-trixie-slim@sha256:abe7e5a82b61a8ef67b315b85497c9e65173387ccf2f4a029248184b8e020be5
 
 WORKDIR /app
 
