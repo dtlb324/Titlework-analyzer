@@ -370,15 +370,35 @@ Rules:
 - Do NOT add narrative paragraphs between table rows.
 - Flag gaps explicitly instead of inventing links.`;
 
+// Bound only caches that can be refetched from the server (abstracts). State the user can still act on
+// (pending follow-ups, answered follow-ups, retained source files) lives in plain Maps and is never evicted.
 const MAX_SESSION_JOB_CACHE_ENTRIES = 3;
+
+function isJobOnScreen(jobId) {
+  try {
+    const route = parseRoute();
+    return jobId === activeJobId || jobId === rdLatestJob.jobId || (route.name === 'job' && route.jobId === jobId);
+  } catch {
+    return false;
+  }
+}
+
+// A read counts as use: it moves the entry to the newest end so the eviction order is true LRU.
+function getBoundedMap(map, key) {
+  if (!map || !map.has(key)) return undefined;
+  const value = map.get(key);
+  map.delete(key);
+  map.set(key, value);
+  return value;
+}
+
 function setBoundedMap(map, key, value, maxEntries = MAX_SESSION_JOB_CACHE_ENTRIES) {
   if (!map || !key) return value;
   if (map.has(key)) map.delete(key);
   map.set(key, value);
-  while (map.size > maxEntries) {
-    const oldestKey = map.keys().next().value;
-    if (oldestKey === undefined) break;
-    map.delete(oldestKey);
+  for (const oldKey of map.keys()) {
+    if (map.size <= maxEntries) break;
+    if (oldKey !== key && !isJobOnScreen(oldKey)) map.delete(oldKey);
   }
   return value;
 }
@@ -3130,7 +3150,7 @@ async function submitJobFollowup(job, result, questionOverride) {
   const waiting = (jobFollowupPendingByJob.get(job.id) || []).filter(p => p.question !== q);
   const entry = { id: ++jobFollowupSeq, question: q, state: 'pending', message: '' };
   waiting.push(entry);
-  setBoundedMap(jobFollowupPendingByJob, job.id, waiting);
+  jobFollowupPendingByJob.set(job.id, waiting);
   const opinionText = String(result.finalTitleOpinion);
   if (rdJobIsShown(job.id)) {
     renderJobFollowupHistory(job.id, opinionText);
@@ -3169,9 +3189,9 @@ async function submitJobFollowup(job, result, questionOverride) {
       } else {
         const list = jobFollowupHistoryByJob.get(job.id) || [];
         list.push({ question: q, answer, opinionHash: rdHash(result.finalTitleOpinion) });
-        setBoundedMap(jobFollowupHistoryByJob, job.id, list);
+        jobFollowupHistoryByJob.set(job.id, list);
         const remainingPending = (jobFollowupPendingByJob.get(job.id) || []).filter(p => p !== entry);
-        if (remainingPending.length) setBoundedMap(jobFollowupPendingByJob, job.id, remainingPending);
+        if (remainingPending.length) jobFollowupPendingByJob.set(job.id, remainingPending);
         else jobFollowupPendingByJob.delete(job.id);
       }
     }
@@ -6107,7 +6127,7 @@ function jobHasHighDpiCandidates(job) {
   if (failedDocumentCount(job.failedDocuments) > 0 || (job.failedChunks || 0) > 0 || (job.status === 'failed' && jobStoppedPhaseIndex(job) === 1)) {
     return true;
   }
-  const cachedAbstracts = sessionAbstractsByJob.get(job.id);
+  const cachedAbstracts = getBoundedMap(sessionAbstractsByJob, job.id);
   if (Array.isArray(cachedAbstracts) && cachedAbstracts.length) {
     return findHighDpiRereadCandidates(cachedAbstracts, sourceFiles, { includeMissing: true }).length > 0;
   }
@@ -6256,7 +6276,7 @@ async function rereadJobPdfsAsHighDpi(job) {
     try {
       rawAbstracts = await fetchServerAbstracts(job.id);
     } catch {
-      rawAbstracts = sessionAbstractsByJob.get(job.id) || [];
+      rawAbstracts = getBoundedMap(sessionAbstractsByJob, job.id) || [];
     }
     const mergedAbstracts = groupAbstractsBySourceDocument(rawAbstracts);
     const candidates = findHighDpiRereadCandidates(mergedAbstracts, sourceFiles, { includeMissing: true });
@@ -6564,7 +6584,7 @@ async function runStagedAnalysis(files, runOptions = {}) {
     return;
   }
   buildStarting = false;
-  setBoundedMap(sessionSourceFilesByJob, job.id, files.slice());
+  sessionSourceFilesByJob.set(job.id, files.slice());
   lastCompletedSourceFiles = files.slice();
 
   const run = beginAnalysisRun(job.id);
@@ -7151,7 +7171,7 @@ async function analyzeAdditional(additionalOptions = {}) {
 
   const priorSourceFiles = (sourceJobId && sessionSourceFilesByJob.get(sourceJobId)) || lastCompletedSourceFiles || [];
   const combinedSourceFiles = [...priorSourceFiles, ...newFiles];
-  setBoundedMap(sessionSourceFilesByJob, job.id, combinedSourceFiles);
+  sessionSourceFilesByJob.set(job.id, combinedSourceFiles);
   lastCompletedSourceFiles = combinedSourceFiles;
 
   const run = beginAnalysisRun(job.id);

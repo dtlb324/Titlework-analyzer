@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 
 import { createSchemaEnsurer } from '../api/_lib/schema.js';
 import { mutateSharedRateLimit, resetSharedRateLimits } from '../api/_lib/shared-rate-limit.js';
@@ -186,6 +187,86 @@ test('checkpoints: the retry message says saved progress is kept for this tab', 
     assert.match(message, /saved in this tab/i);
     assert.doesNotMatch(message, /saved locally/i);
     assert.match(message, /retry this same upload/);
+  } finally {
+    disposeAll();
+  }
+});
+
+// ---- Item 2: session caches never drop state the user can still act on ---------------------
+
+const OPINION_RESULT = { finalTitleOpinion: 'Opinion', warnings: [], failedDocuments: [] };
+
+test('session caches: answered follow-ups for four jobs opened in this tab are all still shown', async () => {
+  const app = loadIndex({ fetchImpl: async (url, init) => jsonResponse(200, { followup: { answer: `Answer for ${JSON.parse(init.body).question}` } }) });
+  try {
+    for (let i = 1; i <= 4; i++) {
+      const job = { id: `job_${i}`, status: 'complete' };
+      app.ctx.location.hash = `#/job/${job.id}`;
+      app.ctx.renderJobResults(job, OPINION_RESULT);
+      await app.ctx.submitJobFollowup(job, OPINION_RESULT, `Question ${i}?`);
+    }
+    for (let i = 1; i <= 4; i++) {
+      app.ctx.location.hash = `#/job/job_${i}`;
+      app.ctx.renderJobResults({ id: `job_${i}`, status: 'complete' }, OPINION_RESULT);
+      assert.ok(app.getEl('jobFollowupHistory').innerHTML.includes(`Answer for Question ${i}?`), `job_${i} lost its answer`);
+    }
+  } finally {
+    disposeAll();
+  }
+});
+
+test('session caches: a fourth simultaneous follow-up keeps the first pending card and its Ask again button', async () => {
+  const pending = new Map();
+  const app = loadIndex({ fetchImpl: async url => new Promise(resolve => pending.set(url.split('/')[3], resolve)) });
+  try {
+    const start = id => app.run(`submitJobFollowup({id:'job_${id}'},{finalTitleOpinion:'Opinion'},'Question ${id}')`);
+    const render = () => app.run(`renderJobFollowupHistory('job_1','Opinion')`);
+    const first = start(1);
+    const others = [start(2), start(3), start(4)];
+    render();
+    assert.ok(app.getEl('jobFollowupHistory').innerHTML.includes('Working on the answer'));
+    pending.get('job_1')(jsonResponse(400, { error: 'Synthetic failure' }));
+    await first;
+    render();
+    assert.ok(app.getEl('jobFollowupHistory').innerHTML.includes('Ask again'));
+    for (const i of [2, 3, 4]) pending.get(`job_${i}`)(jsonResponse(200, { followup: { answer: `Answer ${i}` } }));
+    await Promise.all(others);
+  } finally {
+    disposeAll();
+  }
+});
+
+test('session caches: retained source files for a fourth job do not evict the first job\'s high-DPI recovery', async () => {
+  const app = loadIndex({ fetchImpl: async () => jsonResponse(200, {}) });
+  try {
+    // These two sites run inside the Build and add-documents flows. The retained files must go in unbounded.
+    const appJs = readFileSync(new URL('../public/app.js', import.meta.url), 'utf8');
+    assert.doesNotMatch(appJs, /setBoundedMap\(\s*sessionSourceFilesByJob/);
+    assert.doesNotMatch(appJs, /setBoundedMap\(\s*jobFollowup(?:Pending|History)ByJob/);
+    const files = app.run('sessionSourceFilesByJob');
+    for (let i = 1; i <= 4; i++) files.set(`job_pdf_${i}`, [new File(['%PDF-1.4'], `deed${i}.pdf`, { type: 'application/pdf' })]);
+    app.ctx.renderJobActions({ id: 'job_pdf_1', status: 'failed', failedDocuments: 1, failedChunks: 1 });
+    assert.ok(app.getEl('jobActions').innerHTML.includes('Re-read as high-DPI page images'));
+  } finally {
+    disposeAll();
+  }
+});
+
+test('session caches: the abstracts cache is a true LRU and never evicts the job on screen', async () => {
+  const app = loadIndex({ fetchImpl: async () => jsonResponse(200, {}) });
+  try {
+    const map = new Map();
+    app.ctx.location.hash = '#/';
+    for (const k of ['j1', 'j2', 'j3']) app.ctx.setBoundedMap(map, k, [k]);
+    assert.deepEqual(app.ctx.getBoundedMap(map, 'j1'), ['j1']); // a read refreshes recency
+    app.ctx.setBoundedMap(map, 'j4', ['j4']);
+    assert.deepEqual([...map.keys()].sort(), ['j1', 'j3', 'j4']);
+
+    const shown = new Map();
+    app.ctx.location.hash = '#/job/j1';
+    for (const k of ['j1', 'j2', 'j3', 'j4']) app.ctx.setBoundedMap(shown, k, [k]);
+    assert.ok(shown.has('j1'), 'the job on screen was evicted');
+    assert.equal(shown.size, 3);
   } finally {
     disposeAll();
   }
