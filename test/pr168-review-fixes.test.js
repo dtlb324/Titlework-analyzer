@@ -389,6 +389,25 @@ test('static files: gzip is skipped for gzip;q=0 and *;q=0 and sent for a plain 
   });
 });
 
+test('node http adapter: a 413 closes its connection, so the next request succeeds', async () => {
+  await withStaticServer(async ({ send, Agent }) => {
+    const agent = new Agent({ keepAlive: true, maxSockets: 1 });
+    try {
+      const body = JSON.stringify({ fixture: 'x'.repeat(3 * 1024 * 1024) });
+      const first = await send('/api/jobs', {
+        'content-type': 'application/json', 'content-length': Buffer.byteLength(body), 'x-app-password': 'fixture',
+      }, { agent, body });
+      assert.equal(first.status, 413);
+      assert.equal(first.headers.connection, 'close');
+      const statuses = [];
+      for (let i = 0; i < 3; i++) statuses.push((await send('/healthz', {}, { agent })).status);
+      assert.deepEqual(statuses, [200, 200, 200]);
+    } finally {
+      agent.destroy();
+    }
+  });
+});
+
 // ---------------------------------------------------------------------------------------------
 
 let passed = 0;

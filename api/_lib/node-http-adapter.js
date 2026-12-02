@@ -26,19 +26,40 @@ function discardRequestBody(req) {
   if (typeof req.resume === 'function') req.resume();
 }
 
+// After the limit is hit, the rest of the body is read and thrown away, up to this many extra bytes
+// and this long. Stopping sooner destroys the socket mid-upload and the client sees EPIPE.
+const OVERSIZE_DRAIN_BYTES = 32 * 1024 * 1024;
+const OVERSIZE_DRAIN_MS = 5000;
+
 export async function readNodeRequestBody(req, maxBodyBytes = configuredMaxBodyBytes()) {
   const chunks = [];
   let total = 0;
-  for await (const chunk of req) {
-    total += chunk.length;
-    if (total > maxBodyBytes) {
-      discardRequestBody(req);
-      const error = new Error('Request body too large.');
-      error.statusCode = 413;
-      error.expose = true;
-      throw error;
+  let timer;
+  let oversize = false;
+  try {
+    for await (const chunk of req) {
+      total += chunk.length;
+      if (total > maxBodyBytes) {
+        if (!oversize) {
+          oversize = true;
+          chunks.length = 0;
+          timer = setTimeout(() => req.destroy(), OVERSIZE_DRAIN_MS);
+        }
+        if (total > maxBodyBytes + OVERSIZE_DRAIN_BYTES) break;
+        continue;
+      }
+      chunks.push(chunk);
     }
-    chunks.push(chunk);
+  } finally {
+    clearTimeout(timer);
+  }
+  if (oversize) {
+    // The caller answers 413 with Connection: close, so the client opens a fresh connection for its next request.
+    const error = new Error('Request body too large.');
+    error.statusCode = 413;
+    error.closeConnection = true;
+    error.expose = true;
+    throw error;
   }
   if (!chunks.length) return undefined;
   const raw = Buffer.concat(chunks).toString('utf8');

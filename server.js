@@ -274,7 +274,7 @@ export function createServer({ ocrCompareModelClient } = {}) {
       const exposedMessage = statusCode < 500 && (err instanceof JobApiError || err?.expose === true);
       return sendJson(res, statusCode, {
         error: exposedMessage ? err.message : (statusCode < 500 ? 'Request failed.' : 'Internal server error.'),
-      });
+      }, err?.closeConnection ? { connection: 'close' } : {});
     }
   });
 }
