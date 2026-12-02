@@ -1,6 +1,27 @@
 export const CURRENT_SCHEMA_VERSION = 2;
 
-const SCHEMA_ADVISORY_LOCK_ID = 741852963;
+// One advisory lock guards every schema or table creation, including the rate limiter's `rate_limits`.
+export const SCHEMA_ADVISORY_LOCK_ID = 741852963;
+const SCHEMA_ALREADY_CURRENT_CODE = 'TA001';
+
+function literalQuery(q, text) {
+  return q(Object.assign([text], { raw: [text] }));
+}
+
+// Single owner of the `rate_limits` DDL. `q` is a tagged-template query function.
+export function createRateLimitsTable(q) {
+  return q`
+      CREATE TABLE IF NOT EXISTS rate_limits (
+        scope text NOT NULL,
+        ip_hash text NOT NULL,
+        count integer NOT NULL DEFAULT 0,
+        failed_auth integer NOT NULL DEFAULT 0,
+        window_start bigint NOT NULL,
+        updated_at timestamptz NOT NULL DEFAULT now(),
+        PRIMARY KEY (scope, ip_hash)
+      )
+    `;
+}
 
 function isMissingSchemaMetaError(err) {
   const code = String(err?.code || '');
@@ -313,17 +334,7 @@ function buildDdlQueries(q) {
     q`ALTER TABLE followup_messages ADD COLUMN IF NOT EXISTS truncation_warning text`,
     q`ALTER TABLE followup_messages ADD COLUMN IF NOT EXISTS created_at timestamptz NOT NULL DEFAULT now()`,
     q`CREATE INDEX IF NOT EXISTS idx_followup_messages_job ON followup_messages(job_id, created_at)`,
-    q`
-      CREATE TABLE IF NOT EXISTS rate_limits (
-        scope text NOT NULL,
-        ip_hash text NOT NULL,
-        count integer NOT NULL DEFAULT 0,
-        failed_auth integer NOT NULL DEFAULT 0,
-        window_start bigint NOT NULL,
-        updated_at timestamptz NOT NULL DEFAULT now(),
-        PRIMARY KEY (scope, ip_hash)
-      )
-    `,
+    createRateLimitsTable(q),
     q`
       CREATE OR REPLACE FUNCTION save_analysis_plan(job_key text, plan_key text, segments jsonb)
       RETURNS SETOF synthesis_segments LANGUAGE plpgsql AS $$
@@ -397,10 +408,26 @@ export function createSchemaEnsurer(sql) {
           return;
         }
         if (typeof sql.transaction === 'function') {
-          await sql.transaction(txn => [
-            txn`SELECT pg_advisory_xact_lock(${SCHEMA_ADVISORY_LOCK_ID})`,
-            ...buildDdlQueries(txn),
-          ]);
+          try {
+            await sql.transaction(txn => [
+              txn`SELECT pg_advisory_xact_lock(${SCHEMA_ADVISORY_LOCK_ID})`,
+              // Re-check the version under the lock: another process may have finished the upgrade
+              // while this one waited. The error rolls this transaction back before any DDL runs.
+              // DO blocks take no bind parameters, so the guard goes in as one literal string.
+              literalQuery(txn, `
+                DO $guard$ BEGIN
+                  IF to_regclass('schema_meta') IS NOT NULL THEN
+                    IF EXISTS (SELECT 1 FROM schema_meta WHERE key = 'title_analyzer' AND version >= ${CURRENT_SCHEMA_VERSION}) THEN
+                      RAISE EXCEPTION 'schema already current' USING ERRCODE = '${SCHEMA_ALREADY_CURRENT_CODE}';
+                    END IF;
+                  END IF;
+                END $guard$
+              `),
+              ...buildDdlQueries(txn),
+            ]);
+          } catch (err) {
+            if (String(err?.code || '') !== SCHEMA_ALREADY_CURRENT_CODE) throw err;
+          }
           return;
         }
         for (const stmt of buildDdlQueries(sql)) {

@@ -1,12 +1,12 @@
 import { createHash } from 'crypto';
 import { neon } from '@neondatabase/serverless';
 import { readOpsJson, storageIsConfigured, writeOpsJson } from './storage.js';
+import { SCHEMA_ADVISORY_LOCK_ID, createRateLimitsTable } from './schema.js';
 
 export const AUTH_FAIL_DELAY_MS = 500;
 export const RATE_LIMIT_READ_TTL_MS = 1000;
 const MAX_CACHE_ENTRIES = 10_000;
 const PRUNE_INTERVAL_MS = 10_000;
-const RATE_LIMIT_TABLE_ADVISORY_LOCK_ID = 741852964;
 const RATE_LIMIT_SCOPES = new Set(['jobs', 'analyze']);
 const memoryMaps = new Map();
 const readCache = new Map();
@@ -267,31 +267,11 @@ async function ensureRateLimitTable(sql) {
       try {
         if (typeof sql.transaction === 'function') {
           await sql.transaction(txn => [
-            txn`SELECT pg_advisory_xact_lock(${RATE_LIMIT_TABLE_ADVISORY_LOCK_ID})`,
-            txn`
-              CREATE TABLE IF NOT EXISTS rate_limits (
-                scope text NOT NULL,
-                ip_hash text NOT NULL,
-                count integer NOT NULL DEFAULT 0,
-                failed_auth integer NOT NULL DEFAULT 0,
-                window_start bigint NOT NULL,
-                updated_at timestamptz NOT NULL DEFAULT now(),
-                PRIMARY KEY (scope, ip_hash)
-              )
-            `,
+            txn`SELECT pg_advisory_xact_lock(${SCHEMA_ADVISORY_LOCK_ID})`,
+            createRateLimitsTable(txn),
           ]);
         } else {
-          await sql`
-            CREATE TABLE IF NOT EXISTS rate_limits (
-              scope text NOT NULL,
-              ip_hash text NOT NULL,
-              count integer NOT NULL DEFAULT 0,
-              failed_auth integer NOT NULL DEFAULT 0,
-              window_start bigint NOT NULL,
-              updated_at timestamptz NOT NULL DEFAULT now(),
-              PRIMARY KEY (scope, ip_hash)
-            )
-          `;
+          await createRateLimitsTable(sql);
         }
       } catch (err) {
         if (!isConcurrentTableCreateError(err)) throw err;
