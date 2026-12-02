@@ -9,8 +9,9 @@ import { disposeAll, jsonResponse, loadIndex, makeJobServer, pngFile, tick } fro
 
 const here = dirname(fileURLToPath(import.meta.url));
 const html = readFileSync(join(here, '../public/index.html'), 'utf8');
+const appJs = readFileSync(join(here, '../public/app.js'), 'utf8');
 const SAMPLE = readFileSync(join(here, 'fixtures/title-opinion-sample.md'), 'utf8');
-const css = html.slice(html.indexOf('<style>') + 7, html.indexOf('</style>')).replace(/\/\*[\s\S]*?\*\//g, '');
+const css = readFileSync(join(here, '../public/app.css'), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
 
 // Flat, ordered rule list: { selectors, decls, media } with media '' for top level.
 function parseRules(source) {
@@ -198,7 +199,7 @@ test('F01 queue: all 400 staged files render, searchable and filterable, with an
 
   app.run("queueView.type = 'pdf'; renderFileList()");
   const smithId = app.run("files.find(f => f.name.startsWith('Deed_Smith')).stageId");
-  assert.match(app.getEl('fileList').innerHTML, new RegExp(`onclick="removeStagedFile\\(${smithId}\\)"`), 'rows remove by stable id, not index');
+  assert.match(app.getEl('fileList').innerHTML, new RegExp(`data-action="remove-staged-file" data-stage-id="${smithId}"`), 'rows remove by stable id, not index');
   app.run(`removeStagedFile(${smithId})`);
   assert.equal(app.run('files.length'), 399);
   assert.equal(app.run("files.some(f => f.name.startsWith('Deed_Smith'))"), false, 'the filtered row removed is the one clicked');
@@ -379,7 +380,8 @@ test('F09 accessibility: live status, focus after Remove, keyboard Add Documents
   const zone2 = openTag('uploadZone2');
   assert.equal(attr(zone2, 'role'), 'button');
   assert.equal(attr(zone2, 'tabindex'), '0');
-  assert.match(attr(zone2, 'onkeydown') || '', /Enter.*' '/);
+  assert.match(appJs, /wireDropZone\('uploadZone2',\s*'fileInput2'\)/);
+  assert.match(appJs, /e\.key === 'Enter' \|\| e\.key === ' '/);
   assert.ok(html.indexOf('id="fileList2"') > html.indexOf('id="fileInput2"'), 'Remove buttons are not nested inside the role=button zone');
   assert.equal(declFor('#fileList2 .file-remove', 'min-height', 1280), '28px');
   assert.equal(declFor('#fileList2 .file-remove', 'min-height', 390), '44px');
@@ -621,7 +623,7 @@ test('BF5 dismiss focus: dismissing the file summary or the last-run card moves 
   app.getEl('uploadZone').focus = () => { zone++; };
   app.getEl('uploadZone2').focus = () => { zone2++; };
   await app.ctx.handleFiles([new File(['PK'], 'memo.docx', { type: 'application/msword' })]);
-  assert.match(app.getEl('intakeSummary').innerHTML, /onclick="dismissIntakeSummary\('home'\)"/);
+  assert.match(app.getEl('intakeSummary').innerHTML, /data-action="dismiss-intake-summary" data-lane="home"/);
   app.run("dismissIntakeSummary('home')");
   assert.equal(app.getEl('intakeSummary').innerHTML, '');
   assert.equal(zone, 1);
@@ -651,8 +653,8 @@ test('BF6 announcements: reading progress speaks at start and each quarter only;
   assert.equal(app.getEl('intakeProgressText').textContent, '', 'visible counter clears when done');
   assert.match(app.getEl('homeStatus').textContent, /^Added 400 of 400 files\./, 'the finish is the intake summary');
 
-  assert.match(html, /getElementById\('queueSearch'\)\.addEventListener\('input'[\s\S]{0,160}announceQueueView\(QUEUE_SEARCH_ANNOUNCE_DELAY_MS\)/);
-  assert.match(html, /getElementById\('queueFilter'\)\.addEventListener\('change'[\s\S]{0,120}announceQueueView\(\)/);
+  assert.match(appJs, /getElementById\('queueSearch'\)\.addEventListener\('input'[\s\S]{0,160}announceQueueView\(QUEUE_SEARCH_ANNOUNCE_DELAY_MS\)/);
+  assert.match(appJs, /getElementById\('queueFilter'\)\.addEventListener\('change'[\s\S]{0,120}announceQueueView\(\)/);
   app.run("queueView.query = 'deed-00'; renderFileList(); announceQueueView(QUEUE_SEARCH_ANNOUNCE_DELAY_MS)");
   assert.match(app.getEl('homeStatus').textContent, /^Added 400/, 'search results wait for typing to pause');
   await tick(5);

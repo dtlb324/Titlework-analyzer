@@ -1,6 +1,13 @@
 .git/
-.DS_Store
+**/.DS_Store
 node_modules/
+.env*
+!.env.example
+.tmp-gcloud/
+scripts/ocr-comparison-results/
+scripts/sample-docs/
+eval/compare/
+test/
 
 .claude/
 .cursor/

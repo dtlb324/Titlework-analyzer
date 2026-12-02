@@ -554,11 +554,17 @@ test('H14: local abstraction checkpoints expire after a day and are pruned at st
       [key]: JSON.stringify({ savedAt: dayAgo, entries: [{ localIndex: 0, abstract: 'stale' }] }),
       'unrelated-key': 'kept',
     });
-    app.ctx.localStorage = storage;
+    const legacyLocal = listableStorage({
+      'title-analyzer-abstraction:legacy': JSON.stringify({ savedAt: Date.now(), entries: [{ localIndex: 0, abstract: 'legacy' }] }),
+      'unrelated-key': 'kept',
+    });
+    app.ctx.sessionStorage = storage;
+    app.ctx.localStorage = legacyLocal;
     assert.equal(app.ctx.loadAbstractionCheckpoint(files, 0, 'home').entries.length, 0);
     assert.equal(storage.getItem(key), null);
     app.ctx.pruneExpiredAbstractionCheckpoints();
-    assert.deepEqual(storage.keys().sort(), ['title-analyzer-abstraction:fresh', 'unrelated-key']);
+    assert.deepEqual(storage.keys().sort(), ['title-analyzer-abstraction:fresh', 'title-analyzer-abstraction:legacy', 'unrelated-key']);
+    assert.deepEqual(legacyLocal.keys().sort(), ['unrelated-key']);
   } finally {
     disposeAll();
   }

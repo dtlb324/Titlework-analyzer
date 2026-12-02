@@ -1,5 +1,6 @@
 import { createHash } from 'crypto';
 import { hasKeyIllegibleMarker, validateAbstractQuality } from '../../public/ocr-accuracy.js';
+import { clampInt, createTimeoutSignal } from './config-utils.js';
 import { abstractionApiKeyError, invokeModel, isGeminiModel, sanitizeModelClientError, shouldUseOpenRouter } from './model-client.js';
 import { callLeaseMs, chunkLeaseLostError, isChunkLeaseLostError, renewChunkLease } from './abstraction-lease.js';
 import { deleteGeminiFile, getGeminiFileApiConfig, shouldUseGeminiFileApi, uploadGeminiFile } from './gemini-files.js';
@@ -64,12 +65,6 @@ export const BATCH_ABSTRACT_RESPONSE_SCHEMA = {
   },
 };
 
-function clampInt(raw, fallback, min, max) {
-  const value = Number(raw);
-  if (!Number.isFinite(value)) return fallback;
-  return Math.max(min, Math.min(max, Math.floor(value)));
-}
-
 export const ABSTRACTION_PROMPT = `You are an expert oil and gas title attorney abstracting a single courthouse instrument. Be accurate, concise, and cautious. Extract only what is clearly visible.
 
 Respond in this exact format - no extra commentary:
@@ -97,13 +92,13 @@ Write ILLEGIBLE - VERIFY MANUALLY only for text that is present (or clipped/obsc
 
 export function getAbstractionConfig() {
   return {
-    requestEnvelopeSafeBytes: REQUEST_ENVELOPE_SAFE_BYTES,
-    model: ABSTRACT_MODEL,
-    maxTokens: ABSTRACT_MAX_TOKENS,
+    requestEnvelopeSafeBytes: clampInt(process.env.REQUEST_ENVELOPE_SAFE_BYTES, REQUEST_ENVELOPE_SAFE_BYTES, 100_000, 20_000_000),
+    model: resolveAbstractModel(),
+    maxTokens: clampInt(process.env.ABSTRACT_MAX_TOKENS, ABSTRACT_MAX_TOKENS, 512, 4096),
     escalationModel: resolveEscalationModel(),
     escalationMaxTokens: resolveEscalationMaxTokens(),
-    maxAttempts: DEFAULT_MAX_ATTEMPTS,
-    upstreamTimeoutMs: UPSTREAM_TIMEOUT_MS,
+    maxAttempts: clampInt(process.env.ABSTRACTION_MAX_ATTEMPTS, DEFAULT_MAX_ATTEMPTS, 1, 12),
+    upstreamTimeoutMs: clampInt(process.env.ABSTRACTION_UPSTREAM_TIMEOUT_MS || process.env.CLOUD_RUN_UPSTREAM_TIMEOUT_MS, UPSTREAM_TIMEOUT_MS, 10_000, 300_000),
   };
 }
 
@@ -164,20 +159,20 @@ export function buildRenderedImageBlocks(pages) {
   });
 }
 
-function isPdfChunk(chunk) {
-  return !chunk.renderedImages && (chunk.mediaType === 'application/pdf' || /\.pdf$/i.test(chunk.originalFilename || ''));
+export function isPdfChunk(chunk) {
+  return !chunk?.renderedImages && (chunk?.mediaType === 'application/pdf' || /\.pdf$/i.test(chunk?.originalFilename || ''));
 }
 
 function isPotentiallySplittablePdfChunk(chunk) {
   return isPdfChunk(chunk) && (!chunk.pageStart || !chunk.pageEnd || chunk.pageEnd > chunk.pageStart);
 }
 
-function isImageChunk(chunk) {
-  return /^image\/[-+.a-z0-9]+$/i.test(chunk.mediaType || '');
+export function isImageChunk(chunk) {
+  return /^image\/[-+.a-z0-9]+$/i.test(chunk?.mediaType || '');
 }
 
-function isCsvChunk(chunk) {
-  return !chunk.renderedImages && (chunk.mediaType === 'text/csv' || /\.csv$/i.test(chunk.originalFilename || ''));
+export function isCsvChunk(chunk) {
+  return !chunk?.renderedImages && (chunk?.mediaType === 'text/csv' || /\.csv$/i.test(chunk?.originalFilename || ''));
 }
 
 function inlineRawBytesLimit() {
@@ -501,15 +496,6 @@ export function validateAbstractPersistenceInput(input) {
     return { valid: false, reason: 'abstractText is required.' };
   }
   return { valid: true };
-}
-
-function createTimeoutSignal(ms) {
-  if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
-    return { signal: AbortSignal.timeout(ms), cleanup() {} };
-  }
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), ms);
-  return { signal: controller.signal, cleanup: () => clearTimeout(timeout) };
 }
 
 export function classifyAbstractionError(err) {
@@ -1304,7 +1290,7 @@ export function extractRetryAfterMs(err) {
   return 0;
 }
 
-async function claimChunkWithLease(store, chunk, workerId, leaseMs, maxAttempts) {
+export async function claimChunkWithLease(store, chunk, workerId, leaseMs, maxAttempts) {
   if (store.claimChunkForAbstraction) {
     return await store.claimChunkForAbstraction(chunk.jobId, chunk.id, {
       workerId,
@@ -1541,69 +1527,6 @@ export async function processChunkAbstraction(chunk, options = {}) {
     }
     return { status: 'failed', chunkId: processingChunk.id, failure };
   }
-}
-
-export async function processJobAbstraction(jobId, options = {}) {
-  const store = options.store;
-  if (!store) throw new Error('A job store is required.');
-  if (store.resetStaleProcessingChunks) {
-    await store.resetStaleProcessingChunks(jobId, options.staleProcessingMs || STALE_PROCESSING_MS);
-  }
-  const job = await store.getJob(jobId);
-  if (!job) {
-    const error = new Error('Job not found.');
-    error.statusCode = 404;
-    throw error;
-  }
-  if (job.status === 'canceled') {
-    const error = new Error('Job has been canceled.');
-    error.statusCode = 409;
-    throw error;
-  }
-  if (store.updateJob && !['abstracting', 'synthesizing', 'partial_failed', 'failed'].includes(job.status)) {
-    await store.updateJob(jobId, { status: 'abstracting', currentPhase: 'Starting server-side abstraction' });
-  }
-  let completed = 0;
-  let failed = 0;
-  for (let pass = 0; pass < 20; pass++) {
-    const refreshed = await store.getJob(jobId);
-    if (!refreshed || refreshed.status === 'canceled') break;
-    const chunks = await store.listChunks(jobId);
-    const now = Date.now();
-    const work = chunks.filter(chunk => {
-      if (chunk.uploadStatus !== 'uploaded') return false;
-      const status = chunk.abstractionStatus || 'pending';
-      if (status === 'pending') return true;
-      if (status === 'retry_wait') {
-        const retryAt = chunk.abstractionRetryAt ? Date.parse(chunk.abstractionRetryAt) : 0;
-        return !retryAt || retryAt <= now;
-      }
-      return false;
-    });
-    if (!work.length) break;
-    for (const chunk of work) {
-      const result = await processChunkAbstraction(chunk, {
-        ...options,
-        store,
-        sequenceIndex: chunk.chunkOrder || 0,
-      });
-      if (result.status === 'completed') completed += 1;
-      else if (result.status === 'failed') failed += 1;
-    }
-  }
-  const status = store.getAbstractionStatus
-    ? await store.getAbstractionStatus(jobId)
-    : { completed, failed, total: completed + failed };
-  return {
-    total: status.total ?? 0,
-    completed: status.completed ?? completed,
-    failed: status.failed ?? failed,
-    pending: status.pending ?? 0,
-    processing: status.processing ?? 0,
-    retry_wait: status.retry_wait ?? 0,
-    failedChunks: status.failedChunks || [],
-    job: status.job || await store.getJob(jobId),
-  };
 }
 
 export async function retryChunkAbstraction(jobId, chunkId, options = {}) {

@@ -1,6 +1,7 @@
 import { createServer } from 'http';
 import { fileURLToPath } from 'url';
 import { runWorkerLoop, runWorkerDrain } from './api/_lib/cloud-run-worker.js';
+import { redactSecrets } from './api/_lib/config-utils.js';
 import { secureCompare } from './api/_lib/jobs.js';
 import { getRuntimeInfo, isProductionRuntime } from './api/_lib/runtime-info.js';
 
@@ -90,7 +91,7 @@ export function createWorkerHealthServer({ drain, signal } = {}) {
         .catch(err => {
           console.error(JSON.stringify({
             event: 'worker_drain_error',
-            reason: err?.message || String(err),
+            reason: redactSecrets(err),
           }));
           writeJson(res, 500, { ok: false, error: 'Drain failed.' });
         })
@@ -130,7 +131,7 @@ export async function startWorker() {
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   startWorker().catch(err => {
-    console.error(JSON.stringify({ event: 'worker_fatal_error', reason: err?.message || String(err) }));
+    console.error(JSON.stringify({ event: 'worker_fatal_error', reason: redactSecrets(err) }));
     process.exit(1);
   });
 }

@@ -1,5 +1,5 @@
 import { ABSTRACTION_PROMPT, buildAbstractMessagesForChunk, getAbstractionConfig } from './_lib/abstraction.js';
-import { requireJobPassword, setJobSecurityHeaders } from './_lib/jobs.js';
+import { enforceJobRateLimit, publicRequestId, requireJobPassword, setJobSecurityHeaders } from './_lib/auth.js';
 import { isProductionRuntime } from './_lib/runtime-info.js';
 import { geminiApiKeyError, invokeGeminiGenerateContent, resolveGeminiThinkingConfig } from './_lib/gemini-request.js';
 import { invokeAnthropicModel, invokeAnthropicModelStream, isAnthropicModel, NON_STREAMING_MAX_TOKENS, sanitizeModelClientError } from './_lib/model-client.js';
@@ -266,14 +266,6 @@ function estimateOpenRouterCost(id, usage, reportedCostUsd, costSource) {
   };
 }
 
-// OpenRouter mode only: also remove the literal OPENROUTER_API_KEY (the prefix patterns miss non-sk-or keys).
-// Redact before sanitizeModelClientError truncates, so a key cut at the length limit cannot leak a prefix.
-function sanitizeOpenRouterError(error) {
-  const key = process.env.OPENROUTER_API_KEY || '';
-  const message = String(error?.message || error || 'Unknown error');
-  return sanitizeModelClientError(key.length >= 8 ? message.split(key).join('[REDACTED]') : message);
-}
-
 export function createOcrCompareHandler({ modelClient = invokeLabModel } = {}) {
   let active = false;
   function beforeAuth(_req, res) {
@@ -289,11 +281,13 @@ export function createOcrCompareHandler({ modelClient = invokeLabModel } = {}) {
   }
   async function handler(req, res) {
     setJobSecurityHeaders(res);
+    const requestId = publicRequestId(req?.headers?.['x-request-id']);
     if (!beforeAuth(req, res)) return;
     // No password is needed only for local use: APP_PASSWORD unset and not a production runtime.
     // Production with APP_PASSWORD unset is refused here, so past this line unset means local.
     const passwordRequired = Boolean(process.env.APP_PASSWORD);
-    if (!(await requireJobPassword(req, res))) return;
+    if (!(await requireJobPassword(req, res, requestId))) return;
+    if (!(await enforceJobRateLimit(req, res, requestId))) return;
     if (!['GET', 'POST'].includes(req.method)) return res.status(405).json({ error: 'Method not allowed.' });
     let pair;
     try { pair = models(); }
@@ -327,7 +321,7 @@ export function createOcrCompareHandler({ modelClient = invokeLabModel } = {}) {
           const usage = withThinkingTokens(result.usage || {});
           return { ...model, text, fields: fieldsFromText(text), usage, latencyMs: Date.now() - started, stopReason: result.stopReason || null, modelVersion: result.model || model.id, ...(viaOpenRouter ? estimateOpenRouterCost(model.id, usage, result.costUsd, result.costSource) : estimateCost(model.id, usage)) };
         } catch (error) {
-          return { ...model, error: viaOpenRouter ? sanitizeOpenRouterError(error) : sanitizeModelClientError(error), latencyMs: Date.now() - started };
+          return { ...model, error: sanitizeModelClientError(error), latencyMs: Date.now() - started };
         }
       }));
       return res.status(200).json({ filename: upload.filename, pageCount: upload.pages.length, inputMode: 'rendered_images', models: results });

@@ -12,6 +12,7 @@ if (!StubElement.prototype.removeAttribute) StubElement.prototype.removeAttribut
 const here = dirname(fileURLToPath(import.meta.url));
 const SAMPLE = readFileSync(join(here, 'fixtures/title-opinion-sample.md'), 'utf8');
 const INDEX = readFileSync(join(here, '../public/index.html'), 'utf8');
+const CSS = readFileSync(join(here, '../public/app.css'), 'utf8');
 const tests = [];
 function test(name, fn) { tests.push({ name, fn }); }
 
@@ -474,7 +475,7 @@ test('R08 phone layout: owner cells carry stacking labels and the <=560px rules 
   const app = loadIndex({ fetchImpl: async () => jsonResponse(404, {}) });
   const html = app.ctx.renderResultsDashboard(app.ctx.parseTitleOpinion(SAMPLE), SAMPLE, { askInputId: 'jobFollowupInput' });
   assert.match(html, /<td[^>]*data-label="Decimal"/);
-  const css = INDEX.slice(0, INDEX.indexOf('</style>'));
+  const css = CSS;
   const phone = css.slice(css.indexOf('@media (max-width: 560px)'));
   assert.ok(css.includes('@media (max-width: 560px)'), 'a <=560px block exists');
   assert.match(phone, /\.rd-owners[^{]*\{[^}]*display:\s*block/, 'owner table stacks');
@@ -545,7 +546,7 @@ test('C02 semantics: captions, scoped headers, a summary heading, and the closed
   assert.equal((html.split('<details class="rd-raw')[0].match(/<caption/g) || []).length, 2, 'owners and chain tables have captions');
   assert.ok(!/<th(?=[\s>])(?![^>]*scope="col")[^>]*>/.test(html.split('<details class="rd-raw')[0]), 'every dashboard header cell has scope="col"');
   assert.match(html, /<h3 class="rd-eyebrow"[^>]*>Executive summary<\/h3>/);
-  const css = INDEX.slice(0, INDEX.indexOf('</style>'));
+  const css = CSS;
   assert.match(css, /\.recent-jobs-toolbar:not\(:hover\):not\(:focus-within\) \.recent-jobs-hint \{[^}]*display:\s*none/, 'closed tooltip takes no layout space');
 });
 

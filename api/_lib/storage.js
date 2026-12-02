@@ -1,12 +1,8 @@
+import { clampInt } from './config-utils.js';
+
 const DEFAULT_MAX_UPLOAD_BYTES = 100 * 1024 * 1024;
 const DEFAULT_SIGNED_URL_TTL_MS = 15 * 60 * 1000;
 export const ALLOWED_CONTENT_TYPES = ['application/pdf', 'text/csv', 'image/jpeg', 'image/png', 'image/gif', 'image/webp'];
-
-function clampInt(raw, fallback, min, max) {
-  const value = Number(raw);
-  if (!Number.isFinite(value)) return fallback;
-  return Math.max(min, Math.min(max, Math.floor(value)));
-}
 
 export function getStorageConfig() {
   const bucket = process.env.GCS_BUCKET || process.env.GOOGLE_CLOUD_STORAGE_BUCKET || process.env.STORAGE_BUCKET || '';

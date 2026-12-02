@@ -1,4 +1,5 @@
 
+import { createTimeoutSignal } from './config-utils.js';
 import { deleteGeminiFiles } from './gemini-files.js';
 
 const DEFAULT_GEMINI_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta';
@@ -222,15 +223,6 @@ export function geminiApiKeyError() {
   return 'GEMINI_API_KEY is required for Gemini models. Create a key at https://aistudio.google.com/apikey and set GEMINI_API_KEY on Cloud Run.';
 }
 
-function createDefaultTimeoutSignal(ms) {
-  if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
-    return { signal: AbortSignal.timeout(ms), cleanup() {} };
-  }
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), ms);
-  return { signal: controller.signal, cleanup: () => clearTimeout(timeout) };
-}
-
 function extractGeminiErrorMessage(errorField, fallback) {
   if (typeof errorField === 'string' && errorField.trim()) return errorField;
   if (errorField && typeof errorField === 'object') {
@@ -277,7 +269,7 @@ export async function invokeGeminiGenerateContent(request, options = {}) {
   const timeoutMs = Number(options.timeoutMs) || 240_000;
   const timeout = options.createTimeoutSignal
     ? options.createTimeoutSignal(timeoutMs)
-    : createDefaultTimeoutSignal(timeoutMs);
+    : createTimeoutSignal(timeoutMs);
 
   const cleanupFileNames = collectGeminiFileNamesFromMessages(request.messages);
   try {
