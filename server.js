@@ -134,6 +134,21 @@ function streamFile(req, res, filePath) {
   stream.pipe(res);
 }
 
+// gzip is allowed when Accept-Encoding gives it q>0, or gives * q>0 and does not name gzip with q=0.
+function acceptsGzip(header) {
+  let gzipQ = null;
+  let starQ = null;
+  for (const part of String(header || '').split(',')) {
+    const [coding, ...params] = part.trim().toLowerCase().split(';').map(v => v.trim());
+    const qParam = params.find(v => v.startsWith('q='));
+    const q = qParam === undefined ? 1 : Number(qParam.slice(2));
+    if (!Number.isFinite(q)) continue;
+    if (coding === 'gzip') gzipQ = q;
+    else if (coding === '*') starQ = q;
+  }
+  return (gzipQ ?? starQ ?? 0) > 0;
+}
+
 function normalizeEtag(value) {
   return String(value || '').trim().replace(/^W\//, '');
 }
@@ -171,8 +186,7 @@ async function sendStaticFile(req, res, filePath, fileStat, contentType, cacheCo
     return;
   }
   const compressible = /^(?:text\/|application\/(?:json|javascript|wasm)|image\/svg\+xml)/i.test(contentType);
-  const acceptsGzip = /\bgzip\b/i.test(String(req.headers['accept-encoding'] || ''));
-  if (compressible && acceptsGzip && fileStat.size >= 1024 && req.method !== 'HEAD') {
+    if (compressible && acceptsGzip(req.headers['accept-encoding']) && fileStat.size >= 1024 && req.method !== 'HEAD') {
     res.writeHead(200, { ...baseHeaders, 'content-encoding': 'gzip' });
     const stream = createReadStream(filePath);
     const gzip = createGzip({ level: 6 });

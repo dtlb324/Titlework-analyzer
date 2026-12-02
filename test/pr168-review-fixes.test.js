@@ -374,6 +374,21 @@ test('static files: the ETag changes when the bytes change, even with the same s
   });
 });
 
+test('static files: gzip is skipped for gzip;q=0 and *;q=0 and sent for a plain gzip', async () => {
+  await withStaticServer(async ({ send, fs, file, path }) => {
+    await fs.writeFile(file, 'a'.repeat(1600));
+    const enc = async value => (await send(path, { 'Accept-Encoding': value })).headers['content-encoding'] || 'identity';
+    assert.equal(await enc('gzip'), 'gzip');
+    assert.equal(await enc('gzip;q=0, identity;q=1'), 'identity');
+    assert.equal(await enc('gzip;q=0.0'), 'identity');
+    assert.equal(await enc('*;q=0'), 'identity');
+    assert.equal(await enc('*'), 'gzip');
+    assert.equal(await enc('gzip;q=0, *;q=1'), 'identity');
+    assert.equal(await enc('identity'), 'identity');
+    assert.equal((await send(path, { 'Accept-Encoding': 'gzip;q=0' })).headers.vary, 'Accept-Encoding');
+  });
+});
+
 // ---------------------------------------------------------------------------------------------
 
 let passed = 0;
