@@ -33,10 +33,11 @@ export function delayAuthFailure() {
 function lruSet(map, key, value, maxEntries = MAX_CACHE_ENTRIES) {
   if (map.has(key)) map.delete(key);
   map.set(key, value);
-  while (map.size > maxEntries) {
-    const oldestKey = map.keys().next().value;
-    if (oldestKey === undefined) break;
-    map.delete(oldestKey);
+  // Entries holding an unflushed count are never evicted: dropping one loses that count.
+  // Pending entries leave the cache when they flush or when their window ends (pruneReadCache).
+  for (const [oldKey, oldValue] of map) {
+    if (map.size <= maxEntries) break;
+    if (oldKey !== key && !(oldValue?.pendingCount > 0)) map.delete(oldKey);
   }
 }
 

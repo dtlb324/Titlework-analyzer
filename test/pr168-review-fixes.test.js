@@ -76,6 +76,34 @@ test('rate limiter creates rate_limits under the schema migration lock', async (
   assert.equal((await db.query(`SELECT to_regclass('rate_limits')::text AS t`)).rows[0].t, 'rate_limits');
 });
 
+// ---- Item 4: rate-limit cache keeps pending deltas -----------------------------------------
+
+test('rate limit cache: a full cache never drops an unflushed count', async () => {
+  const realNow = Date.now;
+  let now = 1_800_000_000_000;
+  Date.now = () => now;
+  const records = new Map();
+  resetSharedRateLimits();
+  globalThis.__TITLE_ANALYZER_RATE_LIMIT_BACKEND__ = {
+    read: async key => records.get(key) ?? { data: null, generation: 0 },
+    write: async (key, entry, generation) => { records.set(key, { data: { ...entry }, generation: generation + 1 }); },
+  };
+  try {
+    const request = (ip, update) => mutateSharedRateLimit({ scope: 'jobs', ip, windowMs: 60_000, update });
+    const submit = () => request('operator', e => ++e.count);
+    assert.equal(await submit(), 1);
+    assert.equal(await submit(), 2); // held as a pending delta in the cache
+    for (let i = 0; i < 10_000; i++) await request(`observer-${i}`, e => e.count); // fill the cache to its cap
+    now += 1001;
+    assert.equal(await submit(), 3);
+    assert.deepEqual([...records.values()].map(r => r.data.count), [3]);
+  } finally {
+    Date.now = realNow;
+    delete globalThis.__TITLE_ANALYZER_RATE_LIMIT_BACKEND__;
+    resetSharedRateLimits();
+  }
+});
+
 // ---------------------------------------------------------------------------------------------
 
 let passed = 0;
