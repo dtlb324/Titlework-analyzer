@@ -257,11 +257,6 @@ test('Security: public/index.html and public/app.js have zero inline handlers an
     assert.equal(sessionStore.has('title-analyzer-abstraction:test:0'), true, 'Expected checkpoint stored in sessionStorage');
     assert.equal(localStore.has('title-analyzer-abstraction:test:0'), false, 'Expected checkpoint not written to localStorage');
 
-    // Bounded LRU map check (cap = 3)
-    const testMap = new Map();
-    for (const k of ['j1', 'j2', 'j3', 'j4']) app.ctx.setBoundedMap(testMap, k, [k]);
-    assert.equal(testMap.size, 3);
-    assert.deepEqual([...testMap.keys()], ['j2', 'j3', 'j4']);
   } finally {
     disposeAll();
   }

@@ -370,39 +370,6 @@ Rules:
 - Do NOT add narrative paragraphs between table rows.
 - Flag gaps explicitly instead of inventing links.`;
 
-// Bound only caches that can be refetched from the server (abstracts). State the user can still act on
-// (pending follow-ups, answered follow-ups, retained source files) lives in plain Maps and is never evicted.
-const MAX_SESSION_JOB_CACHE_ENTRIES = 3;
-
-function isJobOnScreen(jobId) {
-  try {
-    const route = parseRoute();
-    return jobId === activeJobId || jobId === rdLatestJob.jobId || (route.name === 'job' && route.jobId === jobId);
-  } catch {
-    return false;
-  }
-}
-
-// A read counts as use: it moves the entry to the newest end so the eviction order is true LRU.
-function getBoundedMap(map, key) {
-  if (!map || !map.has(key)) return undefined;
-  const value = map.get(key);
-  map.delete(key);
-  map.set(key, value);
-  return value;
-}
-
-function setBoundedMap(map, key, value, maxEntries = MAX_SESSION_JOB_CACHE_ENTRIES) {
-  if (!map || !key) return value;
-  if (map.has(key)) map.delete(key);
-  map.set(key, value);
-  for (const oldKey of map.keys()) {
-    if (map.size <= maxEntries) break;
-    if (oldKey !== key && !isJobOnScreen(oldKey)) map.delete(oldKey);
-  }
-  return value;
-}
-
 const APP_PASSWORD_STORAGE_KEY = 'app_password';
 const APP_PASSWORD_REMEMBER_KEY = 'app_password_remember';
 
@@ -6127,7 +6094,7 @@ function jobHasHighDpiCandidates(job) {
   if (failedDocumentCount(job.failedDocuments) > 0 || (job.failedChunks || 0) > 0 || (job.status === 'failed' && jobStoppedPhaseIndex(job) === 1)) {
     return true;
   }
-  const cachedAbstracts = getBoundedMap(sessionAbstractsByJob, job.id);
+  const cachedAbstracts = sessionAbstractsByJob.get(job.id);
   if (Array.isArray(cachedAbstracts) && cachedAbstracts.length) {
     return findHighDpiRereadCandidates(cachedAbstracts, sourceFiles, { includeMissing: true }).length > 0;
   }
@@ -6183,7 +6150,7 @@ async function rereadFlaggedPdfsAsHighDpi() {
         abstract: reread.abstract,
       };
     }
-    if (jobId) setBoundedMap(sessionAbstractsByJob, jobId, documentAbstracts.slice());
+    if (jobId) sessionAbstractsByJob.set(jobId, documentAbstracts.slice());
     const tract = document.getElementById('tractDescription')?.value || '';
     const ctx = document.getElementById('contextNotes')?.value || '';
     updateProgress(88, 'Re-synthesizing chain of title after high-DPI re-read...', null);
@@ -6276,7 +6243,7 @@ async function rereadJobPdfsAsHighDpi(job) {
     try {
       rawAbstracts = await fetchServerAbstracts(job.id);
     } catch {
-      rawAbstracts = getBoundedMap(sessionAbstractsByJob, job.id) || [];
+      rawAbstracts = sessionAbstractsByJob.get(job.id) || [];
     }
     const mergedAbstracts = groupAbstractsBySourceDocument(rawAbstracts);
     const candidates = findHighDpiRereadCandidates(mergedAbstracts, sourceFiles, { includeMissing: true });
@@ -6301,7 +6268,7 @@ async function rereadJobPdfsAsHighDpi(job) {
         mergedAbstracts.push(updatedEntry);
       }
     }
-    setBoundedMap(sessionAbstractsByJob, job.id, mergedAbstracts.slice());
+    sessionAbstractsByJob.set(job.id, mergedAbstracts.slice());
     if (isHomeRunJob(job.id)) {
       documentAbstracts = mergedAbstracts.slice();
     }
@@ -6631,7 +6598,7 @@ async function runStagedAnalysis(files, runOptions = {}) {
       const serverAbstraction = await runServerDocumentAbstraction(job.id, files, items, run);
       if (isAnalysisCanceled(run)) return;
       documentAbstracts = groupAbstractsBySourceDocument(serverAbstraction.abstracts);
-      setBoundedMap(sessionAbstractsByJob, job.id, documentAbstracts.slice());
+      sessionAbstractsByJob.set(job.id, documentAbstracts.slice());
       usedServerAbstraction = true;
       serverAbstractionFailedCount = serverAbstraction.failedChunkCount;
     } catch (serverErr) {
@@ -6654,7 +6621,7 @@ async function runStagedAnalysis(files, runOptions = {}) {
       const browserAbstracts = groupAbstractsBySourceDocument(await runDocumentAbstraction(files, 0, items, showAllProgress, 'initial', job.id, run));
       if (isAnalysisCanceled(run)) return;
       documentAbstracts = browserAbstracts;
-      setBoundedMap(sessionAbstractsByJob, job.id, documentAbstracts.slice());
+      sessionAbstractsByJob.set(job.id, documentAbstracts.slice());
     } catch (e) {
       if (isAnalysisCanceled(run)) return;
       const completedOnFailure = completedDocumentsForJob(activeJobCompletedDocuments, files.length);
@@ -7290,7 +7257,7 @@ async function analyzeAdditional(additionalOptions = {}) {
   } else {
     allAbstracts = groupAbstractsBySourceDocument([...priorAbstracts, ...newAbstracts]);
   }
-  setBoundedMap(sessionAbstractsByJob, job.id, allAbstracts.slice());
+  sessionAbstractsByJob.set(job.id, allAbstracts.slice());
 
   const addedAbstractCount = (usedServerAbstraction && importedContinuation)
     ? Math.max(0, allAbstracts.length - priorCount)

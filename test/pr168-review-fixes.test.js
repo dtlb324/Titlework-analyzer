@@ -239,10 +239,6 @@ test('session caches: a fourth simultaneous follow-up keeps the first pending ca
 test('session caches: retained source files for a fourth job do not evict the first job\'s high-DPI recovery', async () => {
   const app = loadIndex({ fetchImpl: async () => jsonResponse(200, {}) });
   try {
-    // These two sites run inside the Build and add-documents flows. The retained files must go in unbounded.
-    const appJs = readFileSync(new URL('../public/app.js', import.meta.url), 'utf8');
-    assert.doesNotMatch(appJs, /setBoundedMap\(\s*sessionSourceFilesByJob/);
-    assert.doesNotMatch(appJs, /setBoundedMap\(\s*jobFollowup(?:Pending|History)ByJob/);
     const files = app.run('sessionSourceFilesByJob');
     for (let i = 1; i <= 4; i++) files.set(`job_pdf_${i}`, [new File(['%PDF-1.4'], `deed${i}.pdf`, { type: 'application/pdf' })]);
     app.ctx.renderJobActions({ id: 'job_pdf_1', status: 'failed', failedDocuments: 1, failedChunks: 1 });
@@ -252,21 +248,16 @@ test('session caches: retained source files for a fourth job do not evict the fi
   }
 });
 
-test('session caches: the abstracts cache is a true LRU and never evicts the job on screen', async () => {
+test('session caches: sessionAbstractsByJob is unbounded, so a failed job keeps its high-DPI button', async () => {
   const app = loadIndex({ fetchImpl: async () => jsonResponse(200, {}) });
   try {
-    const map = new Map();
-    app.ctx.location.hash = '#/';
-    for (const k of ['j1', 'j2', 'j3']) app.ctx.setBoundedMap(map, k, [k]);
-    assert.deepEqual(app.ctx.getBoundedMap(map, 'j1'), ['j1']); // a read refreshes recency
-    app.ctx.setBoundedMap(map, 'j4', ['j4']);
-    assert.deepEqual([...map.keys()].sort(), ['j1', 'j3', 'j4']);
-
-    const shown = new Map();
-    app.ctx.location.hash = '#/job/j1';
-    for (const k of ['j1', 'j2', 'j3', 'j4']) app.ctx.setBoundedMap(shown, k, [k]);
-    assert.ok(shown.has('j1'), 'the job on screen was evicted');
-    assert.equal(shown.size, 3);
+    const appJs = readFileSync(new URL('../public/app.js', import.meta.url), 'utf8');
+    assert.doesNotMatch(appJs, /BoundedMap|MAX_SESSION_JOB_CACHE_ENTRIES|isJobOnScreen/);
+    const abstracts = app.run('sessionAbstractsByJob');
+    for (let i = 1; i <= 5; i++) abstracts.set(`job_${i}`, [{ filename: `deed${i}.pdf` }]);
+    assert.equal(abstracts.size, 5);
+    assert.equal(app.ctx.setBoundedMap, undefined);
+    assert.equal(app.ctx.getBoundedMap, undefined);
   } finally {
     disposeAll();
   }
