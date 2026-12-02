@@ -1,6 +1,6 @@
 {
   "name": "title-analyzer",
-  "version": "2.7.1",
+  "version": "2.8.0",
   "description": "Mineral Title Chain Analyzer for landmen",
   "type": "module",
   "private": true,
