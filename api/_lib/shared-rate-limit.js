@@ -478,7 +478,11 @@ export async function mutateSharedRateLimit({ scope, ip, windowMs, update }) {
       && cached.flushedAt > 0
       && (Date.now() - cached.flushedAt) <= RATE_LIMIT_READ_TTL_MS) {
       // Holding a new pending delta: persist the oldest one first if the pending cache is full.
-      await makeRoomForPending(key, mode);
+      // The room check and the insert below run with no await between them, so concurrent
+      // admissions cannot all pass the check and then all insert.
+      while (!pendingCache.has(key) && pendingCache.size >= MAX_PENDING_ENTRIES) {
+        await flushOldestPending(mode);
+      }
       cached.entry = preview.next;
       cached.pendingCount = (cached.pendingCount || 0) + preview.countDelta;
       cached.pendingWindowStart = cached.pendingWindowStart ?? preview.next.windowStart;
@@ -513,13 +517,11 @@ async function serialized(key, run) {
 
 // Persist the oldest pending delta and move it out of pendingCache. A store error fails the call closed
 // and leaves the delta in place.
-async function makeRoomForPending(key, mode) {
-  while (!pendingCache.has(key) && pendingCache.size >= MAX_PENDING_ENTRIES) {
-    const oldKey = pendingCache.keys().next().value;
-    await serialized(oldKey, async () => {
-      const current = pendingCache.get(oldKey);
-      if (!current) return;
-      await flushEntry(mode, current.scope, current.ip, current.windowMs, entry => entry.count);
-    });
-  }
+async function flushOldestPending(mode) {
+  const oldKey = pendingCache.keys().next().value;
+  await serialized(oldKey, async () => {
+    const current = pendingCache.get(oldKey);
+    if (!current) return;
+    await flushEntry(mode, current.scope, current.ip, current.windowMs, entry => entry.count);
+  });
 }

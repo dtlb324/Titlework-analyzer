@@ -408,6 +408,35 @@ test('node http adapter: a 413 closes its connection, so the next request succee
   });
 });
 
+test('rate limit cache: concurrent admissions never push pending past the cap', async () => {
+  const realNow = Date.now;
+  Date.now = () => 1_800_000_000_000;
+  const records = new Map();
+  resetSharedRateLimits();
+  globalThis.__TITLE_ANALYZER_RATE_LIMIT_BACKEND__ = {
+    read: async key => records.get(key) ?? { data: null, generation: 0 },
+    write: async (key, entry, generation) => { records.set(key, { data: { ...entry }, generation: generation + 1 }); },
+  };
+  try {
+    const increment = ip => mutateSharedRateLimit({ scope: 'jobs', ip, windowMs: 60_000, update: e => ++e.count });
+    for (let i = 0; i < 4_999; i++) { await increment(`existing-${i}`); await increment(`existing-${i}`); }
+    const fresh = Array.from({ length: 20 }, (_, i) => `new-${i}`);
+    for (const ip of fresh) await increment(ip);
+    const results = await Promise.all(fresh.map(increment));
+    assert.ok(results.every(n => n === 2), `counts ${results}`);
+    const stats = rateLimit.rateLimitCacheStats();
+    assert.ok(stats.pending <= 5_000, `pending grew to ${stats.pending}`);
+    assert.ok(stats.read + stats.pending <= 10_000);
+    // Nothing is lost: each key is either persisted at 2 or still held as a pending delta.
+    const persistedAtTwo = [...records.values()].filter(r => r.data.count === 2).length;
+    assert.equal(persistedAtTwo + stats.pending, 4_999 + 20);
+  } finally {
+    Date.now = realNow;
+    delete globalThis.__TITLE_ANALYZER_RATE_LIMIT_BACKEND__;
+    resetSharedRateLimits();
+  }
+});
+
 // ---------------------------------------------------------------------------------------------
 
 let passed = 0;
