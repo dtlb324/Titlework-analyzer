@@ -26,40 +26,26 @@ function discardRequestBody(req) {
   if (typeof req.resume === 'function') req.resume();
 }
 
-// After the limit is hit, the rest of the body is read and thrown away, up to this many extra bytes
-// and this long. Stopping sooner destroys the socket mid-upload and the client sees EPIPE.
-const OVERSIZE_DRAIN_BYTES = 32 * 1024 * 1024;
-const OVERSIZE_DRAIN_MS = 5000;
+// A body over the limit is answered 413 with Connection: close, and none of the rest is read. A client
+// that is still writing may see a transport error. That is accepted: it costs the server nothing.
+function bodyTooLarge() {
+  const error = new Error('Request body too large.');
+  error.statusCode = 413;
+  error.closeConnection = true;
+  error.expose = true;
+  return error;
+}
 
 export async function readNodeRequestBody(req, maxBodyBytes = configuredMaxBodyBytes()) {
+  const declared = Number(req.headers['content-length']);
+  if (Number.isFinite(declared) && declared > maxBodyBytes) throw bodyTooLarge();
   const chunks = [];
   let total = 0;
-  let timer;
-  let oversize = false;
-  try {
-    for await (const chunk of req) {
-      total += chunk.length;
-      if (total > maxBodyBytes) {
-        if (!oversize) {
-          oversize = true;
-          chunks.length = 0;
-          timer = setTimeout(() => req.destroy(), OVERSIZE_DRAIN_MS);
-        }
-        if (total > maxBodyBytes + OVERSIZE_DRAIN_BYTES) break;
-        continue;
-      }
-      chunks.push(chunk);
-    }
-  } finally {
-    clearTimeout(timer);
-  }
-  if (oversize) {
-    // The caller answers 413 with Connection: close, so the client opens a fresh connection for its next request.
-    const error = new Error('Request body too large.');
-    error.statusCode = 413;
-    error.closeConnection = true;
-    error.expose = true;
-    throw error;
+  // destroyOnReturn:false keeps the socket alive so the 413 can be written before it closes.
+  for await (const chunk of req.iterator({ destroyOnReturn: false })) {
+    total += chunk.length;
+    if (total > maxBodyBytes) throw bodyTooLarge();
+    chunks.push(chunk);
   }
   if (!chunks.length) return undefined;
   const raw = Buffer.concat(chunks).toString('utf8');

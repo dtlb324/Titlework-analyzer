@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import { createSchemaEnsurer } from '../api/_lib/schema.js';
 import * as rateLimit from '../api/_lib/shared-rate-limit.js';
 import { createHash } from 'node:crypto';
+import { request } from 'node:http';
 const { mutateSharedRateLimit, resetSharedRateLimits } = rateLimit;
 import { createPgliteSql } from './helpers/pglite-sql.js';
 import { loadIndex, disposeAll, jsonResponse } from './helpers/browser-index-harness.js';
@@ -334,7 +335,7 @@ async function withStaticServer(run) {
   const { createServer } = await import('../server.js');
   const { once } = await import('node:events');
   const fs = await import('node:fs/promises');
-  const { request, Agent } = await import('node:http');
+  const { Agent } = await import('node:http');
   const name = `r4-fixture-${process.pid}.css`;
   const file = new URL(`../public/${name}`, import.meta.url);
   const server = createServer();
@@ -351,7 +352,7 @@ async function withStaticServer(run) {
     req.end(body);
   });
   try {
-    await run({ send, fs, file, path: `/${name}`, Agent });
+    await run({ send, fs, file, path: `/${name}`, Agent, port });
   } finally {
     server.close();
     await fs.unlink(file).catch(() => {});
@@ -389,19 +390,50 @@ test('static files: gzip is skipped for gzip;q=0 and *;q=0 and sent for a plain 
   });
 });
 
-test('node http adapter: a 413 closes its connection, so the next request succeeds', async () => {
-  await withStaticServer(async ({ send, Agent }) => {
+// Opens a request that is still being written when the server answers. Resolves with the status and
+// timing, or the transport error code, and never waits longer than 3 s.
+function sendUnfinished({ port, agent, headers, firstChunk }) {
+  return new Promise(resolve => {
+    const start = performance.now();
+    let req;
+    const done = result => { resolve({ ...result, ms: Math.round(performance.now() - start) }); req.destroy(); };
+    req = request({ host: '127.0.0.1', port, path: '/api/jobs', method: 'POST', agent, headers: { 'content-type': 'application/json', 'x-app-password': 'fixture', ...headers } }, res => {
+      res.resume();
+      done({ status: res.statusCode, connection: res.headers.connection });
+    });
+    req.on('error', e => done({ error: e.code }));
+    setTimeout(() => done({ error: 'TEST_TIMEOUT' }), 3000);
+    req.write(firstChunk);
+  });
+}
+
+test('node http adapter: a declared oversize Content-Length gets 413 with Connection: close before any body is read', async () => {
+  await withStaticServer(async ({ send, Agent, port }) => {
     const agent = new Agent({ keepAlive: true, maxSockets: 1 });
     try {
-      const body = JSON.stringify({ fixture: 'x'.repeat(3 * 1024 * 1024) });
-      const first = await send('/api/jobs', {
-        'content-type': 'application/json', 'content-length': Buffer.byteLength(body), 'x-app-password': 'fixture',
-      }, { agent, body });
-      assert.equal(first.status, 413);
-      assert.equal(first.headers.connection, 'close');
-      const statuses = [];
-      for (let i = 0; i < 3; i++) statuses.push((await send('/healthz', {}, { agent })).status);
-      assert.deepEqual(statuses, [200, 200, 200]);
+      // 3 MB declared, 1 KB sent, request left open: only an answer that skips the body can arrive.
+      const first = await sendUnfinished({ port, agent, headers: { 'content-length': 3 * 1024 * 1024 }, firstChunk: Buffer.alloc(1024, 0x20) });
+      assert.equal(first.status, 413, JSON.stringify(first));
+      assert.equal(first.connection, 'close');
+      assert.ok(first.ms < 1000, `took ${first.ms} ms`);
+      assert.equal((await send('/healthz', {}, { agent })).status, 200);
+      assert.equal((await send('/healthz', {}, { agent })).status, 200);
+    } finally {
+      agent.destroy();
+    }
+  });
+});
+
+test('node http adapter: a chunked body that crosses the limit is rejected at once, with no drain', async () => {
+  await withStaticServer(async ({ send, Agent, port }) => {
+    const agent = new Agent({ keepAlive: true, maxSockets: 1 });
+    try {
+      // No Content-Length: 3 MB streamed against a 2 MB limit, request left open.
+      const first = await sendUnfinished({ port, agent, headers: {}, firstChunk: Buffer.alloc(3 * 1024 * 1024, 0x20) });
+      assert.ok(first.status === 413 || ['EPIPE', 'ECONNRESET'].includes(first.error), JSON.stringify(first));
+      assert.ok(first.ms < 1000, `took ${first.ms} ms`);
+      assert.equal((await send('/healthz', {}, { agent })).status, 200);
+      assert.equal((await send('/healthz', {}, { agent })).status, 200);
     } finally {
       agent.destroy();
     }
