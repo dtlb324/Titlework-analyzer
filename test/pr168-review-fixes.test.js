@@ -205,6 +205,33 @@ test('checkpoints: a legacy copy never overwrites a newer session checkpoint, an
   }
 });
 
+test('checkpoints: a legacy copy is migrated only when every entry has the shape the loader needs', async () => {
+  const app = loadIndex({ fetchImpl: async () => jsonResponse(200, {}) });
+  try {
+    const good = { localIndex: 0, filename: 'a.pdf', abstract: 'ok' };
+    const cases = {
+      'title-analyzer-abstraction:null': { entries: [null] },
+      'title-analyzer-abstraction:number': { entries: [1] },
+      'title-analyzer-abstraction:no-index': { entries: [{ abstract: 'x' }] },
+      'title-analyzer-abstraction:no-abstract': { entries: [{ localIndex: 0 }] },
+      'title-analyzer-abstraction:mixed': { entries: [good, null] },
+      'title-analyzer-abstraction:fine': { entries: [good, { localIndex: 1, filename: 'b.pdf', abstract: 'ok 2' }] },
+      'title-analyzer-abstraction:empty': { entries: [] },
+    };
+    const seed = {};
+    for (const [key, value] of Object.entries(cases)) seed[key] = JSON.stringify({ savedAt: Date.now(), ...value });
+    const local = listableStorage(seed);
+    const session = listableStorage();
+    app.ctx.localStorage = local;
+    app.ctx.sessionStorage = session;
+    app.ctx.pruneExpiredAbstractionCheckpoints();
+    assert.deepEqual(session.keys().sort(), ['title-analyzer-abstraction:empty', 'title-analyzer-abstraction:fine']);
+    assert.deepEqual(local.keys(), [], 'poisoned legacy copies must be deleted, not kept');
+  } finally {
+    disposeAll();
+  }
+});
+
 test('checkpoints: the retry message says saved progress is kept for this tab', async () => {
   const requests = [];
   const app = loadIndex({ fetchImpl: async (url, init = {}) => { requests.push(url); return jsonResponse(500, { error: 'down' }); } });

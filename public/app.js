@@ -1055,9 +1055,14 @@ function getCheckpointStorage() {
   return null;
 }
 
+// The retry reads entry.localIndex and entry.abstract from every entry, so one bad entry breaks every retry.
+function isUsableCheckpointEntry(entry) {
+  return Boolean(entry) && typeof entry === 'object' && Number.isInteger(entry.localIndex) && typeof entry.abstract === 'string';
+}
+
 // Older builds kept checkpoints in localStorage. Move each one that is still fresh into this tab's
-// sessionStorage so a retry after the upgrade reuses it, then remove the legacy copy. Only expired or
-// unreadable ones are deleted. A fresh one that cannot be moved stays where it is.
+// sessionStorage so a retry after the upgrade reuses it, then remove the legacy copy. Expired, unreadable and malformed
+// ones are deleted. A fresh one that cannot be moved stays where it is.
 function migrateLegacyAbstractionCheckpoints() {
   const legacy = getStorage();
   const session = getCheckpointStorage();
@@ -1072,7 +1077,7 @@ function migrateLegacyAbstractionCheckpoints() {
       const raw = legacy.getItem(key);
       let parsed = null;
       try { parsed = JSON.parse(raw || 'null'); } catch {}
-      if (isFreshAbstractionCheckpoint(parsed) && Array.isArray(parsed.entries)) {
+      if (isFreshAbstractionCheckpoint(parsed) && Array.isArray(parsed.entries) && parsed.entries.every(isUsableCheckpointEntry)) {
         if (!session) continue;
         try {
           if (session.getItem(key) === null) session.setItem(key, raw);
