@@ -10,14 +10,20 @@ const SECRET_ENV_KEYS = [
   'POSTGRES_PRISMA_URL',
 ];
 
+// Number('') and Number(null) are 0, so a blank setting would clamp to the minimum instead of using the default.
+export function parseSetting(raw) {
+  if (raw == null || (typeof raw === 'string' && !raw.trim())) return NaN;
+  return Number(raw);
+}
+
 export function clampInt(raw, fallback, min, max) {
-  const value = Number(raw);
+  const value = parseSetting(raw);
   if (!Number.isFinite(value)) return fallback;
   return Math.max(min, Math.min(max, Math.floor(value)));
 }
 
 export function clampNumber(raw, fallback, min, max) {
-  const value = Number(raw);
+  const value = parseSetting(raw);
   if (!Number.isFinite(value)) return fallback;
   return Math.max(min, Math.min(max, value));
 }

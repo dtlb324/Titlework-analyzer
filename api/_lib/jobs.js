@@ -384,7 +384,7 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
   }
 
   async function refreshAbstractionCounts(jobId) {
-    const rows = await sql`
+    const rollup = q => q`
       WITH counts AS (
         SELECT
           COUNT(*) FILTER (WHERE upload_status = 'uploaded' AND abstraction_status <> 'split_superseded')::integer AS total,
@@ -464,6 +464,18 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
       WHERE id = ${jobId}
       RETURNING analysis_jobs.*
     `;
+    let rows;
+    if (typeof sql.transaction === 'function') {
+      // Lock the job row before counting. Under READ COMMITTED the rollup then takes its snapshot after any
+      // concurrent rollup commits, so stale chunk counts never overwrite a newer status.
+      const results = await sql.transaction(txn => [
+        txn`SELECT id FROM analysis_jobs WHERE id = ${jobId} FOR UPDATE`,
+        rollup(txn),
+      ]);
+      rows = results[1];
+    } else {
+      rows = await rollup(sql);
+    }
     return rowToJob(rows[0]);
   }
 
@@ -1058,7 +1070,7 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
           AND EXISTS (
             SELECT 1 FROM analysis_jobs j
             WHERE j.id = document_chunks.job_id
-              AND j.status NOT IN ('canceled', 'complete')
+              AND j.status NOT IN ('canceled', 'complete', 'synthesizing')
           )
         RETURNING id
       `;
@@ -1497,7 +1509,7 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
           AND EXISTS (
             SELECT 1 FROM analysis_jobs j
             WHERE j.id = document_chunks.job_id
-              AND j.status NOT IN ('canceled', 'complete')
+              AND j.status NOT IN ('canceled', 'complete', 'synthesizing')
           )
         RETURNING *
       `;
@@ -2167,7 +2179,21 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
 
     async clearJobResult(jobId) {
       await ensureSchema();
-      const rows = await sql`DELETE FROM job_results WHERE job_id = ${jobId} RETURNING id`;
+      // A discarded result must not leave the merge marked as attempted, or the next merge is refused. A merge
+      // that still holds its lease keeps the flag, so it cannot be billed twice.
+      const rows = await sql`
+        WITH removed AS (
+          DELETE FROM job_results WHERE job_id = ${jobId} RETURNING id
+        ), reset AS (
+          UPDATE analysis_jobs SET synthesis_merge_started = false, updated_at = now()
+          WHERE id = ${jobId}
+            AND synthesis_merge_started
+            AND (synthesis_merge_worker_id IS NULL
+              OR synthesis_merge_lease_expires_at IS NULL
+              OR synthesis_merge_lease_expires_at <= now())
+        )
+        SELECT id FROM removed
+      `;
       return rows.length > 0;
     },
 
@@ -2315,6 +2341,10 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
       if (TERMINAL_STATUSES.has(targetJob.status)) {
         throw new JobApiError('Cannot import continuation abstracts into a terminal job.', 409);
       }
+      // Imports run before uploads are finalized; after that, rollups and synthesis plans would not see them.
+      if (!['created', 'uploading'].includes(targetJob.status)) {
+        throw new JobApiError('Cannot import continuation abstracts after uploads are finalized.', 409);
+      }
       const sourceRows = await this.listDocumentAbstracts(sourceJobId);
       const completed = sourceRows.filter(row => String(row.abstractText || '').trim().length > 0);
       if (!completed.length) {
@@ -2402,7 +2432,7 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
           WHERE EXISTS (
             SELECT 1 FROM analysis_jobs
             WHERE id = ${targetJobId}
-              AND status NOT IN ('complete', 'partial_failed', 'failed', 'canceled')
+              AND status IN ('created', 'uploading')
           )
           AND NOT EXISTS (
             SELECT 1 FROM job_documents jd
@@ -2443,7 +2473,7 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
             WHERE EXISTS (
               SELECT 1 FROM analysis_jobs
               WHERE id = ${targetJobId}
-                AND status NOT IN ('complete', 'partial_failed', 'failed', 'canceled')
+                AND status IN ('created', 'uploading')
             )
             AND NOT EXISTS (
               SELECT 1 FROM document_chunks dc
@@ -2513,6 +2543,9 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
       }
       if (TERMINAL_STATUSES.has(lockedJob.status)) {
         throw new JobApiError('Cannot import continuation abstracts into a terminal job.', 409);
+      }
+      if (!['created', 'uploading'].includes(lockedJob.status)) {
+        throw new JobApiError('Cannot import continuation abstracts after uploads are finalized.', 409);
       }
 
       const insertedChunks = results[3] || [];

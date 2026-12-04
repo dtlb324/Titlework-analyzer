@@ -282,7 +282,11 @@ export async function invokeGeminiGenerateContent(request, options = {}) {
       body: JSON.stringify(body),
       signal: timeout?.signal,
     });
-    const data = await response.json().catch(() => ({}));
+    const data = await response.json().catch(err => {
+      // A 200 whose body cannot be read is a failed call, not an empty reply.
+      if (response.ok) throw err;
+      return {};
+    });
     if (!response.ok) {
       const message = extractGeminiErrorMessage(data?.error, `Gemini request failed (HTTP ${response.status}).`);
       const error = new Error(message);

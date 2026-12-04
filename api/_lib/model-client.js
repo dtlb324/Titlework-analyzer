@@ -154,7 +154,11 @@ export async function invokeAnthropicModel(request, options = {}) {
       body,
       signal: timeout.signal,
     });
-    const data = await response.json().catch(() => ({}));
+    const data = await response.json().catch(err => {
+      // A 200 whose body cannot be read is a failed call, not an empty reply.
+      if (response.ok) throw err;
+      return {};
+    });
     if (!response.ok) {
       const error = new Error(extractProviderErrorMessage(data?.error, `Anthropic request failed (HTTP ${response.status}).`));
       error.status = response.status;

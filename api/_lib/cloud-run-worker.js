@@ -1,4 +1,5 @@
 import { getJobStore } from './jobs.js';
+import { parseSetting } from './config-utils.js';
 import { DEFAULT_BUDGET_MS, processAbstractionBatch, processSynthesisBatch } from './queue.js';
 
 export function defaultSleep(ms, signal) {
@@ -20,7 +21,7 @@ export function defaultSleep(ms, signal) {
 }
 
 function clampPollMs(raw, fallback, min, max) {
-  const value = Number(raw);
+  const value = parseSetting(raw);
   if (!Number.isFinite(value)) return fallback;
   return Math.max(min, Math.min(max, Math.floor(value)));
 }

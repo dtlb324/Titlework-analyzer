@@ -566,7 +566,10 @@ test('recombine recovery: a multi-segment plan keeps the finished halves when th
     const out = await processSynthesisJob('job_probe', { store, modelClient, config: { chunkSize: 2, maxAttempts: 1 }, workerId: 'probe', budgetMs: 5000 });
     const segments = store.segmentsSnapshot();
     assertStrict.equal(segments.length, 2, JSON.stringify(segments.map(s => s.documentIds)));
-    assertStrict.deepEqual(calls.map(c => c.kind), ['original', 'half', 'half', 'recombine', 'original', 'final']);
+    // Segments run in parallel, so the second segment's one call can land anywhere before the final merge.
+    const isSecondSegment = c => c.kind === 'original' && c.text.includes('deed2.pdf');
+    assertStrict.deepEqual(calls.filter(c => !isSecondSegment(c)).map(c => c.kind), ['original', 'half', 'half', 'recombine', 'final']);
+    assertStrict.equal(calls.filter(isSecondSegment).length, 1);
     assertStrict.equal(out.result.status, 'complete');
     assertStrict.equal(out.result.finalTitleOpinion, OPINION);
     const kept = segments[0];
@@ -606,9 +609,11 @@ test('recombine recovery: a nested recombine after a payload split keeps the pai
     };
     const store = makeStore({ docCount: 8 });
     const out = await processSynthesisJob('job_probe', { store, modelClient, config: { chunkSize: 4, maxAttempts: 1 }, workerId: 'probe', budgetMs: 5000 });
-    assertStrict.deepEqual(calls.map(call => call.label), [
-      'original:0-3', 'half:0-1', 'half:2-3', 'half:2', 'half:3', 'recombine', 'recombine', 'original:4-7', 'final',
+    // Segments run in parallel, so the second segment's one call can land anywhere before the final merge.
+    assertStrict.deepEqual(calls.map(call => call.label).filter(label => label !== 'original:4-7'), [
+      'original:0-3', 'half:0-1', 'half:2-3', 'half:2', 'half:3', 'recombine', 'recombine', 'final',
     ]);
+    assertStrict.equal(calls.filter(call => call.label === 'original:4-7').length, 1);
     const recombinations = calls.filter(call => call.label === 'recombine');
     assertStrict.ok(recombinations[1].text.includes('NESTED_DOC_2') && recombinations[1].text.includes('NESTED_DOC_3'), 'the outer recombine reads the kept nested halves');
     const [first, second] = store.segmentsSnapshot();
@@ -651,7 +656,9 @@ test('recombine recovery: an outer truncation split on the same plan still keeps
     };
     const store = makeStore({ docCount: 8 });
     const out = await processSynthesisJob('job_probe', { store, modelClient, config: { chunkSize: 4, maxAttempts: 1 }, workerId: 'probe', budgetMs: 5000 });
-    assertStrict.deepEqual(calls, ['original:0-3', 'half:0-1', 'half:2-3', 'recombine', 'original:4-7', 'final']);
+    // Segments run in parallel, so the second segment's one call can land anywhere before the final merge.
+    assertStrict.deepEqual(calls.filter(label => label !== 'original:4-7'), ['original:0-3', 'half:0-1', 'half:2-3', 'recombine', 'final']);
+    assertStrict.equal(calls.filter(label => label === 'original:4-7').length, 1);
     const [first, second] = store.segmentsSnapshot();
     assertStrict.equal(first.status, 'complete');
     assertStrict.equal(first.errorType, undefined);
@@ -710,7 +717,9 @@ test('recombine recovery: a recombine that fails for any other reason does not k
     assertStrict.equal(first.errorType, 'provider_error');
     assertStrict.equal(first.summaryText, null, 'a non-truncation recombine failure saves no halves');
     assertStrict.equal(kinds.filter(k => k === 'recombine').length, 1, 'the failed recombine is not retried');
-    assertStrict.deepEqual(kinds.slice(0, 4), ['original', 'half', 'half', 'recombine']);
+    // Both segments start in parallel; the first segment's split then runs half, half, recombine.
+    assertStrict.deepEqual(kinds.filter(k => k !== 'original').slice(0, 3), ['half', 'half', 'recombine']);
+    assertStrict.equal(kinds[0], 'original');
   });
 });
 

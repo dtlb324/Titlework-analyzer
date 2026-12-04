@@ -661,6 +661,8 @@ export async function enrichVisualDeliveryForModel(delivery, chunk, payloadBytes
       sizeBytes: bytes.byteLength,
     };
   } catch (err) {
+    // A shutdown abort stops the chunk here; falling back inline would start a new model call after it.
+    if (options.signal?.aborted) throw err;
     console.warn(JSON.stringify({
       event: 'gemini_file_upload_fallback',
       chunkId: chunk?.id,
@@ -1497,7 +1499,8 @@ export async function processChunkAbstraction(chunk, options = {}) {
       errorMessage: sanitizeErrorMessage(err),
       elapsedMs: Date.now() - startedAt,
     }, stageLoggingEnabled);
-    if (loadedPayload && ['payload_too_large', 'upstream_timeout', 'output_truncated'].includes(errorType)) {
+    // An abort from worker shutdown reads as a timeout, but the PDF is fine: retry it whole instead of splitting.
+    if (loadedPayload && !options.signal?.aborted && ['payload_too_large', 'upstream_timeout', 'output_truncated'].includes(errorType)) {
       const split = await splitPdfChunk(processingChunk, loadedPayload.bytes, errorType, { ...options, workerId }).catch(() => false);
       if (split) {
         return { status: 'split_superseded', chunkId: processingChunk.id };

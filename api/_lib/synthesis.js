@@ -782,9 +782,9 @@ async function synthesizeWithBinarySplit({
     ? options.partialConfig
     : config;
   const halfOptions = { ...options, enableFinalStream: false, cacheMergeSegments: false };
-  // The truncated final-opinion call that started this split was billed. A retryable error from here on would
-  // re-run that call on the next attempt, so it fails closed instead.
-  const failClosed = systemPrompt === SYNTHESIS_PROMPT && reason === 'max_tokens';
+  // The truncated or timed-out final-opinion call that started this split was billed. A retryable error from here
+  // on would re-run that call on the next attempt, so it fails closed instead.
+  const failClosed = systemPrompt === SYNTHESIS_PROMPT && (reason === 'max_tokens' || reason === 'timeout');
   const closeIfPaid = err => {
     if (!failClosed || ['output_truncated', 'lease_lost'].includes(classifyError(err))) return err;
     const failed = new Error(`Split after a billed truncated opinion failed: ${sanitizeErrorMessage(err)}`);
@@ -1104,8 +1104,9 @@ export async function processSynthesisSegment(jobId, segment, abstracts, options
           latencyMs: Date.now() - startedAt,
           workerId,
         };
-        // A single-pass segment is the billed final opinion: after a split or a repair it fails closed.
-        const paidRetryBlocked = isSinglePass && (result.splitApplied || repairAttempted);
+        // A single-pass segment is the billed final opinion: after a split or a repair it fails closed. With repair
+        // disabled, a retry would be the paid second call, so it fails closed too.
+        const paidRetryBlocked = isSinglePass && (result.splitApplied || repairAttempted || !SYNTHESIS_REPAIR_ENABLED);
         if (attemptsUsed < config.maxAttempts && !paidRetryBlocked && store.markSynthesisSegmentRetryWait) {
           const retryAtMs = Date.now() + computeRetryBackoff(attemptsUsed, 0);
           const updated = await store.markSynthesisSegmentRetryWait(jobId, segment.id, {
@@ -1137,7 +1138,9 @@ export async function processSynthesisSegment(jobId, segment, abstracts, options
       if (classifyError(err) === 'lease_lost') return { status: 'stale', segmentId: segment.id };
       lastError = err;
       const errorType = classifyError(err);
-      const isRetryable = ['rate_limit', 'upstream_timeout', 'provider_error'].includes(errorType);
+      // A repair runs only after a billed single-pass opinion; retrying would bill that opinion again.
+      const paidRetryBlocked = isSinglePass && repairAttempted;
+      const isRetryable = !paidRetryBlocked && ['rate_limit', 'upstream_timeout', 'provider_error'].includes(errorType);
       const failure = {
         errorType,
         errorMessage: sanitizeErrorMessage(err),
