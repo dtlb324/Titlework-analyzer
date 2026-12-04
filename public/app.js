@@ -6483,14 +6483,22 @@ async function abstractBatch(batchFiles, globalStartIdx, allowSplit = true, run 
   }
 }
 
+// A line that starts with an optional Markdown heading or bold marker, then "DOCUMENT #n", then an optional
+// "(filename)", and then a colon or the end of the line.
+function batchHeaderPattern(docNum) {
+  return `(?:^|(?<=\\n))[ \\t]*(?:#{1,6}[ \\t]*)?(?:\\*\\*|__)?DOCUMENT\\s*#${docNum}(?!\\d)`
+    + `(?=[ \\t]*(?:\\([^)\\n]*\\))?[ \\t]*(?:\\*\\*|__)?[ \\t]*(?::|\\r?\\n|$))`;
+}
+
 function parseBatchResult(result, batchFiles, globalStartIdx) {
   const trimmed = String(result || '').trim();
   const missing = [];
   const parsed = batchFiles.map((f, j) => {
     const docNum = globalStartIdx + j + 1;
     const nextDocNum = docNum + 1;
-    // The next header ends this abstract with or without a colon, e.g. "DOCUMENT #2 (deed2.pdf):".
-    const regex = new RegExp(`DOCUMENT\\s*#${docNum}(?!\\d)\\s*:?([\\s\\S]*?)(?=DOCUMENT\\s*#${nextDocNum}(?!\\d)|$)`, 'i');
+    // Only a header on its own line opens or closes a section, with or without a colon or filename, e.g.
+    // "DOCUMENT #2 (deed2.pdf):" or "## **DOCUMENT #2**". "See Document #2 for the prior deed." in a body is text.
+    const regex = new RegExp(`${batchHeaderPattern(docNum)}\\s*:?([\\s\\S]*?)(?=\\n${batchHeaderPattern(nextDocNum)}|$)`, 'i');
     const match = trimmed.match(regex);
     const pageRange = f.pageRange || [];
     let abstract = '';
@@ -6670,13 +6678,6 @@ async function runStagedAnalysis(files, runOptions = {}) {
   updateProgress(88, 'Synthesizing chain of title and final ownership...', items);
   const completedForSynth = completedDocumentsForJob(documentAbstracts.length, files.length);
   const failedForSynth = failedDocumentsForJob(serverAbstractionFailedCount, completedForSynth, files.length);
-  await safePatchAnalysisJob(job.id, {
-    status: 'synthesizing',
-    completedDocuments: completedDocumentsForJob(documentAbstracts.length, files.length),
-    failedDocuments: failedForSynth,
-    currentPhase: 'Synthesizing chain of title and final ownership',
-  });
-
   const synthesisInput = buildAbstractInput(
     documentAbstracts,
     tract,
@@ -6709,6 +6710,14 @@ async function runStagedAnalysis(files, runOptions = {}) {
     }
     if (isAnalysisCanceled(run)) return;
     if (!usedServerSynthesis) {
+      // Only browser synthesis owns the status. Server synthesis sets it itself, and a PATCH before it could reopen
+      // a job that another worker or tab already finished.
+      await safePatchAnalysisJob(job.id, {
+        status: 'synthesizing',
+        completedDocuments: completedDocumentsForJob(documentAbstracts.length, files.length),
+        failedDocuments: failedForSynth,
+        currentPhase: 'Synthesizing chain of title and final ownership',
+      });
       let synthStep = 0;
       const synthSteps = Math.max(1, Math.ceil(documentAbstracts.length / SYNTHESIS_CHUNK_SIZE) + 1);
       synthesis = await hierarchicalSynthesis(documentAbstracts, tract, ctx, status => {
@@ -7274,13 +7283,6 @@ async function analyzeAdditional(additionalOptions = {}) {
   if (activeProgressTimer) activeProgressTimer.phase = 'synthesis';
   items[items.length - 1].status = 'active';
   updateProgress(88, 'Updating chain of title with all documents combined...', items);
-  await safePatchAnalysisJob(job.id, {
-    status: 'synthesizing',
-    completedDocuments: completedTotalAfter,
-    failedDocuments: failedTotalAfter,
-    currentPhase: 'Updating chain of title with all documents combined',
-  });
-
   const synthesisInput = buildAbstractInput(
     allAbstracts,
     tract,
@@ -7313,6 +7315,13 @@ async function analyzeAdditional(additionalOptions = {}) {
     }
     if (isAnalysisCanceled(run)) return;
     if (!usedServerSynthesis) {
+      // Only browser synthesis owns the status; see runStagedAnalysis.
+      await safePatchAnalysisJob(job.id, {
+        status: 'synthesizing',
+        completedDocuments: completedTotalAfter,
+        failedDocuments: failedTotalAfter,
+        currentPhase: 'Updating chain of title with all documents combined',
+      });
       let synthStep = 0;
       const synthSteps = Math.max(1, Math.ceil(allAbstracts.length / SYNTHESIS_CHUNK_SIZE) + 1);
       synthesis = await hierarchicalSynthesis(allAbstracts, tract, ctx, status => {

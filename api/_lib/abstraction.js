@@ -794,6 +794,16 @@ export async function buildEscalationRequestForChunk({
   }
 }
 
+// Marks the chunk's escalation as started, under the claiming worker's lease, before the billable call is sent.
+// A store without the mark keeps the previous behavior.
+async function markEscalationStarted(chunk, options) {
+  const store = options.store;
+  if (!chunk?.id || typeof store?.markChunkEscalationStarted !== 'function') return 'unavailable';
+  const outcome = await store.markChunkEscalationStarted(chunk.jobId, chunk.id, { workerId: options.workerId });
+  if (outcome === 'lost') throw chunkLeaseLostError(chunk.id);
+  return outcome;
+}
+
 export async function runChunkEscalation({
   chunk,
   payloadBytes,
@@ -818,12 +828,26 @@ export async function runChunkEscalation({
     const escalationMediaResolution = isGeminiModel(escalationModel) && !shouldUseOpenRouter(escalationModel) && messagesHaveVisualMedia(request.messages)
       ? resolveGeminiMediaResolution(mediaResolution)
       : null;
+    let mark;
     try {
       await options.modelCallGuard?.();
+      mark = await markEscalationStarted(chunk, options);
     } catch (err) {
       guardError = err;
       await discardUnsentGeminiFile(request.delivery);
       throw err;
+    }
+    if (mark === 'already_started') {
+      // An earlier attempt on this chunk already paid for its escalation; keep the Tier 1 abstract instead.
+      await discardUnsentGeminiFile(request.delivery);
+      logEscalationFailure({
+        chunk,
+        model: escalationModel,
+        reasons,
+        errorType: 'escalation_already_billed',
+        message: 'Escalation skipped: an earlier attempt on this chunk already issued it.',
+      });
+      return { ok: false, truncated: false, usage: null, skipped: true };
     }
     const escalatedResponse = await modelClient({
       model: escalationModel,
@@ -1458,7 +1482,7 @@ export async function processChunkAbstraction(chunk, options = {}) {
       sequenceIndex,
       escalationContext: buildEscalationQualityContext(processingChunk, delivery),
       mediaResolution: options.mediaResolution,
-      options: { ...options, modelCallGuard },
+      options: { ...options, workerId, modelCallGuard },
     });
     const finalPayloadBytes = modelResult.payloadBytes ?? payloadBytes;
     logChunkStage('model_response', processingChunk, {

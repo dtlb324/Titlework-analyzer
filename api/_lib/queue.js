@@ -441,6 +441,7 @@ export async function enqueueSynthesisJob(jobId, options = {}) {
       if (!isInvalidJobStatusTransition(error)) throw error;
     }
   } else if (!atomicRestart && store.updateJob && (job.status === 'failed' || resumeFromPartialFailed)) {
+    // A retry that reopened the job since it was read wins; this start then gets a 409 instead of resuming it.
     try {
       await store.updateJob(jobId, {
         status: 'synthesizing',
@@ -449,7 +450,7 @@ export async function enqueueSynthesisJob(jobId, options = {}) {
           : rebuild
             ? 'Rebuilding opinion without failed documents'
             : 'Queued for server-side synthesis with warnings',
-      });
+      }, { expectedStatus: job.status });
     } catch (error) {
       if (!isInvalidJobStatusTransition(error)) throw error;
     }
@@ -597,6 +598,15 @@ export async function retryFailedAbstractionChunks(jobId, options = {}) {
         const updated = await store.resetChunkAbstraction(jobId, chunk.id);
         if (updated) reset += 1;
       }
+    }
+  }
+  if (reset === 0) {
+    // A synthesis start or restart that took the job row first leaves nothing to reset: this retry lost the race.
+    const latest = await store.getJob(jobId);
+    if (latest && (isJobCanceled(latest) || ['complete', 'synthesizing'].includes(latest.status))) {
+      const error = new Error('Job changed before failed chunks could be retried.');
+      error.statusCode = 409;
+      throw error;
     }
   }
   if (reset > 0 && store.updateJob) {

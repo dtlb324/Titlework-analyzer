@@ -930,6 +930,8 @@ async function tryRecursiveSegment(abstracts, tract, contextNotes, preamble, sys
         recombineRecovery,
       });
     }
+    // A final-opinion call that timed out and cannot split was sent and may be billed; a retry would issue it again.
+    if (type === 'upstream_timeout' && systemPrompt === SYNTHESIS_PROMPT) err.paidOpinionTimeout = true;
     throw err;
   }
 }
@@ -1138,8 +1140,9 @@ export async function processSynthesisSegment(jobId, segment, abstracts, options
       if (classifyError(err) === 'lease_lost') return { status: 'stale', segmentId: segment.id };
       lastError = err;
       const errorType = classifyError(err);
-      // A repair runs only after a billed single-pass opinion; retrying would bill that opinion again.
-      const paidRetryBlocked = isSinglePass && repairAttempted;
+      // A repair runs only after a billed single-pass opinion, and a timed-out unsplittable opinion was itself sent;
+      // retrying either would bill that opinion again.
+      const paidRetryBlocked = isSinglePass && (repairAttempted || err?.paidOpinionTimeout === true);
       const isRetryable = !paidRetryBlocked && ['rate_limit', 'upstream_timeout', 'provider_error'].includes(errorType);
       const failure = {
         errorType,

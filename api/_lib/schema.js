@@ -1,4 +1,4 @@
-export const CURRENT_SCHEMA_VERSION = 2;
+export const CURRENT_SCHEMA_VERSION = 3;
 
 // One advisory lock guards every schema or table creation, including the rate limiter's `rate_limits`.
 export const SCHEMA_ADVISORY_LOCK_ID = 741852963;
@@ -159,6 +159,7 @@ function buildDdlQueries(q) {
     q`ALTER TABLE document_chunks ADD COLUMN IF NOT EXISTS abstraction_lease_expires_at timestamptz`,
     q`ALTER TABLE document_chunks ADD COLUMN IF NOT EXISTS abstraction_worker_id text`,
     q`ALTER TABLE document_chunks ADD COLUMN IF NOT EXISTS abstraction_retry_at timestamptz`,
+    q`ALTER TABLE document_chunks ADD COLUMN IF NOT EXISTS abstraction_escalation_started boolean NOT NULL DEFAULT false`,
     q`
       CREATE TABLE IF NOT EXISTS document_abstracts (
         id text PRIMARY KEY,

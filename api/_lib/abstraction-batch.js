@@ -413,7 +413,7 @@ export async function processMultiChunkAbstraction(chunks, options = {}) {
               escalationMaxTokens,
               reasons: assessment.reasons,
               mediaResolution: options.mediaResolution,
-              options: { ...options, modelCallGuard: escalationGuard(item.chunk) },
+              options: { ...options, store, workerId, modelCallGuard: escalationGuard(item.chunk) },
             });
             if (escalated.usage) {
               finalUsage = addUsage(perChunkUsage, escalated.usage);
