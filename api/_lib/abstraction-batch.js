@@ -312,6 +312,9 @@ export async function processMultiChunkAbstraction(chunks, options = {}) {
     return [...finished, ...visualResults, soloText, ...lostTextResults];
   }
 
+  // The catch below handles only a failed batch call. Errors from the payload split, persistence, escalation or
+  // fallbacks propagate, so a saved chunk is never redone and a billed escalation never fires again.
+  let inBatchCall = false;
   try {
     const messages = buildAbstractMessagesForChunks(textItems, globalStart);
     const payloadBytes = estimateRequestBytes(model, config.maxTokens, ABSTRACTION_PROMPT, messages);
@@ -343,6 +346,7 @@ export async function processMultiChunkAbstraction(chunks, options = {}) {
     }
 
     const batchMaxTokens = Math.min(config.maxTokens * textItems.length, 65536);
+    inBatchCall = true;
     const modelResult = await runModelAbstraction({
       messages,
       model,
@@ -363,6 +367,7 @@ export async function processMultiChunkAbstraction(chunks, options = {}) {
         },
       },
     });
+    inBatchCall = false;
     const parsed = parseBatchAbstracts(modelResult.text, textItems, globalStart);
     const perChunkPayload = Math.floor(payloadBytes / textItems.length);
     const batchResults = [];
@@ -408,7 +413,7 @@ export async function processMultiChunkAbstraction(chunks, options = {}) {
               escalationMaxTokens,
               reasons: assessment.reasons,
               mediaResolution: options.mediaResolution,
-              options: { ...options, modelCallGuard: escalationGuard(item.chunk) },
+              options: { ...options, store, workerId, modelCallGuard: escalationGuard(item.chunk) },
             });
             if (escalated.usage) {
               finalUsage = addUsage(perChunkUsage, escalated.usage);
@@ -493,6 +498,7 @@ export async function processMultiChunkAbstraction(chunks, options = {}) {
     }
     return [...finished, ...visualResults, ...lostTextResults, ...release(batchResults)];
   } catch (err) {
+    if (!inBatchCall) throw err;
     // Nothing was paid when the guard fired. Members taken by another worker are stale; the rest retry as singles.
     const lostNow = isChunkLeaseLostError(err);
     const results = [];

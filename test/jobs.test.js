@@ -488,6 +488,7 @@ test('frontend reloads after job action when active poller is canceled', async (
       loadCalled = jobId === 'job_action_1';
     };
     activeJobPollState = { jobId: 'job_action_1', cancelled: true, timer: null };
+    location.hash = '#/job/job_action_1';
     fetch = async () => ({
       ok: true,
       status: 200,

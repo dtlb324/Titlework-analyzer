@@ -441,6 +441,7 @@ export async function enqueueSynthesisJob(jobId, options = {}) {
       if (!isInvalidJobStatusTransition(error)) throw error;
     }
   } else if (!atomicRestart && store.updateJob && (job.status === 'failed' || resumeFromPartialFailed)) {
+    // A retry that reopened the job since it was read wins; this start then gets a 409 instead of resuming it.
     try {
       await store.updateJob(jobId, {
         status: 'synthesizing',
@@ -449,7 +450,7 @@ export async function enqueueSynthesisJob(jobId, options = {}) {
           : rebuild
             ? 'Rebuilding opinion without failed documents'
             : 'Queued for server-side synthesis with warnings',
-      });
+      }, { expectedStatus: job.status });
     } catch (error) {
       if (!isInvalidJobStatusTransition(error)) throw error;
     }
@@ -581,6 +582,12 @@ export async function retryFailedAbstractionChunks(jobId, options = {}) {
     error.statusCode = 409;
     throw error;
   }
+  // Retrying would move a synthesizing job back to abstracting under a merge that may already be billed.
+  if (job.status === 'synthesizing') {
+    const error = new Error('Failed chunks cannot be retried while synthesis is running.');
+    error.statusCode = 409;
+    throw error;
+  }
   let reset = 0;
   if (store.retryFailedChunks) {
     reset = await store.retryFailedChunks(jobId);
@@ -593,7 +600,16 @@ export async function retryFailedAbstractionChunks(jobId, options = {}) {
       }
     }
   }
-  if (reset > 0 && store.updateJob) {
+  if (reset === 0) {
+    // A synthesis start or restart that took the job row first leaves nothing to reset: this retry lost the race.
+    const latest = await store.getJob(jobId);
+    if (latest && (isJobCanceled(latest) || ['complete', 'synthesizing'].includes(latest.status))) {
+      const error = new Error('Job changed before failed chunks could be retried.');
+      error.statusCode = 409;
+      throw error;
+    }
+  }
+  if (reset > 0 && !store.retryResetsJobState && store.updateJob) {
     if (store.clearJobResult) {
       await store.clearJobResult(jobId);
     }

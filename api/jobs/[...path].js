@@ -264,6 +264,10 @@ async function handleChunkPatch(req, res, requestId, store, jobId, chunkId) {
   if (isTerminalJob(job)) {
     return res.status(409).json({ error: 'Cannot modify chunks on a terminal job.', requestId });
   }
+  // Abstraction reads the stored object once uploads are finalized, so its pointer must not change after.
+  if (!UPLOAD_OPEN_STATUSES.has(job.status)) {
+    return res.status(409).json({ error: 'Uploads for this job are already finalized.', requestId });
+  }
   const existing = typeof store.getChunk === 'function'
     ? await store.getChunk(jobId, chunkId)
     : (await store.listChunks(jobId)).find(item => item.id === chunkId);
@@ -275,9 +279,6 @@ async function handleChunkPatch(req, res, requestId, store, jobId, chunkId) {
     existingBlobUrl: existing.blobUrl,
   });
   if (!validation.valid) return res.status(400).json({ error: validation.reason, requestId });
-  if (!UPLOAD_OPEN_STATUSES.has(job.status) && validation.patch.uploadStatus && validation.patch.uploadStatus !== 'uploaded') {
-    return res.status(409).json({ error: 'Uploads for this job are already finalized.', requestId });
-  }
 
   const chunk = await store.updateChunk(jobId, chunkId, validation.patch);
   if (!chunk) return res.status(404).json({ error: 'Chunk not found.', requestId });

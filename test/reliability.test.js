@@ -479,13 +479,17 @@ test('cancel leaves a complete job and its opinion alone', async () => {
 
 test('retry resets give exhausted chunks a fresh attempt budget', () => {
   const source = readFileSync(join(root, 'api/_lib/jobs.js'), 'utf8');
+  // Both retry entry points share one reset.
   for (const method of ['async retryFailedChunks(', 'async resetChunkAbstraction(']) {
     const start = source.indexOf(method);
     assert(start >= 0, `Expected ${method} in jobs.js`);
     const body = source.slice(start, source.indexOf('\n    async ', start + method.length));
-    assert(body.includes('abstraction_attempts = 0'), `${method} must reset abstraction_attempts`);
-    assert(body.includes('abstraction_reclaims = 0'), `${method} must reset abstraction_reclaims`);
+    assert(body.includes('resetChunksForRetry(jobId'), `${method} must use resetChunksForRetry`);
   }
+  const start = source.indexOf('async function resetChunksForRetry(');
+  const body = source.slice(start, source.indexOf('\n  return {', start));
+  assert(body.includes('abstraction_attempts = 0'), 'resetChunksForRetry must reset abstraction_attempts');
+  assert(body.includes('abstraction_reclaims = 0'), 'resetChunksForRetry must reset abstraction_reclaims');
 });
 
 function postgresMethod(name, bindings = {}) {

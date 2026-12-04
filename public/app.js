@@ -1797,7 +1797,7 @@ async function runJobAction(job, endpointPath, opts = {}) {
       activeJobPollState.consecutiveUnchanged = 0;
       activeJobPollState.lastChangeAt = Date.now();
       scheduleJobPoll(activeJobPollState, 0);
-    } else {
+    } else if (isCurrentJobRoute(job.id)) {
       await loadJobView(job.id);
     }
   } finally {
@@ -1808,7 +1808,8 @@ async function runJobAction(job, endpointPath, opts = {}) {
 
 function renderJobActionError(jobId) {
   const el = document.getElementById('jobActionError');
-  if (!el) return;
+  // The element belongs to whichever job is on screen; another job's error must not land there.
+  if (!el || !isCurrentJobRoute(jobId)) return;
   el.textContent = jobActionError.jobId === jobId ? jobActionError.text : '';
 }
 
@@ -3270,6 +3271,8 @@ async function loadJobView(jobId) {
     return;
   }
   if (activeJobPollState && activeJobPollState.jobId !== jobId) stopJobPoller();
+  // The placeholder replaces any open rename input, so the editor closes with it; otherwise the header never redraws.
+  jobNameEditor = { jobId: null };
   if (headerEl) headerEl.innerHTML = '<div style="color:#64748b" role="status">Loading job…</div>';
   // Another job's results and action buttons must not sit under this job's header while it loads.
   if (rdLastJobRender.jobId && rdLastJobRender.jobId !== jobId) renderJobResults({ id: jobId }, null);
@@ -3638,7 +3641,8 @@ function jobPollerSuperseded(state) {
 
 async function maybeKickStalledJobWorkflow(state, job) {
   if (!job || state.workflowKickInFlight) return;
-  const needsAbstraction = ['abstracting', 'queued', 'planning'].includes(job.status);
+  // 'ready' is a finalized job whose abstraction start never landed (tab closed); the server runs it like the rest.
+  const needsAbstraction = ['ready', 'abstracting', 'queued', 'planning'].includes(job.status);
   const needsSynthesis = job.status === 'synthesizing';
   if (!needsAbstraction && !needsSynthesis) {
     state.workflowStatus = '';
@@ -6479,13 +6483,22 @@ async function abstractBatch(batchFiles, globalStartIdx, allowSplit = true, run 
   }
 }
 
+// A line that starts with an optional Markdown heading or bold marker, then "DOCUMENT #n", then an optional
+// "(filename)", and then a colon or the end of the line.
+function batchHeaderPattern(docNum) {
+  return `(?:^|(?<=\\n))[ \\t]*(?:#{1,6}[ \\t]*)?(?:\\*\\*|__)?DOCUMENT\\s*#${docNum}(?!\\d)`
+    + `(?=[ \\t]*(?:\\([^)\\n]*\\))?[ \\t]*(?:\\*\\*|__)?[ \\t]*(?::|\\r?\\n|$))`;
+}
+
 function parseBatchResult(result, batchFiles, globalStartIdx) {
   const trimmed = String(result || '').trim();
   const missing = [];
   const parsed = batchFiles.map((f, j) => {
     const docNum = globalStartIdx + j + 1;
     const nextDocNum = docNum + 1;
-    const regex = new RegExp(`DOCUMENT\\s*#${docNum}(?!\\d)\\s*:?([\\s\\S]*?)(?=DOCUMENT\\s*#${nextDocNum}\\s*:|$)`, 'i');
+    // Only a header on its own line opens or closes a section, with or without a colon or filename, e.g.
+    // "DOCUMENT #2 (deed2.pdf):" or "## **DOCUMENT #2**". "See Document #2 for the prior deed." in a body is text.
+    const regex = new RegExp(`${batchHeaderPattern(docNum)}\\s*:?([\\s\\S]*?)(?=\\n${batchHeaderPattern(nextDocNum)}|$)`, 'i');
     const match = trimmed.match(regex);
     const pageRange = f.pageRange || [];
     let abstract = '';
@@ -6665,13 +6678,6 @@ async function runStagedAnalysis(files, runOptions = {}) {
   updateProgress(88, 'Synthesizing chain of title and final ownership...', items);
   const completedForSynth = completedDocumentsForJob(documentAbstracts.length, files.length);
   const failedForSynth = failedDocumentsForJob(serverAbstractionFailedCount, completedForSynth, files.length);
-  await safePatchAnalysisJob(job.id, {
-    status: 'synthesizing',
-    completedDocuments: completedDocumentsForJob(documentAbstracts.length, files.length),
-    failedDocuments: failedForSynth,
-    currentPhase: 'Synthesizing chain of title and final ownership',
-  });
-
   const synthesisInput = buildAbstractInput(
     documentAbstracts,
     tract,
@@ -6685,14 +6691,9 @@ async function runStagedAnalysis(files, runOptions = {}) {
     let exportResult = null;
     if (usedServerAbstraction) {
       try {
+        // The server owns the job row during server synthesis; a status PATCH here would revert a finished job.
         const serverResult = await runServerSynthesis(job.id, files.length, items, (pct, label) => {
           updateProgress(pct, label, items);
-          safePatchAnalysisJob(job.id, {
-            status: 'synthesizing',
-            completedDocuments: completedForSynth,
-            failedDocuments: failedForSynth,
-            currentPhase: label,
-          });
         }, run);
         synthesis = serverResult.result.finalTitleOpinion;
         exportResult = serverResult.result;
@@ -6709,6 +6710,14 @@ async function runStagedAnalysis(files, runOptions = {}) {
     }
     if (isAnalysisCanceled(run)) return;
     if (!usedServerSynthesis) {
+      // Only browser synthesis owns the status. Server synthesis sets it itself, and a PATCH before it could reopen
+      // a job that another worker or tab already finished.
+      await safePatchAnalysisJob(job.id, {
+        status: 'synthesizing',
+        completedDocuments: completedDocumentsForJob(documentAbstracts.length, files.length),
+        failedDocuments: failedForSynth,
+        currentPhase: 'Synthesizing chain of title and final ownership',
+      });
       let synthStep = 0;
       const synthSteps = Math.max(1, Math.ceil(documentAbstracts.length / SYNTHESIS_CHUNK_SIZE) + 1);
       synthesis = await hierarchicalSynthesis(documentAbstracts, tract, ctx, status => {
@@ -6866,7 +6875,8 @@ async function runFollowupTurn(q, history) {
     const serverJobId = history
       .slice()
       .reverse()
-      .find(m => m.role === 'assistant' && m.kind === 'title-opinion' && m.sourceJobId)?.sourceJobId || null;
+      // The latest opinion decides: a browser-synthesized one (no sourceJobId) must not fall back to an older job.
+      .find(m => m.role === 'assistant' && m.kind === 'title-opinion')?.sourceJobId || null;
     let reply;
     if (serverJobId) {
       try {
@@ -7273,13 +7283,6 @@ async function analyzeAdditional(additionalOptions = {}) {
   if (activeProgressTimer) activeProgressTimer.phase = 'synthesis';
   items[items.length - 1].status = 'active';
   updateProgress(88, 'Updating chain of title with all documents combined...', items);
-  await safePatchAnalysisJob(job.id, {
-    status: 'synthesizing',
-    completedDocuments: completedTotalAfter,
-    failedDocuments: failedTotalAfter,
-    currentPhase: 'Updating chain of title with all documents combined',
-  });
-
   const synthesisInput = buildAbstractInput(
     allAbstracts,
     tract,
@@ -7293,14 +7296,9 @@ async function analyzeAdditional(additionalOptions = {}) {
     let exportResult = null;
     if (usedServerAbstraction && importedContinuation) {
       try {
+        // The server owns the job row during server synthesis; a status PATCH here would revert a finished job.
         const serverResult = await runServerSynthesis(job.id, totalAfter, items, (pct, label) => {
           updateProgress(pct, label, items);
-          safePatchAnalysisJob(job.id, {
-            status: 'synthesizing',
-            completedDocuments: completedTotalAfter,
-            failedDocuments: failedTotalAfter,
-            currentPhase: label,
-          });
         }, run);
         synthesis = serverResult.result.finalTitleOpinion;
         exportResult = serverResult.result;
@@ -7317,6 +7315,13 @@ async function analyzeAdditional(additionalOptions = {}) {
     }
     if (isAnalysisCanceled(run)) return;
     if (!usedServerSynthesis) {
+      // Only browser synthesis owns the status; see runStagedAnalysis.
+      await safePatchAnalysisJob(job.id, {
+        status: 'synthesizing',
+        completedDocuments: completedTotalAfter,
+        failedDocuments: failedTotalAfter,
+        currentPhase: 'Updating chain of title with all documents combined',
+      });
       let synthStep = 0;
       const synthSteps = Math.max(1, Math.ceil(allAbstracts.length / SYNTHESIS_CHUNK_SIZE) + 1);
       synthesis = await hierarchicalSynthesis(allAbstracts, tract, ctx, status => {
