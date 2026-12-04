@@ -385,24 +385,7 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
   }
 
   async function refreshAbstractionCounts(jobId) {
-    const rollup = q => abstractionRollup(q, jobId);
-    let rows;
-    if (typeof sql.transaction === 'function') {
-      // Lock the job row before counting. Under READ COMMITTED the rollup then takes its snapshot after any
-      // concurrent rollup commits, so stale chunk counts never overwrite a newer status.
-      const results = await sql.transaction(txn => [
-        txn`SELECT id FROM analysis_jobs WHERE id = ${jobId} FOR UPDATE`,
-        rollup(txn),
-      ]);
-      rows = results[1];
-    } else {
-      rows = await rollup(sql);
-    }
-    return rowToJob(rows[0]);
-  }
-
-  function abstractionRollup(q, jobId) {
-    return q`
+    const rollup = q => q`
       WITH counts AS (
         SELECT
           COUNT(*) FILTER (WHERE upload_status = 'uploaded' AND abstraction_status <> 'split_superseded')::integer AS total,
@@ -482,12 +465,23 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
       WHERE id = ${jobId}
       RETURNING analysis_jobs.*
     `;
+    let rows;
+    if (typeof sql.transaction === 'function') {
+      // Lock the job row before counting. Under READ COMMITTED the rollup then takes its snapshot after any
+      // concurrent rollup commits, so stale chunk counts never overwrite a newer status.
+      const results = await sql.transaction(txn => [
+        txn`SELECT id FROM analysis_jobs WHERE id = ${jobId} FOR UPDATE`,
+        rollup(txn),
+      ]);
+      rows = results[1];
+    } else {
+      rows = await rollup(sql);
+    }
+    return rowToJob(rows[0]);
   }
 
-  // Resets failed or retry_wait chunks (all of them, or one when chunkId is set) for a retry. The reset, the cleanup of
-  // the result it invalidates, and the status rollup run in one transaction behind the job row lock, and the reset
-  // re-reads the job status there. A concurrent restartSynthesis on the same row therefore either sees this retry's
-  // status and fails, or commits first so this reset matches no chunk: only one of them wins.
+  // The job lock serializes a chunk retry with a synthesis restart. Reopen the job and clear its old result
+  // in the same write that resets the chunks, so a later worker can safely finish before this request returns.
   async function resetChunksForRetry(jobId, chunkId = null) {
     const reset = q => q`
       WITH reset AS (
@@ -517,7 +511,10 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
       ), cleared AS (
         -- Same cleanup as clearJobResult and clearSynthesisPreview: a merge that still holds its lease keeps its flag.
         UPDATE analysis_jobs
-        SET synthesis_merge_started = CASE
+        SET status = 'abstracting',
+            current_phase = 'Retrying failed chunks',
+            completed_at = NULL,
+            synthesis_merge_started = CASE
               WHEN synthesis_merge_worker_id IS NULL
                 OR synthesis_merge_lease_expires_at IS NULL
                 OR synthesis_merge_lease_expires_at <= now()
@@ -535,15 +532,16 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
       )
       SELECT * FROM reset
     `;
+    let rows;
     if (typeof sql.transaction === 'function') {
       const results = await sql.transaction(txn => [
         txn`SELECT id FROM analysis_jobs WHERE id = ${jobId} FOR UPDATE`,
         reset(txn),
-        abstractionRollup(txn, jobId),
       ]);
-      return results[1];
+      rows = results[1];
+    } else {
+      rows = await reset(sql);
     }
-    const rows = await reset(sql);
     if (rows.length) await refreshAbstractionCounts(jobId);
     return rows;
   }
@@ -998,7 +996,7 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
             AND id = ${chunkId}
             AND abstraction_status = 'processing'
             AND abstraction_worker_id = ${options.workerId ?? null}::text
-            AND (abstraction_lease_expires_at IS NULL OR abstraction_lease_expires_at > now())
+            AND abstraction_lease_expires_at > now()
           FOR UPDATE
         ) prev
         WHERE document_chunks.id = prev.id
@@ -1148,6 +1146,8 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
       await this.clearSynthesisPreview(jobId);
       return (await refreshAbstractionCounts(jobId)) || rowToJob(rows[0]);
     },
+
+    retryResetsJobState: true,
 
     async retryFailedChunks(jobId) {
       await ensureSchema();
@@ -1566,6 +1566,7 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
     },
 
     async resetChunkAbstraction(jobId, chunkId) {
+      if (chunkId == null) return null;
       await ensureSchema();
       const rows = await resetChunksForRetry(jobId, chunkId);
       return rowToChunk(rows[0]);

@@ -609,7 +609,7 @@ export async function retryFailedAbstractionChunks(jobId, options = {}) {
       throw error;
     }
   }
-  if (reset > 0 && store.updateJob) {
+  if (reset > 0 && !store.retryResetsJobState && store.updateJob) {
     if (store.clearJobResult) {
       await store.clearJobResult(jobId);
     }

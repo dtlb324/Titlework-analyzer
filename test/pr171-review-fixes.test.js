@@ -240,6 +240,8 @@ test('finding 2 control: a first escalation is marked under the lease and a manu
   assert.equal(await store.markChunkEscalationStarted(jobId, chunkIds[0], { workerId: 'wkr_B' }), 'lost');
   await pg.db.query("UPDATE document_chunks SET abstraction_lease_expires_at = now() - interval '1 second' WHERE id = $1", [chunkIds[0]]);
   assert.equal(await store.markChunkEscalationStarted(jobId, chunkIds[0], { workerId: 'wkr_A' }), 'lost');
+  await pg.db.query('UPDATE document_chunks SET abstraction_lease_expires_at = NULL WHERE id = $1', [chunkIds[0]]);
+  assert.equal(await store.markChunkEscalationStarted(jobId, chunkIds[0], { workerId: 'wkr_A' }), 'lost');
   assert.equal((await chunkRow(chunkIds[0])).abstraction_escalation_started, false);
 
   await pg.db.query("UPDATE document_chunks SET abstraction_status = 'failed' WHERE id = $1", [chunkIds[1]]);
@@ -357,13 +359,13 @@ test('finding 4 control: a browser synthesis fallback still marks the job synthe
 
 // ---- Finding 5 ----------------------------------------------------------------------------------
 
-// A sql client that runs `before` once, right before the first transaction that rolls up abstraction counts.
+// A sql client that runs `before` once, right before the first transaction that resets failed chunks.
 function sqlRunningBefore(before) {
   let fired = false;
   const probe = strings => ({ text: strings.join('?') });
   const sql = (strings, ...values) => pg.sql(strings, ...values);
   sql.transaction = async build => {
-    if (!fired && build(probe).some(query => /WITH counts AS/.test(query.text))) {
+    if (!fired && build(probe).some(query => /WITH reset AS/.test(query.text))) {
       fired = true;
       await before();
     }
@@ -449,6 +451,30 @@ test('finding 5: an ordinary partial_failed resume and a retry also leave one wi
     await assert.rejects(retryFailedAbstractionChunks(jobId, { store: retryStore }), { statusCode: 409 });
     assert.deepEqual(await jobState(jobId, failedChunkId), { status: 'synthesizing', chunk: 'failed', result: false });
   }
+});
+
+test('finding 5: retry with no eligible chunks leaves an open upload alone', async () => {
+  const { jobId } = await jobWithChunks(['pending'], 'uploading');
+  const before = await store.getJob(jobId);
+  const result = await retryFailedAbstractionChunks(jobId, { store });
+  assert.equal(result.reset, 0);
+  assert.deepEqual(await store.getJob(jobId), before);
+});
+
+test('finding 5: a result saved after the retry transaction survives the retry response', async () => {
+  const { jobId, failedChunkId } = await partialFailedJob();
+  const retryStore = {
+    ...store,
+    async retryFailedChunks(...args) {
+      const reset = await store.retryFailedChunks(...args);
+      await pg.db.query("UPDATE document_chunks SET abstraction_status = 'completed' WHERE id = $1", [failedChunkId]);
+      await store.refreshAbstractionRollup(jobId);
+      await store.saveJobResult(jobId, { status: 'complete', finalTitleOpinion: 'Revised opinion' });
+      return reset;
+    },
+  };
+  assert.equal((await retryFailedAbstractionChunks(jobId, { store: retryStore })).reset, 1);
+  assert.equal((await store.getJobResult(jobId))?.finalTitleOpinion, 'Revised opinion');
 });
 
 // ---- Finding 6 ----------------------------------------------------------------------------------
