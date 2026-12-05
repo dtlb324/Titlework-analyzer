@@ -107,7 +107,14 @@ export async function startWorker() {
   const controller = new AbortController();
   const port = Number(process.env.PORT || 8080);
   const healthServer = createWorkerHealthServer({ signal: controller.signal });
-  await new Promise(resolve => healthServer.listen(port, '0.0.0.0', resolve));
+  // A bind failure (EADDRINUSE, EACCES) is an 'error' event, not a callback; reject so the caller logs it.
+  await new Promise((resolve, reject) => {
+    healthServer.once('error', reject);
+    healthServer.listen(port, '0.0.0.0', () => {
+      healthServer.off('error', reject);
+      resolve();
+    });
+  });
   const shutdown = signal => {
     console.log(JSON.stringify({ event: 'worker_shutdown_requested', signal }));
     controller.abort();

@@ -286,7 +286,14 @@ export async function startServer() {
   server.requestTimeout = 1_800_000;
   server.keepAliveTimeout = 65_000;
   server.headersTimeout = 66_000;
-  await new Promise(resolve => server.listen(port, '0.0.0.0', resolve));
+  // A bind failure (EADDRINUSE, EACCES) is an 'error' event, not a callback; reject so the caller logs it.
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(port, '0.0.0.0', () => {
+      server.off('error', reject);
+      resolve();
+    });
+  });
   console.log(JSON.stringify({ event: 'server_listening', port }));
   return server;
 }

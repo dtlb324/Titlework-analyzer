@@ -503,9 +503,11 @@ export function classifyAbstractionError(err) {
   const message = String(err?.message || err || '');
   if (err?.code === 'output_truncated') return 'output_truncated';
   if (err?.code === 'missing_api_key' || status === 401 || status === 403) return 'auth_error';
-  if (status === 413 || /too large|payload|request entity|prompt is too long|maximum context length/i.test(message)) return 'payload_too_large';
+  if (status === 413 || /too large|request payload|payload size|request entity|prompt is too long|maximum context length|exceeds the maximum number of tokens/i.test(message)) return 'payload_too_large';
   if (status === 429 || /rate limit|overloaded/i.test(message)) return 'rate_limit';
   if ([504, 524].includes(status) || /timeout|aborted|FUNCTION_INVOCATION_TIMEOUT/i.test(message)) return 'upstream_timeout';
+  // The same request gets the same answer: a corrupt file or a bad reference fails on every attempt.
+  if ([400, 404, 422].includes(status)) return 'invalid_request';
   if (/blob|storage|fetch/i.test(message)) return 'storage_error';
   return 'provider_error';
 }
@@ -583,10 +585,12 @@ export async function defaultBlobLoader(chunk, options = {}) {
 }
 
 async function defaultModelClient(request) {
-  const timeout = createTimeoutSignal(UPSTREAM_TIMEOUT_MS);
+  // The lease renewal in processChunkAbstraction is sized from the same per-call override.
+  const timeoutMs = request?.upstreamTimeoutMs ?? UPSTREAM_TIMEOUT_MS;
+  const timeout = createTimeoutSignal(timeoutMs);
   try {
     return await invokeModel(request, {
-      timeoutMs: UPSTREAM_TIMEOUT_MS,
+      timeoutMs,
       createTimeoutSignal: () => timeout,
     });
   } finally {
@@ -856,6 +860,7 @@ export async function runChunkEscalation({
       messages: request.messages,
       payloadBytes: request.payloadBytes,
       escalation: true,
+      ...(options.upstreamTimeoutMs ? { upstreamTimeoutMs: options.upstreamTimeoutMs } : {}),
       ...(escalationMediaResolution ? { mediaResolution: escalationMediaResolution } : {}),
     });
     const usage = extractUsage(escalatedResponse?.usage);
@@ -949,6 +954,7 @@ export async function runModelAbstraction({
     system: ABSTRACTION_PROMPT,
     messages,
     payloadBytes,
+    ...(options.upstreamTimeoutMs ? { upstreamTimeoutMs: options.upstreamTimeoutMs } : {}),
     ...(schemaForModel ? { responseSchema: schemaForModel } : {}),
     ...(mediaResolutionForModel ? { mediaResolution: mediaResolutionForModel } : {}),
   });
@@ -1007,6 +1013,7 @@ export async function runModelAbstraction({
           messages,
           payloadBytes,
           escalation: true,
+          ...(options.upstreamTimeoutMs ? { upstreamTimeoutMs: options.upstreamTimeoutMs } : {}),
           ...(escalationMediaResolution ? { mediaResolution: escalationMediaResolution } : {}),
         });
         usage = addUsage(usage, extractUsage(escalatedResponse.usage));
@@ -1357,7 +1364,8 @@ export async function processChunkAbstraction(chunk, options = {}) {
   const store = options.store;
   const model = options.model || ABSTRACT_MODEL;
   const maxTokens = options.maxTokens || ABSTRACT_MAX_TOKENS;
-  const maxAttempts = options.maxAttempts || DEFAULT_MAX_ATTEMPTS;
+  // Callers without a budget (the manual chunk retry) still honor ABSTRACTION_MAX_ATTEMPTS.
+  const maxAttempts = options.maxAttempts || getAbstractionConfig().maxAttempts;
   const leaseMs = options.leaseMs || DEFAULT_LEASE_MS;
   const workerId = options.workerId || `wkr_${Math.random().toString(36).slice(2, 10)}`;
   const sequenceIndex = Number.isInteger(options.sequenceIndex) ? options.sequenceIndex : chunk.chunkOrder || 0;

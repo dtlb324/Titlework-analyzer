@@ -24,7 +24,8 @@ function parseArgs(argv) {
     if (!arg.startsWith('--')) continue;
     const key = arg.slice(2);
     const next = argv[i + 1];
-    if (!next || next.startsWith('--')) {
+    // An empty value (an unset shell variable) is still this flag's value, so main() falls back to the env.
+    if (next === undefined || next.startsWith('--')) {
       args[key] = true;
     } else {
       args[key] = next;
@@ -139,7 +140,8 @@ async function describeRevision({ project, region, revision }) {
 
 async function collectServiceFacts({ project, region, service, name, describeServiceFn = describeService, describeRevisionFn = describeRevision }) {
   const serviceJson = await describeServiceFn({ project, region, service });
-  const revisionName = serviceJson?.status?.latestReadyRevisionName || serviceJson?.status?.latestCreatedRevisionName;
+  // Only a ready revision is serving; the latest created one may have failed its health check.
+  const revisionName = serviceJson?.status?.latestReadyRevisionName;
   const revisionJson = revisionName ? await describeRevisionFn({ project, region, revision: revisionName }) : null;
   return {
     name,
@@ -191,6 +193,7 @@ export async function verifyRelease(options) {
 
   const errors = [];
   for (const service of [api, worker]) {
+    if (!service.revision) errors.push(`${service.name} has no ready revision`);
     if (!service.env.valid) errors.push(`${service.name} is missing required env: ${service.env.missing.join(', ')}`);
   }
   const parity = compareServiceParity(api, worker);

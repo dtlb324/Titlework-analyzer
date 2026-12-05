@@ -6,6 +6,7 @@ import { fileURLToPath } from 'url';
 import { buildMergeUserMessageContent } from '../api/_lib/anthropic-request.js';
 import { getJobStore } from '../api/_lib/jobs.js';
 import { invokeModel } from '../api/_lib/model-client.js';
+import { shouldUseOpenRouter } from '../api/_lib/openrouter-request.js';
 import { isGemini3SeriesModel, isGemini4SeriesModel, resolveGeminiThinkingConfig } from '../api/_lib/gemini-request.js';
 import {
   SYNTHESIS_PROMPT,
@@ -84,8 +85,10 @@ async function loadJobContext(store, jobId) {
   const contextNotes = job.contextNotes || '';
   const planId = await store.getCurrentSynthesisPlanId?.(jobId);
   let segmentSummaries = [];
+  let storedSegmentCount = 0;
   if (planId && store.listSynthesisSegments) {
     const segments = await store.listSynthesisSegments(jobId, planId);
+    storedSegmentCount = segments.length;
     segmentSummaries = segments
       .filter(seg => seg.status === 'complete' && String(seg.summaryText || '').trim())
       .sort((a, b) => a.segmentIndex - b.segmentIndex)
@@ -98,11 +101,19 @@ async function loadJobContext(store, jobId) {
       }));
   }
   const { segments: planned } = planSynthesisSegments(abstracts, tract, contextNotes);
-  return { job, abstracts, tract, contextNotes, segmentSummaries, plannedSegmentCount: planned.length };
+  return { job, abstracts, tract, contextNotes, segmentSummaries, storedSegmentCount, plannedSegmentCount: planned.length };
 }
 
 export function resolveMode(ctx) {
-  if (ctx.segmentSummaries.length > 1) return 'merge';
+  // A merge of only the finished segments would silently drop the rest while the preamble claims full coverage.
+  const stored = ctx.storedSegmentCount ?? ctx.segmentSummaries.length;
+  if (stored > 1) {
+    if (ctx.segmentSummaries.length === stored) return 'merge';
+    throw new Error(
+      `Only ${ctx.segmentSummaries.length} of ${stored} synthesis segments are complete. `
+      + 'Finish server synthesis on this job first.',
+    );
+  }
   if (ctx.plannedSegmentCount === 1 || ctx.segmentSummaries.length === 1) return 'single-pass';
   throw new Error(
     `Job has ${ctx.plannedSegmentCount} planned segments but no completed segment summaries. `
@@ -113,8 +124,10 @@ export function resolveMode(ctx) {
 // Per-model thinking params for one arm. Gemini 3 defaults to minimal, Gemini 2.5 to a dynamic budget (-1).
 // Gemini 4 takes no budget and no minimal: send a level only if the model supports it, otherwise
 // send none so the model default applies (high on Hydrogen, medium on Carbon and Argon).
-export function resolveFinalOpinionThinking(model, thinkingLevel) {
-  const isGemini = /^gemini-/i.test(String(model || ''));
+export function resolveFinalOpinionThinking(rawModel, thinkingLevel) {
+  // OpenRouter slugs (google/gemini-...) are the same models.
+  const model = String(rawModel || '').replace(/^google\//i, '');
+  const isGemini = /^gemini-/i.test(model);
   if (isGemini4SeriesModel(model)) {
     return { thinkingLevel: resolveGeminiThinkingConfig(model, { thinkingLevel })?.thinkingLevel, thinkingBudget: undefined };
   }
@@ -160,6 +173,8 @@ export async function generateFinalOpinion({ mode, ctx, model, thinkingLevel: re
     messages,
     thinkingLevel: thinkingLevel || undefined,
     thinkingBudget: thinkingBudget !== undefined ? thinkingBudget : undefined,
+    // OpenRouter ignores the Gemini thinking fields and reads its unified reasoning effort instead.
+    ...(thinkingLevel && shouldUseOpenRouter(config.model) ? { reasoningEffort: thinkingLevel } : {}),
   });
 
   if (response?.stopReason === 'max_tokens') {
@@ -393,8 +408,10 @@ async function main() {
   }
 
   const thinkingLevel = args.geminiThinkingLevel || process.env.GEMINI_THINKING_LEVEL || null;
-  if (thinkingLevel && isGemini4SeriesModel(args.geminiModel)
-    && !resolveGeminiThinkingConfig(args.geminiModel, { thinkingLevel })) {
+  // Validate the same name resolveFinalOpinionThinking uses: an OpenRouter google/ slug is the same model.
+  const geminiModelName = String(args.geminiModel || '').replace(/^google\//i, '');
+  if (thinkingLevel && isGemini4SeriesModel(geminiModelName)
+    && !resolveGeminiThinkingConfig(geminiModelName, { thinkingLevel })) {
     console.error(`Thinking level "${thinkingLevel}" is not supported by ${args.geminiModel}. Gemini 4 takes low|medium|high, plus xhigh on gemini-4-hydrogen only.`);
     process.exit(1);
   }

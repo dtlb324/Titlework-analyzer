@@ -259,10 +259,13 @@ export function createCompareUI(deps = {}) {
       throw error;
     }
   };
-  el.password.addEventListener('input', invalidateMetadata);
+  // While a comparison runs, its metadata request is in flight; bumping the generation (autofill, or the blur and
+  // change that disabling the focused input fires) would make it return null and end the run silently.
+  el.password.addEventListener('input', () => { if (!busy) invalidateMetadata(); });
   el.password.addEventListener('change', async () => {
+    if (busy) return;
     invalidateMetadata();
-    if (!el.password.value || busy) return;
+    if (!el.password.value) return;
     try { await loadMetadata({ 'x-app-password': el.password.value }); }
     catch {}
   });

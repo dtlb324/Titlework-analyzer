@@ -7,6 +7,7 @@ import {
   requireJobPassword,
   setJobSecurityHeaders,
 } from '../_lib/jobs.js';
+import { normalizeMediaType } from '../_lib/validators.js';
 import {
   ALLOWED_CONTENT_TYPES,
   createSignedUpload,
@@ -62,11 +63,11 @@ export default async function handler(req, res) {
   try {
     const jobId = body?.jobId;
     const chunkId = body?.chunkId;
-    const mediaType = body?.mediaType || body?.contentType;
-    if (!jobId?.startsWith('job_') || !chunkId?.startsWith('chk_')) {
+    const rawMediaType = body?.mediaType || body?.contentType;
+    if (typeof jobId !== 'string' || typeof chunkId !== 'string' || !jobId.startsWith('job_') || !chunkId.startsWith('chk_')) {
       return res.status(400).json({ error: 'Invalid upload payload.', requestId });
     }
-    if (!ALLOWED_CONTENT_TYPES.includes(mediaType)) {
+    if (typeof rawMediaType !== 'string' || !rawMediaType.trim()) {
       return res.status(400).json({ error: 'Unsupported upload content type.', requestId });
     }
     const job = await store.getJob(jobId, { includePreview: false });
@@ -75,6 +76,11 @@ export default async function handler(req, res) {
       : (job ? (await store.listChunks(jobId)).find(item => item.id === chunkId) : null);
     if (!job || !chunk) {
       return res.status(404).json({ error: 'Upload chunk not found.', requestId });
+    }
+    // Normalized the way chunk creation stored it (validateCreateChunkInput), including the filename fallback.
+    const mediaType = normalizeMediaType(rawMediaType, chunk.originalFilename);
+    if (!ALLOWED_CONTENT_TYPES.includes(mediaType)) {
+      return res.status(400).json({ error: 'Unsupported upload content type.', requestId });
     }
     if (['complete', 'partial_failed', 'failed', 'canceled'].includes(job.status)) {
       return res.status(409).json({ error: 'Cannot sign uploads for a terminal job.', requestId });

@@ -107,11 +107,20 @@ export async function enqueueAbstractionJob(jobId, options = {}) {
   }
   const enqueueable = ['ready', 'queued', 'planning', 'partial_failed', 'failed'];
   if (store.updateJob && enqueueable.includes(job.status)) {
+    // A finished (partial_)failed job with nothing to run has no abstraction to start; reopening it would let the
+    // rollup below move it to synthesizing beside its saved result, or reset its completion time and phase.
+    if (['partial_failed', 'failed'].includes(job.status) && store.getAbstractionStatus) {
+      const current = await getAbstractionSnapshot(store, jobId);
+      if ((current.pending + current.processing + current.retry_wait) === 0) return current;
+    }
     try {
       await store.updateJob(jobId, { status: 'abstracting', currentPhase: 'Queued for server-side abstraction' });
     } catch (error) {
       if (!isInvalidJobStatusTransition(error)) throw error;
     }
+    // With no runnable chunks nothing else rolls the job forward, and no worker query lists an abstracting job
+    // without pending work, so settle it from the chunk counts now.
+    await refreshAbstractionRollup(store, jobId);
   }
   return await getAbstractionSnapshot(store, jobId);
 }
@@ -214,6 +223,9 @@ export async function processAbstractionBatch(jobId, options = {}) {
           if (!job || isJobCanceled(job)) {
             return batch.chunks.map(chunk => ({ status: 'skipped', chunkId: chunk.id, reason: 'canceled' }));
           }
+          if (options.signal?.aborted) {
+            return batch.chunks.map(chunk => ({ status: 'skipped', chunkId: chunk.id, reason: 'aborted' }));
+          }
           if (Date.now() >= deadline) {
             return batch.chunks.map(chunk => ({ status: 'skipped', chunkId: chunk.id, reason: 'budget_exceeded' }));
           }
@@ -230,6 +242,9 @@ export async function processAbstractionBatch(jobId, options = {}) {
         ...singles.map(chunk => async () => {
           if (!job || isJobCanceled(job)) {
             return [{ status: 'skipped', chunkId: chunk.id, reason: 'canceled' }];
+          }
+          if (options.signal?.aborted) {
+            return [{ status: 'skipped', chunkId: chunk.id, reason: 'aborted' }];
           }
           if (Date.now() >= deadline) {
             return [{ status: 'skipped', chunkId: chunk.id, reason: 'budget_exceeded' }];
@@ -251,6 +266,9 @@ export async function processAbstractionBatch(jobId, options = {}) {
       results = await runWithConcurrency(ready, config.concurrency, async chunk => {
         if (!job || isJobCanceled(job)) {
           return { status: 'skipped', chunkId: chunk.id, reason: 'canceled' };
+        }
+        if (options.signal?.aborted) {
+          return { status: 'skipped', chunkId: chunk.id, reason: 'aborted' };
         }
         if (Date.now() >= deadline) {
           return { status: 'skipped', chunkId: chunk.id, reason: 'budget_exceeded' };

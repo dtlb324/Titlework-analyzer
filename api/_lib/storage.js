@@ -167,7 +167,8 @@ export function validateChunkFinalizationStorage(chunk) {
 
 export function validateObjectRef({ jobId, chunkId, objectKey, objectUrl }, config = getStorageConfig()) {
   const expectedPrefix = `jobs/${jobId}/chunks/${chunkId}/`;
-  if (typeof objectKey !== 'string' || !objectKey.startsWith(expectedPrefix) || objectKey.includes('..')) {
+  // Same key rules resolveReadableObject applies at abstraction time, so a key that passes here can be read later.
+  if (typeof objectKey !== 'string' || !objectKey.startsWith(expectedPrefix) || !isSafeObjectKey(objectKey)) {
     return { valid: false, reason: 'objectKey must match the job and chunk upload prefix.' };
   }
   if (typeof objectUrl !== 'string' || !isAllowedStorageUrl(objectUrl)) {

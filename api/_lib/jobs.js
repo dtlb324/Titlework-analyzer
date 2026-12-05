@@ -448,7 +448,9 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
             THEN completed_at
           WHEN counts.total > 0 AND counts.completed + counts.failed = counts.total AND counts.failed > 0
             THEN COALESCE(completed_at, now())
-          ELSE completed_at
+          -- Every other branch leaves the job running (abstracting or synthesizing), so a finish time from an
+          -- earlier failure must not survive a retry and become the final completion time.
+          ELSE NULL
         END,
         status = CASE
           WHEN status IN ('canceled', 'complete') THEN status
@@ -1103,7 +1105,9 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
     async cancelJob(jobId, reason = null) {
       await ensureSchema();
       const cancelReason = reason || 'Job canceled by user.';
-      const rows = await sql`
+      // One transaction: a failure after the status flip would otherwise leave live chunks on a job that a
+      // retried cancel short-circuits as already canceled. The sweeps re-check the status this transaction set.
+      const buildCancelQueries = q => [q`
         UPDATE analysis_jobs
         SET status = 'canceled',
             current_phase = 'canceled',
@@ -1115,9 +1119,7 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
         WHERE id = ${jobId}
           AND status <> 'complete'
         RETURNING *
-      `;
-      if (!rows[0]) return null;
-      await sql`
+      `, q`
         UPDATE document_chunks
         SET abstraction_status = 'failed',
             abstraction_error_type = 'canceled',
@@ -1129,8 +1131,8 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
             updated_at = now()
         WHERE job_id = ${jobId}
           AND abstraction_status IN ('pending', 'retry_wait', 'processing')
-      `;
-      await sql`
+          AND EXISTS (SELECT 1 FROM analysis_jobs WHERE id = ${jobId} AND status = 'canceled')
+      `, q`
         UPDATE synthesis_segments
         SET status = 'failed',
             error_type = 'canceled',
@@ -1142,7 +1144,17 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
             updated_at = now()
         WHERE job_id = ${jobId}
           AND status IN ('pending', 'retry_wait', 'processing')
-      `;
+          AND EXISTS (SELECT 1 FROM analysis_jobs WHERE id = ${jobId} AND status = 'canceled')
+      `];
+      let results;
+      if (typeof sql.transaction === 'function') {
+        results = await sql.transaction(buildCancelQueries);
+      } else {
+        results = [];
+        for (const stmt of buildCancelQueries(sql)) results.push(await stmt);
+      }
+      const rows = results[0] || [];
+      if (!rows[0]) return null;
       await this.clearSynthesisPreview(jobId);
       return (await refreshAbstractionCounts(jobId)) || rowToJob(rows[0]);
     },
@@ -1370,7 +1382,14 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
         `;
       };
 
+      // The share lock on the job orders this split against cancelJob: a cancel that commits first makes the
+      // split a no-op, and one that starts after waits for the children so its chunk sweep fails them too.
       const supersedeParent = q => q`
+        WITH live_job AS (
+          SELECT id FROM analysis_jobs
+          WHERE id = ${jobId} AND status <> 'canceled'
+          FOR SHARE
+        )
         UPDATE document_chunks
         SET
           abstraction_status = 'split_superseded',
@@ -1383,6 +1402,7 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
         WHERE job_id = ${jobId}
           AND id = ${parentChunkId}
           AND (${workerId ?? null}::text IS NULL OR (abstraction_status = 'processing' AND abstraction_worker_id = ${workerId}::text))
+          AND EXISTS (SELECT 1 FROM live_job)
         RETURNING *
       `;
 

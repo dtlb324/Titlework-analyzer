@@ -17,6 +17,7 @@ import {
   validateSaveJobResultInput,
   validateSynthesisRequestInput,
   inferSynthesisDriver,
+  SYNTHESIS_WORK_STATUSES,
 } from '../_lib/jobs.js';
 import {
   retryChunkAbstraction,
@@ -307,6 +308,9 @@ async function handleFinalizeUploads(req, res, requestId, store, jobId) {
     chunk,
     usable: await chunkCanFinalize(chunk),
   }));
+  // runWithConcurrency turns a thrown storage check into an error item with no chunk; surface the real error.
+  const storageFailure = checks.find(item => item.status === 'error');
+  if (storageFailure) throw storageFailure.error;
   const invalidUploaded = checks.filter(item => !item.usable).map(item => item.chunk);
   if (invalidUploaded.length) {
     return res.status(409).json({
@@ -608,6 +612,11 @@ async function handleSynthesisProcess(req, res, requestId, store, jobId) {
   if (!job) return res.status(404).json({ error: 'Job not found.', requestId });
   if (job.status === 'canceled' || job.status === 'complete') {
     return res.status(409).json({ error: job.status === 'canceled' ? 'Job has been canceled.' : 'Job is already complete.', requestId });
+  }
+  // Planning writes a synthesis plan, so a job that cannot claim segments (still uploading or abstracting, or
+  // failed before /synthesis/start reopens it) must not reach it.
+  if (!SYNTHESIS_WORK_STATUSES.includes(job.status)) {
+    return res.status(409).json({ error: `Synthesis cannot run while the job is ${job.status}.`, requestId });
   }
   let result;
   try {

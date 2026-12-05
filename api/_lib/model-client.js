@@ -101,6 +101,8 @@ export async function invokeAnthropicModelStream(request, options = {}) {
       const data = await response.json().catch(() => ({}));
       const error = new Error(extractProviderErrorMessage(data?.error, `Anthropic request failed (HTTP ${response.status}).`));
       error.status = response.status;
+      // Read by the abstraction and synthesis retry backoff (seconds or an HTTP date).
+      error.retryAfter = response.headers?.get?.('retry-after') ?? null;
       throw error;
     }
     const streamResult = await consumeAnthropicMessageStream(response.body, {
@@ -162,6 +164,8 @@ export async function invokeAnthropicModel(request, options = {}) {
     if (!response.ok) {
       const error = new Error(extractProviderErrorMessage(data?.error, `Anthropic request failed (HTTP ${response.status}).`));
       error.status = response.status;
+      // Read by the abstraction and synthesis retry backoff (seconds or an HTTP date).
+      error.retryAfter = response.headers?.get?.('retry-after') ?? null;
       throw error;
     }
     return {
@@ -193,6 +197,7 @@ async function invokeOpenRouterModelStream(request, options = {}) {
       system: request.system,
       messages: request.messages,
       reasoningEffort: request.reasoningEffort,
+      responseSchema: request.responseSchema,
     }),
     stream: true,
   });
@@ -215,6 +220,8 @@ async function invokeOpenRouterModelStream(request, options = {}) {
       const data = await response.json().catch(() => ({}));
       const error = new Error(extractProviderErrorMessage(data?.error, `OpenRouter request failed (HTTP ${response.status}).`));
       error.status = response.status;
+      // Read by the abstraction and synthesis retry backoff (seconds or an HTTP date).
+      error.retryAfter = response.headers?.get?.('retry-after') ?? null;
       throw error;
     }
     const streamResult = await consumeOpenRouterMessageStream(response.body, {

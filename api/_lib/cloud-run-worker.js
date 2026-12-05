@@ -1,3 +1,4 @@
+import { redactSecrets } from './config-utils.js';
 import { getJobStore } from './jobs.js';
 import { parseSetting } from './config-utils.js';
 import { DEFAULT_BUDGET_MS, processAbstractionBatch, processSynthesisBatch } from './queue.js';
@@ -49,19 +50,22 @@ async function listJobIds(store, methodName) {
   return Array.isArray(ids) ? ids.filter(Boolean) : [];
 }
 
+// Returns the synthesis batch result so the caller can record it like any other pass, or undefined when
+// synthesis did not run or threw (a throw is recorded here).
 async function maybeRunSynthesisAfterAbstraction(store, jobId, processSynthesis, options = {}) {
-  if (!store?.getJob) return;
+  if (!store?.getJob) return undefined;
   const job = await store.getJob(jobId);
-  if (job?.status !== 'synthesizing') return;
+  if (job?.status !== 'synthesizing') return undefined;
   try {
-    await processSynthesis(jobId);
+    return await processSynthesis(jobId);
   } catch (err) {
     console.error(JSON.stringify({
       event: 'worker_synthesis_after_abstraction_error',
       jobId,
-      reason: err?.message || String(err),
+      reason: redactSecrets(err),
     }));
     if (options.collectErrors) options.collectErrors.push({ jobId, phase: 'synthesis', error: err });
+    return undefined;
   }
 }
 
@@ -109,12 +113,13 @@ export async function runWorkerOnce(options = {}) {
       if (!record(jobId, 'abstraction', await processAbstraction(jobId))) continue;
       synthesisSet.delete(jobId);
       if (options.signal?.aborted) break;
-      await maybeRunSynthesisAfterAbstraction(store, jobId, processSynthesis, {
+      const synthesisResult = await maybeRunSynthesisAfterAbstraction(store, jobId, processSynthesis, {
         collectErrors: errors,
       });
+      if (synthesisResult !== undefined) record(jobId, 'synthesis', synthesisResult);
     } catch (err) {
       errors.push({ jobId, phase: 'abstraction', error: err });
-      console.error(JSON.stringify({ event: 'worker_abstraction_error', jobId, reason: err?.message || String(err) }));
+      console.error(JSON.stringify({ event: 'worker_abstraction_error', jobId, reason: redactSecrets(err) }));
     }
   }
 
@@ -124,7 +129,7 @@ export async function runWorkerOnce(options = {}) {
       record(jobId, 'synthesis', await processSynthesis(jobId));
     } catch (err) {
       errors.push({ jobId, phase: 'synthesis', error: err });
-      console.error(JSON.stringify({ event: 'worker_synthesis_error', jobId, reason: err?.message || String(err) }));
+      console.error(JSON.stringify({ event: 'worker_synthesis_error', jobId, reason: redactSecrets(err) }));
     }
   }
 
@@ -187,7 +192,7 @@ export async function runWorkerLoop(options = {}) {
     } catch (err) {
       console.error(JSON.stringify({
         event: 'worker_loop_error',
-        reason: err?.message || String(err),
+        reason: redactSecrets(err),
       }));
       consecutiveErrorCycles += 1;
       if (consecutiveErrorCycles >= maxConsecutiveErrorCycles) break;
@@ -196,7 +201,9 @@ export async function runWorkerLoop(options = {}) {
     }
     if (result.hasWork) {
       idleCycles = 0;
-      if (result.errors.length && (result.succeeded ?? 0) === 0) {
+      // A stalled job (waiting on a retry or another worker's lease) is not progress, so it must not hide
+      // failing jobs from the consecutive-error breaker.
+      if (result.errors.length && (result.progressed ?? result.succeeded ?? 0) === 0) {
         consecutiveErrorCycles += 1;
         if (consecutiveErrorCycles >= maxConsecutiveErrorCycles) break;
       } else {

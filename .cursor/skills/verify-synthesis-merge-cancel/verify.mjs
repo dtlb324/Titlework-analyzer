@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 /**
  * Structural + TLC check for the synthesis merge/cancel protocol.
- * Exit 0 only when the code still has the merge gate, TLC ran, must-hold
- * invariants hold, and NoResultWhileCanceled still fails (known finding).
+ * Exit 0 only when the code still has the merge gate and the single-statement
+ * saveJobResult, TLC ran, and every must-hold invariant holds.
  */
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
@@ -38,15 +38,16 @@ const TLC_JAR_SHA256 =
 const MUST_HOLD = new Set([
   'TypeOK',
   'CanceledNeverLeaves',
-  'SingleMergeOwner',
+  'SingleBillableMerge',
   'BillOnlyAfterLiveGate',
+  'NoResultWhileCanceled',
 ]);
 
 /**
- * Invariants that currently fail on the real SQL split between INSERT and
- * status CAS (cancel can land between them). A pass here means the race closed.
+ * Invariants expected to fail on the current code. Empty since saveJobResult
+ * became one statement, which closed the insert-then-cancel window.
  */
-const KNOWN_FINDINGS = new Set(['NoResultWhileCanceled']);
+const KNOWN_FINDINGS = new Set();
 
 function fail(message, extra = {}) {
   console.log(JSON.stringify({ ok: false, message, ...extra }, null, 2));
@@ -65,8 +66,9 @@ function checkCodeAnchors() {
   const synthesis = read(SYNTHESIS_JS);
   const jobs = read(JOBS_JS);
 
+  // A worker abort also skips the merge, so the gate may OR in the signal.
   const gateRe =
-    /const mergeGateJob = await store\.getJob\(jobId\);\s*const mergeCanceled = mergeGateJob\?\.status === 'canceled';/;
+    /const mergeGateJob = await store\.getJob\(jobId\);\s*(?:\/\/[^\n]*\n\s*)*const mergeCanceled = mergeGateJob\?\.status === 'canceled'(?: \|\| Boolean\(options\.signal\?\.aborted\))?;/;
   if (!gateRe.test(synthesis)) {
     fail('processSynthesisJob is missing the mergeCanceled gate before the final merge branches.', {
       file: 'api/_lib/synthesis.js',
@@ -88,7 +90,8 @@ function checkCodeAnchors() {
   }
 
   const claimFn = jobs.slice(jobs.indexOf('async claimSynthesisMerge'));
-  if (!claimFn.includes("AND status <> 'canceled'")) {
+  // SYNTHESIS_WORK_STATUSES excludes canceled, so either form refuses a canceled job.
+  if (!claimFn.includes("AND status <> 'canceled'") && !claimFn.includes('AND status = ANY(${SYNTHESIS_WORK_STATUSES}::text[])')) {
     fail('claimSynthesisMerge must refuse canceled jobs.', { file: 'api/_lib/jobs.js' });
   }
 
@@ -98,8 +101,11 @@ function checkCodeAnchors() {
       file: 'api/_lib/jobs.js',
     });
   }
-  if (!saveFn.includes("AND aj.status <> 'canceled'")) {
-    fail('saveJobResult insert must refuse canceled jobs.', { file: 'api/_lib/jobs.js' });
+  // The insert reads only the row the guarded status update returned, so a canceled job gets no result.
+  if (!/WITH saved_job AS \(\s*UPDATE analysis_jobs/.test(saveFn) || !/FROM saved_job/.test(saveFn)) {
+    fail('saveJobResult must insert job_results only from the guarded status update (one statement).', {
+      file: 'api/_lib/jobs.js',
+    });
   }
 
   return {
@@ -294,9 +300,9 @@ async function main() {
   );
   const findingsNowHolding = [...KNOWN_FINDINGS].filter(name => holding.has(name));
 
-  if (findingsStillFailing.length === 0) {
+  if (KNOWN_FINDINGS.size > 0 && findingsStillFailing.length === 0) {
     fail(
-      'NoResultWhileCanceled now holds. If saveJobResult closed the insert/cancel race, update KNOWN_FINDINGS in this script and the skill.',
+      'Every known finding now holds. If the code closed the race, update KNOWN_FINDINGS in this script and the skill.',
       {
         anchors,
         outDir: tlc.outDir,
@@ -314,7 +320,7 @@ async function main() {
     holding: [...holding],
     outDir: tlc.outDir,
     tla2tools: jarPath,
-    note: 'Structural gate intact; must-hold invariants OK; NoResultWhileCanceled still fails (insert vs CAS race).',
+    note: 'Structural gate intact; must-hold invariants OK.',
   });
 }
 

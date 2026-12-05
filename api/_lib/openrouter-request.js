@@ -54,8 +54,9 @@ export const NON_STREAMING_MAX_TOKENS = 8192;
  *   { model, maxTokens, system: string|[{ text }], messages: [{ role, content }] }
  * where content is string or [{ type:'text', text }|{ type:'image'|'document', source:{ type:'base64'|'file_uri', ... } }].
  * Optional `reasoningEffort` adds OpenRouter's unified `reasoning: { effort }`; callers that omit it get the same body as before.
+ * Optional `responseSchema` (a JSON Schema, as sent to Gemini) becomes `response_format: { type: 'json_schema' }`.
  */
-export function buildOpenRouterRequestBody({ model, maxTokens, system, messages, reasoningEffort }) {
+export function buildOpenRouterRequestBody({ model, maxTokens, system, messages, reasoningEffort, responseSchema }) {
   const openaiMessages = [];
 
   if (system != null) {
@@ -157,6 +158,9 @@ export function buildOpenRouterRequestBody({ model, maxTokens, system, messages,
     max_tokens: maxTokens,
     messages: sanitizedMessages,
     ...(reasoningEffort ? { reasoning: { effort: reasoningEffort } } : {}),
+    ...(responseSchema
+      ? { response_format: { type: 'json_schema', json_schema: { name: 'response', schema: responseSchema } } }
+      : {}),
   };
 }
 
@@ -239,6 +243,7 @@ export async function postOpenRouterChat(request, options = {}) {
     system: request.system,
     messages: request.messages,
     reasoningEffort: request.reasoningEffort,
+    responseSchema: request.responseSchema,
   });
 
   const headers = buildOpenRouterHeaders();
@@ -263,6 +268,8 @@ export async function postOpenRouterChat(request, options = {}) {
       const message = openRouterErrorText(data?.error) || `OpenRouter request failed (HTTP ${response.status}).`;
       const error = new Error(message);
       error.status = response.status;
+      // Read by the abstraction and synthesis retry backoff (seconds or an HTTP date).
+      error.retryAfter = response.headers?.get?.('retry-after') ?? null;
       throw error;
     }
 
