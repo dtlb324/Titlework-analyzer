@@ -3,13 +3,16 @@ import assert from 'node:assert/strict';
 import { classifyAbstractionError, extractRetryAfterMs } from '../api/_lib/abstraction.js';
 import { uploadGeminiFile } from '../api/_lib/gemini-files.js';
 import { resolveGeminiThinkingConfig } from '../api/_lib/gemini-request.js';
-import { createPostgresJobStore } from '../api/_lib/jobs.js';
+import { createPostgresJobStore, resetJobRateLimits } from '../api/_lib/jobs.js';
+import { enqueueAbstractionJob } from '../api/_lib/queue.js';
+import blobUploadHandler from '../api/blob/upload.js';
 import { invokeModel } from '../api/_lib/model-client.js';
 import { buildOpenRouterRequestBody } from '../api/_lib/openrouter-request.js';
 import { validateObjectRef } from '../api/_lib/storage.js';
 import { answerFollowupQuestion } from '../api/_lib/synthesis.js';
 import { normalizeMediaType, validateCreateChunkInput, validatePatchJobInput } from '../api/_lib/validators.js';
 import jobPathHandler from '../api/jobs/[...path].js';
+import { scoreField } from '../scripts/compare-ocr-models.mjs';
 import { createPgliteSql } from './helpers/pglite-sql.js';
 
 const tests = [];
@@ -180,6 +183,67 @@ test('BUG-19: synthesis/process refuses a job that is not in a synthesis state',
   });
   assert.equal(res.statusCode, 409, JSON.stringify(res.body));
   assert.match(res.body.error, /Synthesis cannot run while the job is/);
+});
+
+test('BUG-36: blank ground truth is excluded for every model, whatever the model answered', () => {
+  assert.equal(scoreField('', '.', false, 'GRANTOR'), 'no_gt');
+  assert.equal(scoreField('ILLEGIBLE', ';', false, 'GRANTOR'), 'no_gt');
+  assert.equal(scoreField('John Doe', '.', false, 'GRANTOR'), 'no_gt');
+  assert.equal(scoreField('', 'John Doe', false, 'GRANTOR'), 'missed');
+});
+
+test('Review D5: starting abstraction on a finished partial_failed job with nothing to run leaves it alone', async () => {
+  const pg = createPgliteSql();
+  const store = createPostgresJobStore({ sql: pg.sql });
+  const job = await store.createJob({ subjectTract: 'Section 12, Block C-8', contextNotes: '', totalDocuments: 1 });
+  const doc = await store.createDocument(job.id, { originalFilename: 'deed.pdf', mediaType: 'application/pdf', sizeBytes: 10, uploadStatus: 'uploaded', fingerprint: 'fp_d5' });
+  const chunk = await store.createChunk(job.id, doc.id, { chunkOrder: 0, originalFilename: 'deed.pdf', mediaType: 'application/pdf', sizeBytes: 10, uploadStatus: 'uploaded', fingerprint: 'fp_d5' });
+  await pg.db.query("UPDATE document_chunks SET abstraction_status = 'completed' WHERE id = $1", [chunk.id]);
+  await pg.db.query("UPDATE analysis_jobs SET status = 'partial_failed', current_phase = 'complete with synthesis warnings', completed_at = '2026-01-01T00:00:00Z' WHERE id = $1", [job.id]);
+
+  await enqueueAbstractionJob(job.id, { store });
+  const { rows: [row] } = await pg.db.query('SELECT status, current_phase, completed_at FROM analysis_jobs WHERE id = $1', [job.id]);
+  assert.equal(row.status, 'partial_failed');
+  assert.equal(row.current_phase, 'complete with synthesis warnings');
+  assert.equal(new Date(row.completed_at).toISOString(), '2026-01-01T00:00:00.000Z');
+});
+
+test('Review D8: the upload route normalizes the media type with the chunk filename, as chunk creation does', async () => {
+  const prevBackend = globalThis.__TITLE_ANALYZER_RATE_LIMIT_BACKEND__;
+  globalThis.__TITLE_ANALYZER_RATE_LIMIT_BACKEND__ = { async read() { return { data: null, generation: 0 }; }, async write() {} };
+  globalThis.__TITLE_ANALYZER_JOB_STORE__ = {
+    async getJob(id) { return { id, status: 'complete' }; },
+    async getChunk(jobId, chunkId) {
+      return { id: chunkId, jobId, originalFilename: 'deed.pdf', mediaType: 'application/pdf', blobKey: `jobs/${jobId}/chunks/${chunkId}/deed.pdf`, sizeBytes: 100 };
+    },
+  };
+  const call = async mediaType => {
+    const res = {
+      statusCode: 200, headers: {}, body: null,
+      setHeader(key, value) { this.headers[key] = value; },
+      status(code) { this.statusCode = code; return this; },
+      json(data) { this.body = data; return this; },
+    };
+    await blobUploadHandler({
+      method: 'POST', url: '/api/blob/upload', headers: {}, socket: { remoteAddress: '203.0.113.9' },
+      body: { jobId: 'job_d8', chunkId: 'chk_d8', ...(mediaType ? { mediaType } : {}) },
+    }, res);
+    return res;
+  };
+  try {
+    await withEnv({ APP_PASSWORD: '', GCS_BUCKET: 'test-bucket', NODE_ENV: undefined, K_SERVICE: undefined }, async () => {
+      resetJobRateLimits();
+      // application/x-pdf for deed.pdf was stored as application/pdf, so it gets past the type checks to the job check.
+      const aliased = await call('application/x-pdf');
+      assert.equal(aliased.statusCode, 409, JSON.stringify(aliased.body));
+      const missing = await call(null);
+      assert.equal(missing.statusCode, 400, JSON.stringify(missing.body));
+    });
+  } finally {
+    delete globalThis.__TITLE_ANALYZER_JOB_STORE__;
+    if (prevBackend === undefined) delete globalThis.__TITLE_ANALYZER_RATE_LIMIT_BACKEND__;
+    else globalThis.__TITLE_ANALYZER_RATE_LIMIT_BACKEND__ = prevBackend;
+  }
 });
 
 let passed = 0;

@@ -77,9 +77,13 @@ Must hold (regression if TLC breaks them):
 - `SingleBillableMerge` — at most one worker starts the billable Sonnet merge
 - `BillOnlyAfterLiveGate` — a billable merge runs only for a worker that passed
   the live-job gate
-- `NoResultWhileCanceled` — a canceled job never has a `job_results` row.
-  `saveJobResult` is one statement (`WITH saved_job AS (UPDATE ...) INSERT ...
-  FROM saved_job`), modeled as the single `SaveCommit` step.
+- `NoResultWhileCanceled` — on the modeled path (a merge saved as `complete`),
+  cancel cannot leave a `job_results` row behind. `saveJobResult` is one
+  statement (`WITH saved_job AS (UPDATE ...) INSERT ... FROM saved_job`),
+  modeled as the single `SaveCommit` step. This is not a store-wide guarantee:
+  the model does not cover `partial_failed` or `failed` saves, and a job saved
+  that way can still be canceled and keep its result row. Modeling those result
+  statuses (and checking that no save commits after cancel) is open work.
 
 Known findings: none. `KNOWN_FINDINGS` in `verify.mjs` is empty.
 

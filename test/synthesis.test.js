@@ -1230,6 +1230,29 @@ test('Segment timeout triggers binary split retry', async () => {
   else process.env.BULK_JOB_MIN_ABSTRACTS = previousBulkMin;
 });
 
+test('A context-window stop on the opinion does not split into a second billable opinion call', async () => {
+  const previousBulkMin = process.env.BULK_JOB_MIN_ABSTRACTS;
+  process.env.BULK_JOB_MIN_ABSTRACTS = '999';
+  try {
+    for (const abstractCount of [4, 250]) {
+      const store = createMemoryPhase5Store({ abstracts: manyAbstracts(abstractCount) });
+      let opinionCalls = 0;
+      globalThis.__TITLE_ANALYZER_SYNTHESIS_MODEL_CLIENT__ = async request => {
+        if (request.system === PARTIAL_SYNTHESIS_PROMPT) {
+          return { text: goodSegmentSummary(0), model: 'gemini-2.5-flash', usage: {} };
+        }
+        if (request.system === SYNTHESIS_PROMPT) opinionCalls += 1;
+        return { text: goodFinalOpinion(), model: 'claude-sonnet-5', usage: {}, stopReason: 'model_context_window_exceeded' };
+      };
+      await processSynthesisJob('job_test_1', { store, budgetMs: 30_000 }).catch(() => {});
+      assert(opinionCalls === 1, `Expected one opinion call for ${abstractCount} abstracts, got ${opinionCalls}`);
+    }
+  } finally {
+    if (previousBulkMin === undefined) delete process.env.BULK_JOB_MIN_ABSTRACTS;
+    else process.env.BULK_JOB_MIN_ABSTRACTS = previousBulkMin;
+  }
+});
+
 test('Merge too large triggers tree merge of segment summaries', async () => {
   const previousBulkMin = process.env.BULK_JOB_MIN_ABSTRACTS;
   const previousCompaction = process.env.SYNTHESIS_COMPACTION_ENABLED;
@@ -1331,6 +1354,24 @@ test('Synthesis retryable errors schedule durable retry_wait instead of terminal
   assert(result.retryScheduledInBatch === 1, `Expected one retry_wait segment, got ${result.retryScheduledInBatch}`);
   assert(segments[0].status === 'retry_wait', `Expected segment retry_wait, got ${segments[0].status}`);
   assert(!result.result, 'Retry-waiting synthesis should not persist a terminal result');
+});
+
+test('Synthesis retry_wait honors an HTTP-date Retry-After', async () => {
+  const store = createMemoryPhase5Store({ abstracts: manyAbstracts(1) });
+  const markRetryWait = store.markSynthesisSegmentRetryWait.bind(store);
+  let retryAtIso = null;
+  store.markSynthesisSegmentRetryWait = (jobId, segmentId, failure) => {
+    retryAtIso = failure.retryAtIso;
+    return markRetryWait(jobId, segmentId, failure);
+  };
+  globalThis.__TITLE_ANALYZER_SYNTHESIS_MODEL_CLIENT__ = async () => {
+    throw Object.assign(new Error('rate limit'), { status: 429, retryAfter: new Date(Date.now() + 60_000).toUTCString() });
+  };
+
+  const started = Date.now();
+  await processSynthesisJob('job_test_1', { store, budgetMs: 30_000, config: { maxAttempts: 2 } });
+  const waitMs = Date.parse(retryAtIso) - started;
+  assert(waitMs > 50_000, `Expected the retry to wait for the Retry-After date (~60s), got ${waitMs}ms`);
 });
 
 test('Synthesis retryable errors stop at maxAttempts across polls', async () => {

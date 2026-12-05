@@ -163,8 +163,10 @@ Spec == Init /\ [][Next]_vars
 CanceledNeverLeaves ==
   everCanceled => status = StatusCanceled
 
-\* No result row while canceled. Holds since saveJobResult became one statement (the insert happens only
-\* when the status CAS matched, and cancel cannot follow a complete job).
+\* No result row while canceled, for the modeled path only: a merge whose save moves the job to complete.
+\* Holds since saveJobResult became one statement (the insert happens only when the status CAS matched, and
+\* cancel cannot follow a complete job). Not modeled: a partial_failed or failed save, which cancel may follow
+\* (VALID_TRANSITIONS allows it) and which keeps its job_results row, so the real store can be canceled with a result.
 NoResultWhileCanceled ==
   status = StatusCanceled => ~hasResult
 

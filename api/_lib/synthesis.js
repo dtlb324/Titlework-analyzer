@@ -1,5 +1,6 @@
 
 import { createHash } from 'crypto';
+import { extractRetryAfterMs } from './abstraction.js';
 import { clampInt, createTimeoutSignal } from './config-utils.js';
 import { invokeModel, isAnthropicModel, isGeminiModel, geminiApiKeyError, modelApiKeyError, shouldUseOpenRouter, sanitizeModelClientError } from './model-client.js';
 import { buildMergeUserMessageContent } from './anthropic-request.js';
@@ -664,6 +665,10 @@ function isTruncatedStopReason(stopReason) {
   return stopReason === 'max_tokens' || stopReason === 'model_context_window_exceeded';
 }
 
+function isContextWindowStop(err) {
+  return err?.stopReason === 'model_context_window_exceeded';
+}
+
 async function callSynthesisModel({
   abstracts,
   tract,
@@ -711,6 +716,7 @@ async function callSynthesisModel({
     if (isTruncatedStopReason(response.stopReason)) {
       const err = new Error(`Model output was truncated (${response.stopReason}).`);
       err.code = 'output_truncated';
+      err.stopReason = response.stopReason;
       err.usage = extractUsage(response.usage);
       throw err;
     }
@@ -826,7 +832,8 @@ async function synthesizeWithBinarySplit({
   try {
     merged = await callSynthesisModel(recombineRequest);
   } catch (err) {
-    if (classifyError(err) !== 'output_truncated' || !recombineRecovery) throw closeIfPaid(err);
+    // A context-window stop is not a short output budget: a larger retry would bill the merge again for nothing.
+    if (classifyError(err) !== 'output_truncated' || !recombineRecovery || isContextWindowStop(err)) throw closeIfPaid(err);
     truncatedUsage = err.usage || {};
     if (recombineRecovery.mode === 'keep_halves') {
       // Each half must stand on its own; otherwise its documents would vanish behind a complete-looking segment.
@@ -899,7 +906,8 @@ async function tryRecursiveSegment(abstracts, tract, contextNotes, preamble, sys
     return result;
   } catch (err) {
     const type = classifyError(err);
-    if (abstracts.length > 1 && type === 'output_truncated' && truncationDepth < MAX_TRUNCATION_SPLIT_DEPTH) {
+    // Splitting after a context-window stop would add a second billable merge call (AGENTS.md: no automatic re-fire).
+    if (abstracts.length > 1 && type === 'output_truncated' && !isContextWindowStop(err) && truncationDepth < MAX_TRUNCATION_SPLIT_DEPTH) {
       logSynthesisMetrics({
         event: 'synthesis_max_tokens_split',
         jobId: options.jobId || null,
@@ -945,17 +953,10 @@ function sleep(ms) {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
 
-function computeRetryBackoff(attempt, retryAfter) {
-  if (retryAfter > 0) {
-    return Math.min(retryAfter > 1000 ? retryAfter : retryAfter * 1000, MAX_RETRY_WAIT_MS);
-  }
+// retryAfterMs comes from extractRetryAfterMs, which reads Retry-After as seconds or an HTTP date.
+function computeRetryBackoff(attempt, retryAfterMs) {
+  if (retryAfterMs > 0) return Math.min(retryAfterMs, MAX_RETRY_WAIT_MS);
   return Math.min(2000 * (2 ** Math.max(0, attempt - 1)), MAX_RETRY_WAIT_MS);
-}
-
-function extractRetryAfter(err) {
-  const raw = err?.retryAfter ?? err?.retryAfterMs ?? err?.headers?.['retry-after'] ?? 0;
-  const value = Number(raw);
-  return Number.isFinite(value) ? value : 0;
 }
 
 export async function processSynthesisSegment(jobId, segment, abstracts, options = {}) {
@@ -1156,7 +1157,7 @@ export async function processSynthesisSegment(jobId, segment, abstracts, options
         latencyMs: Date.now() - startedAt,
       };
       if (isRetryable && attemptsUsed < config.maxAttempts && store.markSynthesisSegmentRetryWait) {
-        const retryAtMs = Date.now() + computeRetryBackoff(attemptsUsed, extractRetryAfter(err));
+        const retryAtMs = Date.now() + computeRetryBackoff(attemptsUsed, extractRetryAfterMs(err));
         const updated = await store.markSynthesisSegmentRetryWait(jobId, segment.id, {
           ...failure,
           retryAtIso: new Date(retryAtMs).toISOString(),
@@ -1171,7 +1172,7 @@ export async function processSynthesisSegment(jobId, segment, abstracts, options
         if (!updated) return { status: 'stale', segmentId: segment.id };
         return { status: 'failed', segmentId: segment.id, failure };
       }
-      await sleep(computeRetryBackoff(attemptsUsed, extractRetryAfter(err)));
+      await sleep(computeRetryBackoff(attemptsUsed, extractRetryAfterMs(err)));
     }
   }
   return { status: 'failed', segmentId: segment.id, failure: { errorType: 'unknown', errorMessage: sanitizeErrorMessage(lastError) } };

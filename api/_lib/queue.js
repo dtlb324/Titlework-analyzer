@@ -107,6 +107,12 @@ export async function enqueueAbstractionJob(jobId, options = {}) {
   }
   const enqueueable = ['ready', 'queued', 'planning', 'partial_failed', 'failed'];
   if (store.updateJob && enqueueable.includes(job.status)) {
+    // A finished (partial_)failed job with nothing to run has no abstraction to start; reopening it would let the
+    // rollup below move it to synthesizing beside its saved result, or reset its completion time and phase.
+    if (['partial_failed', 'failed'].includes(job.status) && store.getAbstractionStatus) {
+      const current = await getAbstractionSnapshot(store, jobId);
+      if ((current.pending + current.processing + current.retry_wait) === 0) return current;
+    }
     try {
       await store.updateJob(jobId, { status: 'abstracting', currentPhase: 'Queued for server-side abstraction' });
     } catch (error) {

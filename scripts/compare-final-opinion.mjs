@@ -408,8 +408,10 @@ async function main() {
   }
 
   const thinkingLevel = args.geminiThinkingLevel || process.env.GEMINI_THINKING_LEVEL || null;
-  if (thinkingLevel && isGemini4SeriesModel(args.geminiModel)
-    && !resolveGeminiThinkingConfig(args.geminiModel, { thinkingLevel })) {
+  // Validate the same name resolveFinalOpinionThinking uses: an OpenRouter google/ slug is the same model.
+  const geminiModelName = String(args.geminiModel || '').replace(/^google\//i, '');
+  if (thinkingLevel && isGemini4SeriesModel(geminiModelName)
+    && !resolveGeminiThinkingConfig(geminiModelName, { thinkingLevel })) {
     console.error(`Thinking level "${thinkingLevel}" is not supported by ${args.geminiModel}. Gemini 4 takes low|medium|high, plus xhigh on gemini-4-hydrogen only.`);
     process.exit(1);
   }

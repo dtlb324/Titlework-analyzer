@@ -3302,6 +3302,8 @@ async function loadJobView(jobId) {
     return;
   }
   if (r.kind !== 'ok') {
+    // A transient failure must not drop Home's run poller for good; a missing job has nothing to resume.
+    if (r.kind !== 'not_found') noteDisplacedRunPoller();
     stopJobPoller();
     renderJobLoadProblem(jobId, r.kind, r.kind === 'not_found' ? '' : apiFailureSentence(r, 'load this job'));
     return;
@@ -6230,7 +6232,8 @@ async function rereadFlaggedPdfsAsHighDpi() {
       const jobTotalDocs = Number(currentJobData?.totalDocuments) || totalDocs;
       const reopened = await reopenJobForBrowserResult(jobId, currentJobData?.status, completedDocs, missingDocsCount, jobTotalDocs);
       savedResultOk = await saveBrowserResultOrWarn(jobId, exportResult);
-      if (!savedResultOk) await restoreJobAfterFailedSave(jobId, reopened);
+      if (savedResultOk) await applyReopenedCounts(jobId, reopened);
+      else await restoreJobAfterFailedSave(jobId, reopened);
     }
     const synthesisInput = buildAbstractInput(
       documentAbstracts,
@@ -6267,13 +6270,19 @@ async function rereadFlaggedPdfsAsHighDpi() {
 async function reopenJobForBrowserResult(jobId, status, completedDocs, failedCount, totalDocs) {
   if (status !== 'failed' && status !== 'partial_failed') return null;
   const completed = Math.min(completedDocs, Math.max(0, Number(totalDocs) || 0));
+  // Counts are written only after the result saves (applyReopenedCounts), so a failed save leaves them as they were.
   const patched = await safePatchAnalysisJob(jobId, {
     status: 'synthesizing',
-    completedDocuments: completed,
-    failedDocuments: failedDocumentsForJob(failedCount, completed, totalDocs),
     currentPhase: 'Re-synthesizing after high-DPI page read',
   });
-  return patched?.status === 'synthesizing' ? { previousStatus: status } : null;
+  return patched?.status === 'synthesizing'
+    ? { previousStatus: status, counts: { completedDocuments: completed, failedDocuments: failedDocumentsForJob(failedCount, completed, totalDocs) } }
+    : null;
+}
+
+async function applyReopenedCounts(jobId, reopened) {
+  if (!reopened) return;
+  await safePatchAnalysisJob(jobId, reopened.counts);
 }
 
 // Without this a failed save would leave the job in synthesizing with nothing running to finish it.
@@ -6356,6 +6365,7 @@ async function rereadJobPdfsAsHighDpi(job) {
       await restoreJobAfterFailedSave(job.id, reopened);
       throw err;
     }
+    await applyReopenedCounts(job.id, reopened);
     if (isCurrentJobRoute(job.id)) {
       await loadJobView(job.id);
     }
@@ -7955,11 +7965,18 @@ function downloadPDF(options = {}) {
       doc.setDrawColor(200, 169, 110);
       doc.line(margin, y, pageW() - margin, y);
       y += 6;
-      doc.setFontSize(8);
-      doc.setFont('helvetica', 'italic');
-      doc.setTextColor(138, 111, 74);
+      const setLabelStyle = () => {
+        doc.setFontSize(8);
+        doc.setFont('helvetica', 'italic');
+        doc.setTextColor(138, 111, 74);
+      };
+      setLabelStyle();
       const labelLines = doc.splitTextToSize(cardLabels[cardIdx], contentW());
-      if (y + labelLines.length * 4 > pageH() - margin) startPage('portrait');
+      if (y + labelLines.length * 4 > pageH() - margin) {
+        // startPage draws its banner in white bold and does not restore the style.
+        startPage('portrait');
+        setLabelStyle();
+      }
       labelLines.forEach(line => { doc.text(line, margin, y); y += 4; });
       y += 2;
     }

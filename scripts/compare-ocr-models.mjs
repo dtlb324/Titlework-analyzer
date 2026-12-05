@@ -92,11 +92,12 @@ function scoreField(modelRaw, gtValue, isDegraded, fieldKey) {
     return isExplicitlyAbstained(modelRaw) ? 'correct_illegible' : 'fabricated';
   }
   if (gtValue === undefined || gtValue === null) return 'no_gt';
+  // Punctuation-only values normalise to '', and every string includes '', so they would score as partial.
+  // Check the ground truth first so a field counts the same for every model, whatever it answered.
+  const gn = normalise(fieldKey, gtValue);
+  if (!gn) return 'no_gt';
   if (!modelRaw || isAbstained(modelRaw)) return 'missed';
   const mn = normalise(fieldKey, modelRaw);
-  const gn = normalise(fieldKey, gtValue);
-  // Punctuation-only values normalise to '', and every string includes '', so they would score as partial.
-  if (!gn) return 'no_gt';
   if (!mn) return 'missed';
   if (mn === gn) return 'correct';
   if (mn.includes(gn) || gn.includes(mn)) return 'partial';
