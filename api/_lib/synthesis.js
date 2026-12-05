@@ -659,6 +659,11 @@ function buildSegmentMessages(abstracts, tract, ctx, preamble, options = {}) {
   return [{ role: 'user', content: buildAbstractInput(abstracts, tract, ctx, preamble) }];
 }
 
+// Both stop reasons mean the text ended before the model finished, so neither is a usable answer.
+function isTruncatedStopReason(stopReason) {
+  return stopReason === 'max_tokens' || stopReason === 'model_context_window_exceeded';
+}
+
 async function callSynthesisModel({
   abstracts,
   tract,
@@ -703,8 +708,8 @@ async function callSynthesisModel({
     });
     // A response cut off at the token limit is never a finished result. Throwing here, before the preview is
     // marked complete, keeps every caller (single pass, repair, split merge, final merge) from accepting it.
-    if (response.stopReason === 'max_tokens') {
-      const err = new Error('Model output was truncated at the token limit (max_tokens).');
+    if (isTruncatedStopReason(response.stopReason)) {
+      const err = new Error(`Model output was truncated (${response.stopReason}).`);
       err.code = 'output_truncated';
       err.usage = extractUsage(response.usage);
       throw err;
@@ -1579,6 +1584,10 @@ export async function processSynthesisJob(jobId, options = {}) {
     );
     if (!ready.length) break;
     const segmentResults = await runWithConcurrency(ready, config.concurrency, async segment => {
+      // Segments queued behind the concurrency limit start after the outer loop's abort check.
+      if (options.signal?.aborted) {
+        return { status: 'skipped', segmentId: segment.id, reason: 'aborted' };
+      }
       if (Date.now() >= deadline) {
         return { status: 'skipped', segmentId: segment.id, reason: 'deadline' };
       }
@@ -2057,7 +2066,10 @@ export function buildFollowupMessages({
     const messages = build(subset, safeOpinion, abstractBlock);
     if (fits(messages)) return { messages, truncationWarning };
   }
-  let keepBytes = Math.min(utf8ByteLength(safeOpinion), Math.max(0, config.requestEnvelopeSafeBytes - 100_000));
+  // Reserve room for the prompt and question, but never the whole envelope: at the 100 KB minimum a fixed
+  // 100 KB reserve left nothing and dropped the opinion outright.
+  const envelopeReserve = Math.min(100_000, Math.floor(config.requestEnvelopeSafeBytes / 2));
+  let keepBytes = Math.min(utf8ByteLength(safeOpinion), Math.max(0, config.requestEnvelopeSafeBytes - envelopeReserve));
   while (keepBytes > 0) {
     const trimmed = truncateForBudget(safeOpinion, keepBytes);
     const messages = build([], trimmed, abstractBlock);
@@ -2126,8 +2138,8 @@ export async function answerFollowupQuestion(jobId, question, options = {}) {
     wrapped.expose = true;
     throw wrapped;
   }
-  if (response.stopReason === 'max_tokens') {
-    const err = new Error('Model output was truncated at the token limit (max_tokens).');
+  if (isTruncatedStopReason(response.stopReason)) {
+    const err = new Error(`Model output was truncated (${response.stopReason}).`);
     err.code = 'output_truncated';
     err.statusCode = 502;
     err.expose = true;

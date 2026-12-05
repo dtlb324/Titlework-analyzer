@@ -6,7 +6,8 @@
 \*
 \* Scope: one synthesizing job, all segments already complete, one or two merge workers,
 \* and a user cancel. Segment work, plan changes, and preview recovery are out of scope.
-\* saveJobResult is split into insert vs status CAS because those are separate SQL statements.
+\* saveJobResult is a getJob read, then one statement: the guarded status CAS (status and merge lease) and
+\* the job_results insert commit together, so the commit is one atomic step here.
 
 EXTENDS Integers, FiniteSets
 
@@ -20,7 +21,8 @@ VARIABLES
   hasResult,    \* job_results row present for this plan
   billed,       \* workers that entered the billable Sonnet merge
   gateSawLive,  \* workers that passed the mergeCanceled gate while status /= canceled
-  readStatus    \* status each worker observed at saveJobResult getJob (for CAS)
+  readStatus,   \* status each worker observed at saveJobResult getJob (for CAS)
+  everCanceled  \* history: the job has been canceled at some point
 
 None == "none"
 
@@ -45,7 +47,6 @@ TypeOK ==
        "claimed",
        "billed",
        "inserting",
-       "advancing",
        "done"
      }]
   /\ hasResult \in BOOLEAN
@@ -59,6 +60,7 @@ TypeOK ==
        StatusPartialFailed,
        None
      }]
+  /\ everCanceled \in BOOLEAN
 
 Init ==
   /\ status = StatusSynthesizing
@@ -68,12 +70,14 @@ Init ==
   /\ billed = {}
   /\ gateSawLive = {}
   /\ readStatus = [w \in Workers |-> None]
+  /\ everCanceled = FALSE
 
 \* cancelJob: status <- canceled, clear merge lease. Complete is not canceled.
 UserCancel ==
   /\ status \notin {StatusCanceled, StatusComplete}
   /\ status' = StatusCanceled
   /\ mergeOwner' = None
+  /\ everCanceled' = TRUE
   /\ UNCHANGED <<pc, hasResult, billed, gateSawLive, readStatus>>
 
 \* mergeGateJob / mergeCanceled before either merge branch.
@@ -83,7 +87,7 @@ GateCheck(w) ==
   /\ ~hasResult
   /\ pc' = [pc EXCEPT ![w] = "gate_ok"]
   /\ gateSawLive' = gateSawLive \cup {w}
-  /\ UNCHANGED <<status, mergeOwner, hasResult, billed, readStatus>>
+  /\ UNCHANGED <<status, mergeOwner, hasResult, billed, readStatus, everCanceled>>
 
 \* claimSynthesisMerge: status <> canceled and lease free.
 ClaimMerge(w) ==
@@ -93,7 +97,7 @@ ClaimMerge(w) ==
   /\ ~hasResult
   /\ mergeOwner' = w
   /\ pc' = [pc EXCEPT ![w] = "claimed"]
-  /\ UNCHANGED <<status, hasResult, billed, gateSawLive, readStatus>>
+  /\ UNCHANGED <<status, hasResult, billed, gateSawLive, readStatus, everCanceled>>
 
 \* runOrRecoverMerge. Live code does not re-read status; cancel may have cleared the lease.
 BillableMerge(w) ==
@@ -101,7 +105,7 @@ BillableMerge(w) ==
   /\ w \in gateSawLive
   /\ pc' = [pc EXCEPT ![w] = "billed"]
   /\ billed' = billed \cup {w}
-  /\ UNCHANGED <<status, mergeOwner, hasResult, gateSawLive, readStatus>>
+  /\ UNCHANGED <<status, mergeOwner, hasResult, gateSawLive, readStatus, everCanceled>>
 
 \* saveJobResult: getJob. Canceled => return null (modeled as abort).
 SaveRead(w) ==
@@ -109,50 +113,40 @@ SaveRead(w) ==
   /\ IF status = StatusCanceled
      THEN /\ pc' = [pc EXCEPT ![w] = "done"]
           /\ mergeOwner' = IF mergeOwner = w THEN None ELSE mergeOwner
-          /\ UNCHANGED <<status, hasResult, billed, gateSawLive, readStatus>>
+          /\ UNCHANGED <<status, hasResult, billed, gateSawLive, readStatus, everCanceled>>
      ELSE /\ readStatus' = [readStatus EXCEPT ![w] = status]
           /\ pc' = [pc EXCEPT ![w] = "inserting"]
-          /\ UNCHANGED <<status, mergeOwner, hasResult, billed, gateSawLive>>
+          /\ UNCHANGED <<status, mergeOwner, hasResult, billed, gateSawLive, everCanceled>>
 
-\* INSERT INTO job_results ... WHERE status <> canceled AND lease matches.
-SaveInsert(w) ==
+\* One statement: UPDATE analysis_jobs ... WHERE status = readStatus[w] AND the merge lease is this worker's,
+\* and INSERT INTO job_results ... FROM that update. Both commit or neither does. finally releases the lease.
+SaveCommit(w) ==
   /\ pc[w] = "inserting"
-  /\ IF status /= StatusCanceled /\ mergeOwner = w
-     THEN /\ hasResult' = TRUE
-          /\ pc' = [pc EXCEPT ![w] = "advancing"]
-          /\ UNCHANGED <<status, mergeOwner, billed, gateSawLive, readStatus>>
-     ELSE /\ pc' = [pc EXCEPT ![w] = "done"]
-          /\ mergeOwner' = IF mergeOwner = w THEN None ELSE mergeOwner
-          /\ UNCHANGED <<status, hasResult, billed, gateSawLive, readStatus>>
-
-\* Status CAS: UPDATE ... AND status = readStatus[w]. finally releases this worker's lease.
-SaveAdvance(w) ==
-  /\ pc[w] = "advancing"
-  /\ IF status = readStatus[w]
+  /\ IF status = readStatus[w] /\ mergeOwner = w
      THEN /\ status' = StatusComplete
+          /\ hasResult' = TRUE
           /\ mergeOwner' = None
           /\ pc' = [pc EXCEPT ![w] = "done"]
-          /\ UNCHANGED <<hasResult, billed, gateSawLive, readStatus>>
+          /\ UNCHANGED <<billed, gateSawLive, readStatus, everCanceled>>
      ELSE /\ mergeOwner' = IF mergeOwner = w THEN None ELSE mergeOwner
           /\ pc' = [pc EXCEPT ![w] = "done"]
-          /\ UNCHANGED <<status, hasResult, billed, gateSawLive, readStatus>>
+          /\ UNCHANGED <<status, hasResult, billed, gateSawLive, readStatus, everCanceled>>
 
 Done(w) ==
   /\ pc[w] = "done"
-  /\ UNCHANGED <<status, mergeOwner, pc, hasResult, billed, gateSawLive, readStatus>>
+  /\ UNCHANGED <<status, mergeOwner, pc, hasResult, billed, gateSawLive, readStatus, everCanceled>>
 
 JobSettled ==
   /\ status \in {StatusCanceled, StatusComplete}
   /\ \A w \in Workers : pc[w] \in {"idle", "done"}
-  /\ UNCHANGED <<status, mergeOwner, pc, hasResult, billed, gateSawLive, readStatus>>
+  /\ UNCHANGED <<status, mergeOwner, pc, hasResult, billed, gateSawLive, readStatus, everCanceled>>
 
 WorkerNext(w) ==
   \/ GateCheck(w)
   \/ ClaimMerge(w)
   \/ BillableMerge(w)
   \/ SaveRead(w)
-  \/ SaveInsert(w)
-  \/ SaveAdvance(w)
+  \/ SaveCommit(w)
   \/ Done(w)
 
 Next ==
@@ -160,22 +154,24 @@ Next ==
   \/ \E w \in Workers : WorkerNext(w)
   \/ JobSettled
 
-vars == <<status, mergeOwner, pc, hasResult, billed, gateSawLive, readStatus>>
+vars == <<status, mergeOwner, pc, hasResult, billed, gateSawLive, readStatus, everCanceled>>
 
 Spec == Init /\ [][Next]_vars
 
-\* A canceled job never flips to complete via the CAS (sticky terminal).
+\* A canceled job never flips to complete via the CAS (sticky terminal). everCanceled makes this a state
+\* invariant; status = canceled => status = canceled would hold in every state and catch nothing.
 CanceledNeverLeaves ==
-  status = StatusCanceled => status = StatusCanceled
+  everCanceled => status = StatusCanceled
 
-\* Intended product promise after v2.6.1: no result row while canceled.
-\* The insert-then-cancel window in saveJobResult can break this; TLC reports it.
+\* No result row while canceled. Holds since saveJobResult became one statement (the insert happens only
+\* when the status CAS matched, and cancel cannot follow a complete job).
 NoResultWhileCanceled ==
   status = StatusCanceled => ~hasResult
 
-\* At most one merge lease owner.
-SingleMergeOwner ==
-  mergeOwner \in {None} \cup Workers
+\* At most one worker ever starts the billable Sonnet merge. (mergeOwner is a single value, so "one lease
+\* owner" is already TypeOK; the cost promise is about billing.)
+SingleBillableMerge ==
+  Cardinality(billed) <= 1
 
 \* Billable merge only for workers that passed the live-job gate.
 BillOnlyAfterLiveGate ==

@@ -33,6 +33,7 @@ let activeProgressTimer = null;
 let observedBatchBytesPerMs = 80;
 let activeJobId = null;
 let activeJobPollTimer = null;
+let displacedRunPollJobId = null;
 let jobPatchQueue = Promise.resolve();
 let activeJobCompletedDocuments = 0;
 
@@ -854,7 +855,7 @@ async function splitPdfIntoEntries(file, slotsAvailable, maxChunkRaw = MAX_PDF_C
       sourceFile: chunkFile,
       sourceOriginalFile: file,
       originalSizeBytes: file.size,
-      originalMediaType: file.type || 'application/pdf',
+      originalMediaType: inferNormalizedMediaType(file),
       splitFrom: file.name,
       sourceDocumentKey: `${file.name}:${file.size}:${file.lastModified || ''}`,
       pageRange: [from, to],
@@ -939,10 +940,12 @@ async function hasPdfHeader(file) {
 
 // Shared intake core for both drop zones. Validates each file, stages what fits, and never stops on one
 // bad file. Returns one summary per selection: { offered, accepted, rejected:[{name,reason}], duplicates, overCap }.
-async function ingestUploadedFiles(newFiles, targetArray, onProgress) {
+async function ingestUploadedFiles(newFiles, targetArray, onProgress, isStale = () => false) {
   const result = { offered: newFiles.length, accepted: [], rejected: [], duplicates: [], overCap: [], longPdfs: [] };
   const seen = new Set(targetArray.map(entry => intakeKey(entry.sourceFile || entry)));
   for (let i = 0; i < newFiles.length; i++) {
+    // A reset replaced the list being filled; reading the rest would only keep Build disabled for nothing.
+    if (isStale()) break;
     const file = newFiles[i];
     if (targetArray.length >= MAX_FILES) {
       result.overCap = newFiles.slice(i).map(f => f.name);
@@ -1230,6 +1233,7 @@ function applyRoute(route) {
     renderRecentJobsToolbar();
     // Home stops a job view's route poller; the run this tab is driving keeps polling (its lifecycle owns it).
     if (!activeJobPollState || activeJobPollState.scope !== 'run') stopJobPolling();
+    restoreDisplacedRunPoller();
   }
 }
 
@@ -1490,6 +1494,8 @@ function resetHomeForNewJob() {
   clearProgressTimer();
   cancelAllAnalysisRuns();
   activeAnalysisRun = null;
+  // A build still waiting on POST /api/jobs has no run to cancel yet; the epoch bump tells it to stand down.
+  buildEpoch += 1;
   buildStarting = false;
   highDpiRereadInFlight = false;
   lastFailedAbstractionContext = null;
@@ -3270,7 +3276,10 @@ async function loadJobView(jobId) {
     if (headerEl) headerEl.innerHTML = '<div class="error-msg"><strong>No job specified.</strong></div>';
     return;
   }
-  if (activeJobPollState && activeJobPollState.jobId !== jobId) stopJobPoller();
+  if (activeJobPollState && activeJobPollState.jobId !== jobId) {
+    noteDisplacedRunPoller();
+    stopJobPoller();
+  }
   // The placeholder replaces any open rename input, so the editor closes with it; otherwise the header never redraws.
   jobNameEditor = { jobId: null };
   if (headerEl) headerEl.innerHTML = '<div style="color:#64748b" role="status">Loading job…</div>';
@@ -3305,7 +3314,10 @@ async function loadJobView(jobId) {
     // Work this tab is driving keeps its poller across navigation (the leave guard covers it); any other job
     // polls only while its route is on screen.
     const scope = activeAnalysisRun && activeAnalysisRun.jobId === jobId ? 'run' : 'route';
+    if (scope !== 'run') noteDisplacedRunPoller();
     startJobPoller(jobId, jobUpdate => {
+      // onTerminal renders the final state; rendering it here too would fetch the result twice at once.
+      if (TERMINAL_STATUSES.has(jobUpdate.status)) return;
       if (isCurrentJobRoute(jobId)) return applyJobToView(jobUpdate, () => isCurrentJobRoute(jobId));
     }, async terminalJob => {
       if (!isCurrentJobRoute(jobId)) return;
@@ -3872,7 +3884,21 @@ if (typeof document !== 'undefined') {
 }
 
 function startJobPolling(jobId) {
+  displacedRunPollJobId = null;
   startJobPoller(jobId, job => renderPolledJobStatus(job), null, 'run');
+}
+
+// There is one poller slot, so opening another job in the job view replaces this tab's run poller. Remember
+// the run so Home can restart it; otherwise its progress freezes and nothing resumes it.
+function noteDisplacedRunPoller() {
+  if (activeJobPollState && activeJobPollState.scope === 'run') displacedRunPollJobId = activeJobPollState.jobId;
+}
+function restoreDisplacedRunPoller() {
+  const jobId = displacedRunPollJobId;
+  displacedRunPollJobId = null;
+  if (!jobId || jobId !== activeJobId) return;
+  if (activeJobPollState && activeJobPollState.scope === 'run') return;
+  startJobPolling(jobId);
 }
 function stopJobPolling() { stopJobPoller(); clearKeepOpenNotice(); }
 function refreshJobViewIfCurrent(jobId) {
@@ -4033,7 +4059,8 @@ function renderPolledJobStatus(job) {
 }
 
 // Job creation failures carry the HTTP status, and `unexpected` when the body was not the JSON job we need.
-async function createAnalysisJob(input) {
+// isStale reports a Home reset (or a newer build) since the caller started; a stale job is left unclaimed.
+async function createAnalysisJob(input, isStale = () => false) {
   const response = await fetch('/api/jobs', {
     method: 'POST',
     headers: getJobHeaders(),
@@ -4048,6 +4075,7 @@ async function createAnalysisJob(input) {
     error.unexpected = !serverMessage;
     throw error;
   }
+  if (isStale()) return null;
   activeJobId = data.job.id;
   activeJobCompletedDocuments = 0;
   jobPatchQueue = Promise.resolve();
@@ -4793,7 +4821,7 @@ function queueIntake(lane, newFiles) {
   renderIntakeProgress(lane);
   const job = lane.chain
     .then(async () => {
-      const result = await ingestUploadedFiles(selection, target, (n, total) => renderIntakeProgress(lane, n, total));
+      const result = await ingestUploadedFiles(selection, target, (n, total) => renderIntakeProgress(lane, n, total), () => target !== lane.list());
       if (target !== lane.list()) return;
       markDuplicates(target);
       result.duplicates = result.duplicates.filter(name => target.some(entry => entry.duplicate && entry.name === name));
@@ -6163,9 +6191,10 @@ async function rereadFlaggedPdfsAsHighDpi() {
     const tract = document.getElementById('tractDescription')?.value || '';
     const ctx = document.getElementById('contextNotes')?.value || '';
     updateProgress(88, 'Re-synthesizing chain of title after high-DPI re-read...', null);
+    // Passing the run lets Start New Job stop the billable synthesis calls.
     const synthesis = await hierarchicalSynthesis(documentAbstracts, tract, ctx, status => {
       updateProgress(92, status, null);
-    });
+    }, run);
     if (isAnalysisCanceled(run)) return;
     const opinionIdx = conversationHistory
       .map((m, i) => (m.role === 'assistant' && (m.kind === 'title-opinion' || i === 1) ? i : -1))
@@ -6197,15 +6226,11 @@ async function rereadFlaggedPdfsAsHighDpi() {
     };
     let savedResultOk = false;
     if (jobId) {
-      if (currentJobData?.status === 'failed' || currentJobData?.status === 'partial_failed') {
-        await safePatchAnalysisJob(jobId, {
-          status: 'synthesizing',
-          completedDocuments: completedDocs,
-          failedDocuments: missingDocsCount,
-          currentPhase: 'Re-synthesizing after high-DPI page read',
-        });
-      }
+      // The server validates counts against the job's own total, which can exceed this tab's file list.
+      const jobTotalDocs = Number(currentJobData?.totalDocuments) || totalDocs;
+      const reopened = await reopenJobForBrowserResult(jobId, currentJobData?.status, completedDocs, missingDocsCount, jobTotalDocs);
       savedResultOk = await saveBrowserResultOrWarn(jobId, exportResult);
+      if (!savedResultOk) await restoreJobAfterFailedSave(jobId, reopened);
     }
     const synthesisInput = buildAbstractInput(
       documentAbstracts,
@@ -6235,6 +6260,29 @@ async function rereadFlaggedPdfsAsHighDpi() {
     endAnalysisRun(run);
     renderHighDpiRereadBar();
   }
+}
+
+// A failed or partial_failed job cannot take a complete result directly, so a browser re-read moves it back to
+// synthesizing first. Counts are clamped so the PATCH passes validation (split PDFs can over-count failures).
+async function reopenJobForBrowserResult(jobId, status, completedDocs, failedCount, totalDocs) {
+  if (status !== 'failed' && status !== 'partial_failed') return null;
+  const completed = Math.min(completedDocs, Math.max(0, Number(totalDocs) || 0));
+  const patched = await safePatchAnalysisJob(jobId, {
+    status: 'synthesizing',
+    completedDocuments: completed,
+    failedDocuments: failedDocumentsForJob(failedCount, completed, totalDocs),
+    currentPhase: 'Re-synthesizing after high-DPI page read',
+  });
+  return patched?.status === 'synthesizing' ? { previousStatus: status } : null;
+}
+
+// Without this a failed save would leave the job in synthesizing with nothing running to finish it.
+async function restoreJobAfterFailedSave(jobId, reopened) {
+  if (!reopened) return;
+  await safePatchAnalysisJob(jobId, {
+    status: reopened.previousStatus,
+    currentPhase: 'High-DPI re-read result was not saved',
+  });
 }
 
 async function rereadJobPdfsAsHighDpi(job) {
@@ -6286,24 +6334,28 @@ async function rereadJobPdfsAsHighDpi(job) {
     const synthesis = await hierarchicalSynthesis(mergedAbstracts, tract, ctx, () => {});
     const totalDocs = job.totalDocuments || sourceFiles.length || mergedAbstracts.length;
     const remainingFailed = Math.max(0, totalDocs - mergedAbstracts.length);
-    if (job.status === 'failed' || job.status === 'partial_failed') {
-      await safePatchAnalysisJob(job.id, {
-        status: 'synthesizing',
-        completedDocuments: completedDocumentsForJob(mergedAbstracts.length, totalDocs),
-        failedDocuments: remainingFailed,
-        currentPhase: 'Re-synthesizing after high-DPI page read',
+    const reopened = await reopenJobForBrowserResult(
+      job.id,
+      job.status,
+      completedDocumentsForJob(mergedAbstracts.length, totalDocs),
+      remainingFailed,
+      totalDocs,
+    );
+    try {
+      await saveBrowserJobResult(job.id, {
+        status: remainingFailed ? 'partial_failed' : 'complete',
+        finalTitleOpinion: synthesis,
+        warnings: remainingFailed
+          ? [`${remainingFailed} document(s) failed and were omitted from browser synthesis.`]
+          : [],
+        failedDocuments: [],
+        modelUsed: SYNTHESIS_MODEL,
+        synthesisDriver: 'browser',
       });
+    } catch (err) {
+      await restoreJobAfterFailedSave(job.id, reopened);
+      throw err;
     }
-    await saveBrowserJobResult(job.id, {
-      status: remainingFailed ? 'partial_failed' : 'complete',
-      finalTitleOpinion: synthesis,
-      warnings: remainingFailed
-        ? [`${remainingFailed} document(s) failed and were omitted from browser synthesis.`]
-        : [],
-      failedDocuments: [],
-      modelUsed: SYNTHESIS_MODEL,
-      synthesisDriver: 'browser',
-    });
     if (isCurrentJobRoute(job.id)) {
       await loadJobView(job.id);
     }
@@ -6536,6 +6588,8 @@ async function analyze() {
 // what this run submits; totalDocuments always equals the documents processed.
 async function runStagedAnalysis(files, runOptions = {}) {
   buildEpoch += 1;
+  const epoch = buildEpoch;
+  const isStale = () => epoch !== buildEpoch;
   clearError();
   prepareHomeForAnalysisRun();
   renderResumeNotice(null);
@@ -6557,8 +6611,9 @@ async function runStagedAnalysis(files, runOptions = {}) {
       subjectTract: tract,
       contextNotes: ctx,
       totalDocuments: files.length,
-    });
+    }, isStale);
   } catch (e) {
+    if (isStale()) return;
     buildStarting = false;
     if (e?.status === 401) handleUnauthorized('build');
     showError(e?.status === 401 ? 'Enter the access password to start the run. Your files are still staged.' : jobSetupErrorMessage(e));
@@ -6568,6 +6623,7 @@ async function runStagedAnalysis(files, runOptions = {}) {
     focusErrorBox();
     return;
   }
+  if (!job) return;
   buildStarting = false;
   sessionSourceFilesByJob.set(job.id, files.slice());
   lastCompletedSourceFiles = files.slice();
@@ -6763,8 +6819,9 @@ async function runStagedAnalysis(files, runOptions = {}) {
         exportContext: homeRunExportContext(job.id, files.length, completedDocumentsForJob(documentAbstracts.length, files.length), serverAbstractionFailedCount, exportResult),
       },
     ];
+    // The run has ended by the time this fires, so a reset cannot cancel it; the build epoch says if one happened.
     setTimeout(() => {
-      if (isAnalysisCanceled(run)) return;
+      if (isAnalysisCanceled(run) || isStale()) return;
       document.getElementById('progressSection').style.display = 'none';
       renderResults();
       document.getElementById('followupSection').style.display = 'block';
@@ -7102,6 +7159,8 @@ function removeAdditionalFile(stageId) {
 async function analyzeAdditional(additionalOptions = {}) {
   if (!additionalFiles.length || intakeLanes.additional.pending > 0 || buildStarting || activeAnalysisRun) return;
   buildEpoch += 1;
+  const epoch = buildEpoch;
+  const isStale = () => epoch !== buildEpoch;
   clearError();
   prepareHomeForAnalysisRun();
   buildStarting = true;
@@ -7119,6 +7178,7 @@ async function analyzeAdditional(additionalOptions = {}) {
   } catch (err) {
     console.warn('Could not resolve prior abstracts for continuation', err);
   }
+  if (isStale()) return;
   const sourceJobId = getContinuationSourceJobId();
   const priorCount = priorAbstracts.length;
   const newFiles = additionalFiles.slice();
@@ -7137,8 +7197,9 @@ async function analyzeAdditional(additionalOptions = {}) {
       subjectTract: tract,
       contextNotes: ctx,
       totalDocuments: totalAfter,
-    });
+    }, isStale);
   } catch (e) {
+    if (isStale()) return;
     buildStarting = false;
     if (e?.status === 401) handleUnauthorized('additional');
     showError(e?.status === 401 ? 'Enter the access password to start the run. Your files are still staged.' : jobSetupErrorMessage(e));
@@ -7149,6 +7210,7 @@ async function analyzeAdditional(additionalOptions = {}) {
     focusErrorBox();
     return;
   }
+  if (!job) return;
   buildStarting = false;
 
   const priorSourceFiles = (sourceJobId && sessionSourceFilesByJob.get(sourceJobId)) || lastCompletedSourceFiles || [];
@@ -7336,6 +7398,8 @@ async function analyzeAdditional(additionalOptions = {}) {
           currentPhase: status,
         });
       }, run);
+      // A canceled synthesis returns '' and must not be saved as this job's opinion.
+      if (isAnalysisCanceled(run)) return;
       const browserResultStatus = serverAbstractionFailedCount ? 'partial_failed' : 'complete';
       exportResult = {
         status: browserResultStatus,
@@ -7374,8 +7438,9 @@ async function analyzeAdditional(additionalOptions = {}) {
       exportContext: homeRunExportContext(job.id, totalAfter, completedTotalAfter, serverAbstractionFailedCount, exportResult),
     });
 
+    // The run has ended by the time this fires, so a reset cannot cancel it; the build epoch says if one happened.
     setTimeout(() => {
-      if (isAnalysisCanceled(run)) return;
+      if (isAnalysisCanceled(run) || isStale()) return;
       document.getElementById('progressSection').style.display = 'none';
       document.getElementById('fileList2').innerHTML = '';
       document.getElementById('followupSection').style.display = 'block';
@@ -7572,6 +7637,17 @@ function pdfReadCard(acDiv) {
   return blocks;
 }
 
+// On Home a follow-up answer card follows the .q-card holding its question; name the card after it so the
+// export keeps the question instead of calling every later card an updated analysis.
+function pdfCardLabel(card, root) {
+  let top = card;
+  while (top?.parentElement && top.parentElement !== root) top = top.parentElement;
+  const prev = top?.parentElement === root ? top.previousElementSibling : null;
+  const text = prev?.classList?.contains('q-card') ? String(prev.textContent || '').replace(/\s+/g, ' ').trim() : '';
+  if (!text) return 'Updated Analysis';
+  return text.length > 300 ? `${text.slice(0, 299)}…` : text;
+}
+
 function downloadPDF(options = {}) {
   if (typeof window === 'undefined' || !window.jspdf || typeof window.jspdf.jsPDF !== 'function') {
     pendingPdfExport = options;
@@ -7615,6 +7691,7 @@ function downloadPDF(options = {}) {
   } finally {
     closedRawOpinions.forEach(d => { d.open = false; });
   }
+  const cardLabels = analysisCards.map(card => pdfSafeText(pdfCardLabel(card, rootElement), unshown));
   cards.forEach(blocks => (blocks || []).forEach(b => {
     if (b.text != null) b.text = pdfSafeText(b.text, unshown);
     if (b.items) b.items = b.items.map(t => pdfSafeText(t, unshown));
@@ -7881,8 +7958,10 @@ function downloadPDF(options = {}) {
       doc.setFontSize(8);
       doc.setFont('helvetica', 'italic');
       doc.setTextColor(138, 111, 74);
-      doc.text('Updated Analysis', margin, y);
-      y += 6;
+      const labelLines = doc.splitTextToSize(cardLabels[cardIdx], contentW());
+      if (y + labelLines.length * 4 > pageH() - margin) startPage('portrait');
+      labelLines.forEach(line => { doc.text(line, margin, y); y += 4; });
+      y += 2;
     }
     blocks.forEach(b => {
       if (b.kind !== 'table' && orientation !== 'portrait') startPage('portrait');

@@ -207,10 +207,12 @@ function isAllowedMediaType(value) {
   return value === 'application/pdf' || value === 'text/csv' || ALLOWED_IMAGE_MEDIA_TYPES.has(value || '');
 }
 
-function normalizeMediaType(value, filename = '') {
+// Matches the browser's inferNormalizedMediaType: a reported type the app does not accept (application/x-pdf,
+// application/vnd.ms-excel for a .csv) falls back to the filename extension.
+export function normalizeMediaType(value, filename = '') {
   const raw = typeof value === 'string' ? value.trim().toLowerCase() : '';
   const provided = raw === 'image/jpg' ? 'image/jpeg' : raw;
-  if (provided && provided !== 'application/octet-stream') return provided;
+  if (isAllowedMediaType(provided)) return provided;
   const match = /\.([a-z0-9]+)$/i.exec(String(filename || ''));
   const ext = match ? match[1].toLowerCase() : '';
   return EXTENSION_MEDIA_TYPES[ext] || provided || 'application/octet-stream';
@@ -290,9 +292,12 @@ export function validatePatchJobInput(input, existingJob) {
     }
   }
 
+  // Only a patch that writes a count is checked: the server rollup clamps each stored count on its own, so the
+  // stored pair can already exceed the total and must not block an unrelated status or metadata patch.
   const completedDocuments = patch.completedDocuments ?? existingJob.completedDocuments;
   const failedDocuments = patch.failedDocuments ?? existingJob.failedDocuments;
-  if (completedDocuments + failedDocuments > existingJob.totalDocuments) {
+  const writesCounts = patch.completedDocuments !== undefined || patch.failedDocuments !== undefined;
+  if (writesCounts && completedDocuments + failedDocuments > existingJob.totalDocuments) {
     return { valid: false, statusCode: 400, reason: 'completedDocuments plus failedDocuments cannot exceed totalDocuments.' };
   }
 
@@ -449,8 +454,9 @@ export function validateCreateChunkInput(input) {
     return { valid: false, reason: 'mediaType must be application/pdf, text/csv, image/jpeg, image/png, image/gif, or image/webp.' };
   }
   const sizeBytes = toInteger(input.sizeBytes);
-  if (!Number.isInteger(sizeBytes) || sizeBytes < 0 || sizeBytes > MAX_INT4) {
-    return { valid: false, reason: 'sizeBytes must be a non-negative integer.' };
+  // A chunk is uploaded through a signed URL, which requireBoundUploadSize refuses for an empty object.
+  if (!Number.isInteger(sizeBytes) || sizeBytes <= 0 || sizeBytes > MAX_INT4) {
+    return { valid: false, reason: 'sizeBytes must be a positive integer; empty files cannot be uploaded.' };
   }
   const pageStart = toInteger(input.pageStart, null);
   const pageEnd = toInteger(input.pageEnd, null);

@@ -112,6 +112,9 @@ export async function enqueueAbstractionJob(jobId, options = {}) {
     } catch (error) {
       if (!isInvalidJobStatusTransition(error)) throw error;
     }
+    // With no runnable chunks nothing else rolls the job forward, and no worker query lists an abstracting job
+    // without pending work, so settle it from the chunk counts now.
+    await refreshAbstractionRollup(store, jobId);
   }
   return await getAbstractionSnapshot(store, jobId);
 }
@@ -214,6 +217,9 @@ export async function processAbstractionBatch(jobId, options = {}) {
           if (!job || isJobCanceled(job)) {
             return batch.chunks.map(chunk => ({ status: 'skipped', chunkId: chunk.id, reason: 'canceled' }));
           }
+          if (options.signal?.aborted) {
+            return batch.chunks.map(chunk => ({ status: 'skipped', chunkId: chunk.id, reason: 'aborted' }));
+          }
           if (Date.now() >= deadline) {
             return batch.chunks.map(chunk => ({ status: 'skipped', chunkId: chunk.id, reason: 'budget_exceeded' }));
           }
@@ -230,6 +236,9 @@ export async function processAbstractionBatch(jobId, options = {}) {
         ...singles.map(chunk => async () => {
           if (!job || isJobCanceled(job)) {
             return [{ status: 'skipped', chunkId: chunk.id, reason: 'canceled' }];
+          }
+          if (options.signal?.aborted) {
+            return [{ status: 'skipped', chunkId: chunk.id, reason: 'aborted' }];
           }
           if (Date.now() >= deadline) {
             return [{ status: 'skipped', chunkId: chunk.id, reason: 'budget_exceeded' }];
@@ -251,6 +260,9 @@ export async function processAbstractionBatch(jobId, options = {}) {
       results = await runWithConcurrency(ready, config.concurrency, async chunk => {
         if (!job || isJobCanceled(job)) {
           return { status: 'skipped', chunkId: chunk.id, reason: 'canceled' };
+        }
+        if (options.signal?.aborted) {
+          return { status: 'skipped', chunkId: chunk.id, reason: 'aborted' };
         }
         if (Date.now() >= deadline) {
           return { status: 'skipped', chunkId: chunk.id, reason: 'budget_exceeded' };

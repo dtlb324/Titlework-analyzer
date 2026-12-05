@@ -112,6 +112,8 @@ export async function uploadGeminiFile(bytes, mimeType, displayName, options = {
     const message = extractGeminiErrorMessage(data?.error, `Gemini file upload failed (HTTP ${response.status}).`);
     const error = new Error(message);
     error.status = response.status;
+    // Read by the abstraction and synthesis retry backoff (seconds or an HTTP date).
+    error.retryAfter = response.headers?.get?.('retry-after') ?? null;
     throw error;
   }
 
@@ -160,16 +162,20 @@ async function waitForGeminiFileActive(fileName, options = {}) {
     }
     if (!response.ok) {
       const message = extractGeminiErrorMessage(data?.error, `Gemini file status check failed (HTTP ${response.status}).`);
-      throw new Error(message);
+      const error = new Error(message);
+      error.status = response.status;
+      error.retryAfter = response.headers?.get?.('retry-after') ?? null;
+      throw error;
     }
     const state = data.state || data.file?.state;
     if (state === 'ACTIVE') return;
     if (state === 'FAILED') {
-      throw new Error(extractGeminiErrorMessage(data.error, 'Gemini file processing failed.'));
+      throw new Error(extractGeminiErrorMessage(data.error || data.file?.error, 'Gemini file processing failed.'));
     }
     await sleep(config.pollIntervalMs);
   }
-  throw new Error('Timed out waiting for Gemini file to become ACTIVE.');
+  // classifyAbstractionError matches /timeout/, which is what routes an oversized PDF to a split.
+  throw new Error('Gemini file processing timeout: file did not become ACTIVE.');
 }
 
 /**

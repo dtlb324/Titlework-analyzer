@@ -95,6 +95,9 @@ function scoreField(modelRaw, gtValue, isDegraded, fieldKey) {
   if (!modelRaw || isAbstained(modelRaw)) return 'missed';
   const mn = normalise(fieldKey, modelRaw);
   const gn = normalise(fieldKey, gtValue);
+  // Punctuation-only values normalise to '', and every string includes '', so they would score as partial.
+  if (!gn) return 'no_gt';
+  if (!mn) return 'missed';
   if (mn === gn) return 'correct';
   if (mn.includes(gn) || gn.includes(mn)) return 'partial';
   return 'wrong';
@@ -115,11 +118,21 @@ function mediaTypeForExt(ext) {
 
 function safeName(s) { return String(s).replace(/[^a-z0-9._-]+/gi, '_'); }
 
+// Accepts markdown the models add (**GRANTOR:**, "- GRANTOR:") and values that wrap onto following lines.
 function parseFields(text) {
   const fields = {};
-  for (const line of String(text || '').split('\n')) {
+  let current = null;
+  for (const raw of String(text || '').split('\n')) {
+    const line = raw.replace(/\*\*|__/g, '').replace(/^\s*[-*\u2022]\s+/, '').trim();
     const m = line.match(/^([A-Z][A-Z /-]*[A-Z]):\s*(.*)$/);
-    if (m) fields[m[1].trim()] = m[2].trim();
+    if (m) {
+      current = m[1].trim();
+      fields[current] = m[2].trim();
+    } else if (!line) {
+      current = null;
+    } else if (current) {
+      fields[current] = `${fields[current]} ${line}`.trim();
+    }
   }
   return fields;
 }
@@ -295,7 +308,8 @@ function buildReport(docResults, groundTruth) {
       tally[id].docs++;
       tally[id].latencySum += r.latencyMs || 0;
       tally[id].inTok  += r.usage?.input_tokens || 0;
-      tally[id].outTok += r.usage?.output_tokens || 0;
+      // Gemini reports thinking separately from candidates and bills it at the output rate.
+      tally[id].outTok += (r.usage?.output_tokens || 0) + (r.usage?.thinking_tokens || 0);
 
       if (hasGT && r.scores) {
         for (const { gt: gtKey } of ACCURACY_FIELDS) {
@@ -357,33 +371,34 @@ function buildReport(docResults, groundTruth) {
     lines.push('> Degraded fields: correct = model wrote ILLEGIBLE; fabricated = model invented a value.\n');
 
     lines.push('### Overall\n');
-    lines.push('| Model | Correct | Partial | Wrong | Missed | Deg-correct (✓ILL) | Fabricated (✗) |');
-    lines.push('|---|---|---|---|---|---|---|');
+    lines.push('| Model | Correct | Partial | Wrong | Missed | Deg-correct (✓ILL) | Fabricated (✗) | Deg-missed |');
+    lines.push('|---|---|---|---|---|---|---|---|');
     for (const id of modelIds) {
       const acc = tally[id].acc;
-      let correct = 0, partial = 0, wrong = 0, missed = 0, ci = 0, fab = 0, total = 0, totalDeg = 0;
+      let correct = 0, partial = 0, wrong = 0, missed = 0, ci = 0, fab = 0, degMissed = 0, total = 0, totalDeg = 0;
       for (const { gt: k } of ACCURACY_FIELDS) {
         correct += acc[k].correct; partial += acc[k].partial;
         wrong   += acc[k].wrong;  missed  += acc[k].missed;
         ci      += acc[k].correct_illegible; fab += acc[k].fabricated;
+        degMissed += acc[k].missed_degraded;
         total   += acc[k].total; totalDeg += acc[k].total_degraded;
       }
       const nonDegTotal = total - totalDeg;
       const pct = n => nonDegTotal ? Math.round(n / nonDegTotal * 100) + '%' : '-';
       const dpct = n => totalDeg ? Math.round(n / totalDeg * 100) + '%' : '-';
-      lines.push(`| \`${id}\` | ${correct} (${pct(correct)}) | ${partial} (${pct(partial)}) | ${wrong} (${pct(wrong)}) | ${missed} (${pct(missed)}) | ${ci} (${dpct(ci)}) | **${fab}** (${dpct(fab)}) |`);
+      lines.push(`| \`${id}\` | ${correct} (${pct(correct)}) | ${partial} (${pct(partial)}) | ${wrong} (${pct(wrong)}) | ${missed} (${pct(missed)}) | ${ci} (${dpct(ci)}) | **${fab}** (${dpct(fab)}) | ${degMissed} (${dpct(degMissed)}) |`);
     }
     lines.push('');
 
     lines.push('### By field\n');
-    lines.push('| Field | Model | Correct | Partial | Wrong | Missed | Deg-correct | Fabricated |');
-    lines.push('|---|---|---|---|---|---|---|---|');
+    lines.push('| Field | Model | Correct | Partial | Wrong | Missed | Deg-correct | Fabricated | Deg-missed |');
+    lines.push('|---|---|---|---|---|---|---|---|---|');
     for (const { gt: k } of ACCURACY_FIELDS) {
       for (const id of modelIds) {
         const a = tally[id].acc[k];
-        lines.push(`| ${k} | \`${id}\` | ${a.correct} | ${a.partial} | ${a.wrong} | ${a.missed} | ${a.correct_illegible} | **${a.fabricated}** |`);
+        lines.push(`| ${k} | \`${id}\` | ${a.correct} | ${a.partial} | ${a.wrong} | ${a.missed} | ${a.correct_illegible} | **${a.fabricated}** | ${a.missed_degraded} |`);
       }
-      lines.push('| | | | | | | | |');
+      lines.push('| | | | | | | | | |');
     }
     lines.push('');
 

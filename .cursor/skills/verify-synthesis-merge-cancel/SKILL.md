@@ -22,7 +22,7 @@ Sonnet merge that the gate was meant to skip.
 ## Tool
 
 TLA+ model check via pstack `/statechart` (TLC). Chosen because the bug is an
-interleaving of cancel, lease claim, billable merge, and two SQL statements in
+interleaving of cancel, lease claim, billable merge, and the read-then-write in
 `saveJobResult`, not a single-input functional property.
 
 Pinned checker: `tla2tools.jar` v1.7.4
@@ -62,8 +62,7 @@ Ready when stdout is one JSON object with `"ok": true`. That means:
 
 - the structural anchors in `synthesis.js` / `jobs.js` are still present
 - TLC must-hold invariants hold: `TypeOK`, `CanceledNeverLeaves`,
-  `SingleMergeOwner`, `BillOnlyAfterLiveGate`
-- known finding still fails: `NoResultWhileCanceled`
+  `SingleBillableMerge`, `BillOnlyAfterLiveGate`, `NoResultWhileCanceled`
 
 Read every TLC result with `/statechart`. Do not copy statechart CLI flags from
 memory; use that skill. `verify.mjs` already invokes it. Optional: set
@@ -73,21 +72,16 @@ memory; use that skill. `verify.mjs` already invokes it. Optional: set
 
 Must hold (regression if TLC breaks them):
 
-- `CanceledNeverLeaves` — once `canceled`, status does not become `complete`
-- `SingleMergeOwner` — at most one merge lease owner
+- `CanceledNeverLeaves` — once `canceled`, status never changes again (checked
+  through the `everCanceled` history variable)
+- `SingleBillableMerge` — at most one worker starts the billable Sonnet merge
 - `BillOnlyAfterLiveGate` — a billable merge runs only for a worker that passed
   the live-job gate
+- `NoResultWhileCanceled` — a canceled job never has a `job_results` row.
+  `saveJobResult` is one statement (`WITH saved_job AS (UPDATE ...) INSERT ...
+  FROM saved_job`), modeled as the single `SaveCommit` step.
 
-Known finding (expected fail until product code changes):
-
-- `NoResultWhileCanceled` — cancel can land after `saveJobResult` inserts
-  `job_results` and before the status CAS, so a canceled job can keep a result
-  row. Shortest path from `/statechart`: gate → claim → bill → save read →
-  insert → user cancel.
-
-If `NoResultWhileCanceled` starts holding, the insert/cancel race was closed:
-update `KNOWN_FINDINGS` in `verify.mjs` and this section. Do not weaken the
-model to hide it. Do not change product code unless the user asks.
+Known findings: none. `KNOWN_FINDINGS` in `verify.mjs` is empty.
 
 Residual race not encoded as a must-hold: cancel after `ClaimMerge` and before
 `BillableMerge` can still bill Sonnet while the lease was cleared by `cancelJob`.
@@ -99,7 +93,6 @@ The gate closes the pre-claim window only.
   bug; replay the `/statechart` path against the code one action at a time.
 - Structural check fails → the code lost the gate or CAS; restore it or update
   the model only when the change is intentional.
-- Only `NoResultWhileCanceled` breaks → known finding; do not “fix” the model.
 - Chart labels disagree with SQL names but the path still maps to
   `getJob` / `claimSynthesisMerge` / merge / `saveJobResult` / `cancelJob` →
   modeling wording issue, not a product pass.

@@ -7,6 +7,7 @@ import {
   requireJobPassword,
   setJobSecurityHeaders,
 } from '../_lib/jobs.js';
+import { normalizeMediaType } from '../_lib/validators.js';
 import {
   ALLOWED_CONTENT_TYPES,
   createSignedUpload,
@@ -62,8 +63,9 @@ export default async function handler(req, res) {
   try {
     const jobId = body?.jobId;
     const chunkId = body?.chunkId;
-    const mediaType = body?.mediaType || body?.contentType;
-    if (!jobId?.startsWith('job_') || !chunkId?.startsWith('chk_')) {
+    // Chunk metadata is stored normalized, so compare against the same form (image/jpg, upper case).
+    const mediaType = normalizeMediaType(body?.mediaType || body?.contentType);
+    if (typeof jobId !== 'string' || typeof chunkId !== 'string' || !jobId.startsWith('job_') || !chunkId.startsWith('chk_')) {
       return res.status(400).json({ error: 'Invalid upload payload.', requestId });
     }
     if (!ALLOWED_CONTENT_TYPES.includes(mediaType)) {

@@ -379,6 +379,7 @@ export async function processMultiChunkAbstraction(chunks, options = {}) {
       const text = String(parsedItem?.abstractText || '').trim();
       if (!text) {
         item.payloadBytes = null;
+        item.payload = null;
         fallbackChunks.push(item.chunk);
         continue;
       }
@@ -427,6 +428,7 @@ export async function processMultiChunkAbstraction(chunks, options = {}) {
                 ? await splitPdfChunk(item.chunk, item.payloadBytes, 'output_truncated', { ...options, store, workerId }).catch(() => false)
                 : false;
               item.payloadBytes = null;
+              item.payload = null;
               held.delete(item.chunk.id);
               if (split) {
                 batchResults.push({ status: 'split_superseded', chunkId: item.chunk.id });
@@ -450,6 +452,7 @@ export async function processMultiChunkAbstraction(chunks, options = {}) {
           }
         }
         item.payloadBytes = null;
+        item.payload = null;
         const saved = await persistCompletedAbstract({
           store,
           chunk: item.chunk,
@@ -466,6 +469,7 @@ export async function processMultiChunkAbstraction(chunks, options = {}) {
         held.delete(item.chunk.id);
       } catch (err) {
         item.payloadBytes = null;
+        item.payload = null;
         if (isChunkLeaseLostError(err)) {
           held.delete(item.chunk.id);
           batchResults.push({ status: 'stale', chunkId: item.chunk.id });

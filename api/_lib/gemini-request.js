@@ -103,9 +103,24 @@ export function resolveGeminiThinkingConfig(model, overrides = {}) {
     return config;
   }
 
-  const budgetRaw = overrides.thinkingBudget ?? process.env.GEMINI_THINKING_BUDGET;
-  const budget = Number.isFinite(Number(budgetRaw)) ? Number(budgetRaw) : 0;
-  return { thinkingBudget: budget };
+  // Gemini 2.0 and earlier have no thinking mode and reject a thinkingConfig.
+  if (!supportsThinkingBudget(model)) return null;
+  const budget = explicitThinkingBudget(overrides.thinkingBudget ?? process.env.GEMINI_THINKING_BUDGET);
+  if (budget !== null) return { thinkingBudget: budget };
+  // 2.5 Pro cannot turn thinking off (it rejects a budget of 0), so it keeps its own default.
+  if (/^gemini-2\.5-pro/i.test(String(model).trim())) return null;
+  return { thinkingBudget: 0 };
+}
+
+function supportsThinkingBudget(model) {
+  return !/^gemini-(?:1\.|2\.0)/i.test(String(model || '').trim());
+}
+
+// null, undefined, and blank strings mean "not set"; Number() would turn each into 0.
+function explicitThinkingBudget(raw) {
+  if (raw == null || String(raw).trim() === '') return null;
+  const value = Number(raw);
+  return Number.isFinite(value) ? value : null;
 }
 
 export function anthropicMessagesToGeminiContents(messages = []) {
@@ -180,8 +195,8 @@ export function buildGeminiGenerateContentBody({
     ?? resolveGeminiThinkingConfig(model, { thinkingBudget, thinkingLevel });
   if (resolvedThinking && Object.keys(resolvedThinking).length) {
     body.generationConfig.thinkingConfig = resolvedThinking;
-  } else if (!isGemini4SeriesModel(model) && Number.isFinite(Number(thinkingBudget))) {
-    body.generationConfig.thinkingConfig = { thinkingBudget: Number(thinkingBudget) };
+  } else if (!isGemini4SeriesModel(model) && supportsThinkingBudget(model) && explicitThinkingBudget(thinkingBudget) !== null) {
+    body.generationConfig.thinkingConfig = { thinkingBudget: explicitThinkingBudget(thinkingBudget) };
   }
   const resolvedMediaResolution = normalizeGeminiMediaResolution(mediaResolution);
   if (resolvedMediaResolution && geminiContentsHasVisualMedia(contents)) {
@@ -291,6 +306,8 @@ export async function invokeGeminiGenerateContent(request, options = {}) {
       const message = extractGeminiErrorMessage(data?.error, `Gemini request failed (HTTP ${response.status}).`);
       const error = new Error(message);
       error.status = response.status;
+      // Read by the abstraction and synthesis retry backoff (seconds or an HTTP date).
+      error.retryAfter = response.headers?.get?.('retry-after') ?? null;
       throw error;
     }
     const text = extractGeminiText(data);

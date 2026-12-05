@@ -37,10 +37,8 @@ export function step(action) {
       return "worker starts the billable Sonnet merge";
     case "SaveRead":
       return "saveJobResult re-reads the job";
-    case "SaveInsert":
-      return "saveJobResult inserts job_results";
-    case "SaveAdvance":
-      return "saveJobResult advances job status";
+    case "SaveCommit":
+      return "saveJobResult advances job status and inserts job_results";
     case "Done":
       return null;
     case "JobSettled":
