@@ -28,6 +28,13 @@ export function clampNumber(raw, fallback, min, max) {
   return Math.max(min, Math.min(max, value));
 }
 
+// 0 is a real listen port (the kernel picks one). Blank and whitespace are not.
+export function listenPort(raw = process.env.PORT) {
+  const value = parseSetting(raw);
+  if (!Number.isFinite(value) || value < 0) return 8080;
+  return Math.floor(value);
+}
+
 export function createTimeoutSignal(ms, externalSignal = null) {
   const timeoutMs = Number(ms);
   const effectiveMs = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 240_000;

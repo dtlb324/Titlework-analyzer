@@ -1,4 +1,6 @@
 
+import { parseSetting } from './config-utils.js';
+
 const DEFAULT_MERGE_USER_CACHE_MIN_TOKENS = 1024;
 
 function promptCacheEnabled() {
@@ -12,9 +14,9 @@ export function estimateTextTokens(text) {
 }
 
 export function mergeUserCacheMinTokens() {
-  const raw = Number(process.env.SYNTHESIS_MERGE_CACHE_MIN_TOKENS ?? DEFAULT_MERGE_USER_CACHE_MIN_TOKENS);
-  if (!Number.isFinite(raw)) return DEFAULT_MERGE_USER_CACHE_MIN_TOKENS;
-  return Math.max(256, Math.floor(raw));
+  const value = parseSetting(process.env.SYNTHESIS_MERGE_CACHE_MIN_TOKENS);
+  if (!Number.isFinite(value)) return DEFAULT_MERGE_USER_CACHE_MIN_TOKENS;
+  return Math.max(256, Math.floor(value));
 }
 
 export function buildSystemParam(prompt, options = {}) {

@@ -12,7 +12,7 @@ import jobsHandler from './api/jobs.js';
 import jobPathHandler from './api/jobs/[...path].js';
 import blobUploadHandler from './api/blob/upload.js';
 import { JobApiError } from './api/_lib/validators.js';
-import { redactSecrets } from './api/_lib/config-utils.js';
+import { listenPort, redactSecrets } from './api/_lib/config-utils.js';
 import { drainBackgroundWork } from './api/_lib/queue.js';
 import { getRuntimeInfo } from './api/_lib/runtime-info.js';
 import { createOcrCompareHandler } from './api/ocr-compare.js';
@@ -281,7 +281,7 @@ export function createServer({ ocrCompareModelClient } = {}) {
 
 export async function startServer() {
   await stat(join(PUBLIC_DIR, 'index.html'));
-  const port = Number(process.env.PORT || 8080);
+  const port = listenPort();
   const server = createServer();
   server.requestTimeout = 1_800_000;
   server.keepAliveTimeout = 65_000;

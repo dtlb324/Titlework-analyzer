@@ -184,7 +184,8 @@ test('API accepts gemini-2.5-flash, claude-sonnet-5, and claude-sonnet-5-5', asy
 
 test('rate limit default allows bulk throughput', () => {
   const analyzeJs = readFileSync(join(root, 'api/analyze.js'), 'utf8');
-  assert(analyzeJs.includes("process.env.ANALYZE_RATE_LIMIT_MAX || '300'"), 'Rate limit should default to 300');
+  assert(analyzeJs.includes('parseSetting(process.env.ANALYZE_RATE_LIMIT_MAX)'), 'Rate limit should read through parseSetting so a blank value stays the default');
+  assert(analyzeJs.includes(': 300'), 'Rate limit should default to 300');
 });
 
 
