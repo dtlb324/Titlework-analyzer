@@ -1,6 +1,5 @@
-import { redactSecrets } from './config-utils.js';
+import { clampInt, redactSecrets } from './config-utils.js';
 import { getJobStore } from './jobs.js';
-import { parseSetting } from './config-utils.js';
 import { DEFAULT_BUDGET_MS, processAbstractionBatch, processSynthesisBatch } from './queue.js';
 
 export function defaultSleep(ms, signal) {
@@ -21,21 +20,15 @@ export function defaultSleep(ms, signal) {
   });
 }
 
-function clampPollMs(raw, fallback, min, max) {
-  const value = parseSetting(raw);
-  if (!Number.isFinite(value)) return fallback;
-  return Math.max(min, Math.min(max, Math.floor(value)));
-}
-
 function getWorkerPollIntervals(options = {}) {
   const legacy = options.pollIntervalMs ?? process.env.WORKER_POLL_INTERVAL_MS;
-  const idleMs = clampPollMs(
+  const idleMs = clampInt(
     options.idlePollIntervalMs ?? process.env.WORKER_POLL_IDLE_MS ?? legacy,
     2000,
     100,
     60_000,
   );
-  const activeMs = clampPollMs(
+  const activeMs = clampInt(
     options.activePollIntervalMs ?? process.env.WORKER_POLL_ACTIVE_MS,
     0,
     0,
@@ -145,7 +138,7 @@ export async function runWorkerOnce(options = {}) {
 
 export async function runWorkerDrain(options = {}) {
   const controller = new AbortController();
-  const budgetMs = clampPollMs(options.drainBudgetMs ?? process.env.WORKER_DRAIN_BUDGET_MS, 1_500_000, 10_000, 3_300_000);
+  const budgetMs = clampInt(options.drainBudgetMs ?? process.env.WORKER_DRAIN_BUDGET_MS, 1_500_000, 10_000, 3_300_000);
   const timer = setTimeout(() => controller.abort(), budgetMs);
   const externalSignal = options.signal;
   const onExternalAbort = () => controller.abort();

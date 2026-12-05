@@ -1,7 +1,7 @@
 import { createServer } from 'http';
 import { fileURLToPath } from 'url';
 import { runWorkerLoop, runWorkerDrain } from './api/_lib/cloud-run-worker.js';
-import { redactSecrets } from './api/_lib/config-utils.js';
+import { listenPort, redactSecrets } from './api/_lib/config-utils.js';
 import { secureCompare } from './api/_lib/jobs.js';
 import { getRuntimeInfo, isProductionRuntime } from './api/_lib/runtime-info.js';
 
@@ -105,7 +105,7 @@ export function createWorkerHealthServer({ drain, signal } = {}) {
 
 export async function startWorker() {
   const controller = new AbortController();
-  const port = Number(process.env.PORT || 8080);
+  const port = listenPort();
   const healthServer = createWorkerHealthServer({ signal: controller.signal });
   // A bind failure (EADDRINUSE, EACCES) is an 'error' event, not a callback; reject so the caller logs it.
   await new Promise((resolve, reject) => {
