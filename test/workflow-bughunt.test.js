@@ -714,7 +714,7 @@ test('recombine recovery: a recombine that fails for any other reason does not k
     await processSynthesisJob('job_probe', { store, modelClient, config: { chunkSize: 2, maxAttempts: 1 }, workerId: 'probe', budgetMs: 5000 });
     const [first] = store.segmentsSnapshot();
     assertStrict.equal(first.status, 'failed');
-    assertStrict.equal(first.errorType, 'provider_error');
+    assertStrict.equal(first.errorType, 'invalid_request');
     assertStrict.equal(first.summaryText, null, 'a non-truncation recombine failure saves no halves');
     assertStrict.equal(kinds.filter(k => k === 'recombine').length, 1, 'the failed recombine is not retried');
     // Both segments start in parallel; the first segment's split then runs half, half, recombine.
