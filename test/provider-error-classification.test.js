@@ -81,7 +81,7 @@ function jsFiles(dir) {
   return out;
 }
 
-test('a permanent 400 is not retried and is not split into another paid call', async () => {
+test('a permanent 400 fails after one call instead of being retried or split', async () => {
   const plain = await synthesize('bad request', 400);
   assert.equal(plain.status, 'failed');
   assert.equal(plain.errorType, 'invalid_request');
