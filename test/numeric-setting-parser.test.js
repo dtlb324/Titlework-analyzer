@@ -64,7 +64,7 @@ test('a blank listen port is 8080 and 0 still asks the kernel for a port', () =>
   assert.equal(listenPort('8080'), 8080);
 });
 
-test('a blank Gemini file minimum does not collapse PDF planning onto the whole-file estimate', () => {
+test('a blank or negative Gemini file minimum keeps the default PDF planning estimate', () => {
   const chunk = { mediaType: 'application/pdf', originalFilename: 'deed.pdf', sizeBytes: 100_000 };
   const bytes = value => withEnv({
     GEMINI_FILE_API_MIN_BYTES: value,
@@ -74,6 +74,8 @@ test('a blank Gemini file minimum does not collapse PDF planning onto the whole-
   assert.equal(bytes(''), unset);
   assert.equal(bytes('   '), unset);
   assert.equal(bytes('0'), unset);
+  // Number('-5') is truthy, so the old `|| 1_500_000` fallback passed -5 through and planned every PDF as a whole file.
+  assert.equal(bytes('-5'), unset);
   assert.notEqual(bytes('100'), unset);
 });
 
