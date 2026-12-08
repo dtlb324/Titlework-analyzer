@@ -1339,7 +1339,8 @@ test('Synthesis retryable errors schedule durable retry_wait instead of terminal
     calls += 1;
     const err = new Error('rate limit');
     err.status = 429;
-    err.retryAfterMs = 1;
+    // Longer than this pass can run: a retry that comes due mid-pass is listed again and called a second time.
+    err.retryAfterMs = 60_000;
     throw err;
   };
 
