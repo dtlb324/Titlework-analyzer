@@ -1,6 +1,7 @@
 import { createHash } from 'crypto';
 import { hasKeyIllegibleMarker, validateAbstractQuality } from '../../public/ocr-accuracy.js';
 import { clampInt, createTimeoutSignal, parseSetting } from './config-utils.js';
+import { classifyProviderError } from './provider-error.js';
 import { abstractionApiKeyError, invokeModel, isGeminiModel, sanitizeModelClientError, shouldUseOpenRouter } from './model-client.js';
 import { callLeaseMs, chunkLeaseLostError, isChunkLeaseLostError, renewChunkLease } from './abstraction-lease.js';
 import { deleteGeminiFile, getGeminiFileApiConfig, shouldUseGeminiFileApi, uploadGeminiFile } from './gemini-files.js';
@@ -499,15 +500,9 @@ export function validateAbstractPersistenceInput(input) {
 }
 
 export function classifyAbstractionError(err) {
-  const status = Number(err?.status || err?.statusCode || err?.response?.status || 0);
+  const shared = classifyProviderError(err);
+  if (shared) return shared;
   const message = String(err?.message || err || '');
-  if (err?.code === 'output_truncated') return 'output_truncated';
-  if (err?.code === 'missing_api_key' || status === 401 || status === 403) return 'auth_error';
-  if (status === 413 || /too large|request payload|payload size|request entity|prompt is too long|maximum context length|exceeds the maximum number of tokens/i.test(message)) return 'payload_too_large';
-  if (status === 429 || /rate limit|overloaded/i.test(message)) return 'rate_limit';
-  if ([504, 524].includes(status) || /timeout|aborted|FUNCTION_INVOCATION_TIMEOUT/i.test(message)) return 'upstream_timeout';
-  // The same request gets the same answer: a corrupt file or a bad reference fails on every attempt.
-  if ([400, 404, 422].includes(status)) return 'invalid_request';
   if (/blob|storage|fetch/i.test(message)) return 'storage_error';
   return 'provider_error';
 }

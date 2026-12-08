@@ -1,6 +1,7 @@
 
 import { createHash } from 'crypto';
-import { extractRetryAfterMs } from './abstraction.js';
+import { computeRetryBackoff, extractRetryAfterMs } from './abstraction.js';
+import { classifyProviderError } from './provider-error.js';
 import { clampInt, createTimeoutSignal } from './config-utils.js';
 import { invokeModel, isAnthropicModel, isGeminiModel, geminiApiKeyError, modelApiKeyError, shouldUseOpenRouter, sanitizeModelClientError } from './model-client.js';
 import { buildMergeUserMessageContent } from './anthropic-request.js';
@@ -61,7 +62,6 @@ const DEFAULT_MERGE_LEASE_MS = clampInt(process.env.SYNTHESIS_MERGE_LEASE_MS || 
 const DEFAULT_STALE_SYNTHESIS_LEASE_MS = clampInt(process.env.SYNTHESIS_STALE_LEASE_MS || process.env.WORKFLOW_STALE_LEASE_MS, DEFAULT_MERGE_LEASE_MS + 60_000, 5_000, 600_000);
 const DEFAULT_SYNTHESIS_CONCURRENCY = clampInt(process.env.SYNTHESIS_CONCURRENCY || process.env.WORKFLOW_CONCURRENCY, 4, 1, 16);
 const DEFAULT_MERGE_CONCURRENCY = clampInt(process.env.SYNTHESIS_MERGE_CONCURRENCY || process.env.WORKFLOW_CONCURRENCY, 4, 1, 8);
-const MAX_RETRY_WAIT_MS = 5 * 60_000;
 const DEFAULT_COMPACTION_MIN_SEGMENTS = 6;
 const DEFAULT_COMPACTION_MIN_MERGE_TOKENS = 40_000;
 const MIN_FINAL_OPINION_CHARS = 500;
@@ -556,18 +556,11 @@ export function planSynthesisSegments(abstracts, tract, contextNotes, configOver
   return { segments, totalSegments: segments.length };
 }
 
-function classifyError(err) {
-  if (err?.code === 'output_truncated') return 'output_truncated';
+export function classifySynthesisError(err) {
   if (err?.code === 'recombine_retry_failed') return 'recombine_retry_failed';
   if (err?.code === 'paid_split_failed') return 'paid_split_failed';
   if (err?.code === 'lease_lost') return 'lease_lost';
-  const status = Number(err?.status || err?.statusCode || err?.response?.status || 0);
-  const message = String(err?.message || err || '');
-  if (err?.code === 'missing_api_key' || status === 401 || status === 403) return 'auth_error';
-  if (status === 413 || /too large|payload|request entity|prompt is too long|maximum context length/i.test(message)) return 'payload_too_large';
-  if (status === 429 || /rate limit|overloaded/i.test(message)) return 'rate_limit';
-  if ([504, 524].includes(status) || /timeout|aborted|FUNCTION_INVOCATION_TIMEOUT/i.test(message)) return 'upstream_timeout';
-  return 'provider_error';
+  return classifyProviderError(err) || 'provider_error';
 }
 
 function sanitizeErrorMessage(err) {
@@ -797,7 +790,7 @@ async function synthesizeWithBinarySplit({
   // on would re-run that call on the next attempt, so it fails closed instead.
   const failClosed = systemPrompt === SYNTHESIS_PROMPT && (reason === 'max_tokens' || reason === 'timeout');
   const closeIfPaid = err => {
-    if (!failClosed || ['output_truncated', 'lease_lost'].includes(classifyError(err))) return err;
+    if (!failClosed || ['output_truncated', 'lease_lost'].includes(classifySynthesisError(err))) return err;
     const failed = new Error(`Split after a billed truncated opinion failed: ${sanitizeErrorMessage(err)}`);
     failed.code = 'paid_split_failed';
     return failed;
@@ -833,7 +826,7 @@ async function synthesizeWithBinarySplit({
     merged = await callSynthesisModel(recombineRequest);
   } catch (err) {
     // A context-window stop is not a short output budget: a larger retry would bill the merge again for nothing.
-    if (classifyError(err) !== 'output_truncated' || !recombineRecovery || isContextWindowStop(err)) throw closeIfPaid(err);
+    if (classifySynthesisError(err) !== 'output_truncated' || !recombineRecovery || isContextWindowStop(err)) throw closeIfPaid(err);
     truncatedUsage = err.usage || {};
     if (recombineRecovery.mode === 'keep_halves') {
       // Each half must stand on its own; otherwise its documents would vanish behind a complete-looking segment.
@@ -857,7 +850,7 @@ async function synthesizeWithBinarySplit({
         merged = await callSynthesisModel({ ...recombineRequest, config: { ...config, maxTokens: recombineRecovery.maxTokens } });
       } catch (retryErr) {
         // Fail closed on any retry failure: a retryable class here would re-run and re-bill the whole split.
-        if (['output_truncated', 'lease_lost'].includes(classifyError(retryErr))) throw retryErr;
+        if (['output_truncated', 'lease_lost'].includes(classifySynthesisError(retryErr))) throw retryErr;
         const failed = new Error(`Recombine retry failed: ${sanitizeErrorMessage(retryErr)}`);
         failed.code = 'recombine_retry_failed';
         throw failed;
@@ -905,7 +898,7 @@ async function tryRecursiveSegment(abstracts, tract, contextNotes, preamble, sys
     });
     return result;
   } catch (err) {
-    const type = classifyError(err);
+    const type = classifySynthesisError(err);
     // Splitting after a context-window stop would add a second billable merge call (AGENTS.md: no automatic re-fire).
     if (abstracts.length > 1 && type === 'output_truncated' && !isContextWindowStop(err) && truncationDepth < MAX_TRUNCATION_SPLIT_DEPTH) {
       logSynthesisMetrics({
@@ -951,12 +944,6 @@ async function tryRecursiveSegment(abstracts, tract, contextNotes, preamble, sys
 
 function sleep(ms) {
   return new Promise(resolve => setTimeout(resolve, ms));
-}
-
-// retryAfterMs comes from extractRetryAfterMs, which reads Retry-After as seconds or an HTTP date.
-function computeRetryBackoff(attempt, retryAfterMs) {
-  if (retryAfterMs > 0) return Math.min(retryAfterMs, MAX_RETRY_WAIT_MS);
-  return Math.min(2000 * (2 ** Math.max(0, attempt - 1)), MAX_RETRY_WAIT_MS);
 }
 
 export async function processSynthesisSegment(jobId, segment, abstracts, options = {}) {
@@ -1143,9 +1130,9 @@ export async function processSynthesisSegment(jobId, segment, abstracts, options
       return { status: 'complete', segmentId: segment.id };
     } catch (err) {
       // Another worker owns the row now; leave it untouched rather than failing or re-queuing their claim.
-      if (classifyError(err) === 'lease_lost') return { status: 'stale', segmentId: segment.id };
+      if (classifySynthesisError(err) === 'lease_lost') return { status: 'stale', segmentId: segment.id };
       lastError = err;
-      const errorType = classifyError(err);
+      const errorType = classifySynthesisError(err);
       // A repair runs only after a billed single-pass opinion, and a timed-out unsplittable opinion was itself sent;
       // retrying either would bill that opinion again.
       const paidRetryBlocked = isSinglePass && (repairAttempted || err?.paidOpinionTimeout === true);
@@ -1293,8 +1280,8 @@ async function mergeSegmentsIntoOpinion({
       const validation = validateSegmentSummary(compacted[0]?.summaryText);
       if (!validation.ok) skipReason = `invalid_output: ${validation.reason}`;
     } catch (err) {
-      if (classifyError(err) === 'lease_lost') throw err;
-      skipReason = classifyError(err);
+      if (classifySynthesisError(err) === 'lease_lost') throw err;
+      skipReason = classifySynthesisError(err);
     }
     if (skipReason) {
       warningsAccum.push(`merge_compaction_skipped: ${skipReason}`);
@@ -1614,7 +1601,7 @@ export async function processSynthesisJob(jobId, options = {}) {
       if (!result || result.status === 'skipped' || result.status === 'stale') continue;
       if (result.status === 'error') {
         hadError = true;
-        lastError = { errorType: classifyError(result.error), errorMessage: sanitizeErrorMessage(result.error) };
+        lastError = { errorType: classifySynthesisError(result.error), errorMessage: sanitizeErrorMessage(result.error) };
         continue;
       }
       anyClaimed = true;
@@ -1782,10 +1769,10 @@ export async function processSynthesisJob(jobId, options = {}) {
         // A paid, valid opinion sits in a complete preview. Writing a failed result would clear it, so a
         // persistence error propagates and the next pass saves the preview without another model call.
         if (recoverablePreview) throw err;
-        if (classifyError(err) === 'lease_lost') {
+        if (classifySynthesisError(err) === 'lease_lost') {
           mergeClaimBlocked = true;
         } else {
-          lastError = { errorType: classifyError(err), errorMessage: sanitizeErrorMessage(err) };
+          lastError = { errorType: classifySynthesisError(err), errorMessage: sanitizeErrorMessage(err) };
           const finalWarnings = await appendResultWarnings([...warningsAccum, `final_merge_failed: ${lastError.errorType}`]);
           result = await store.saveJobResult(jobId, {
             planId,
@@ -1867,10 +1854,10 @@ export async function processSynthesisJob(jobId, options = {}) {
           mergeRanInThisBatch = Boolean(result);
         } catch (err) {
           if (recoverablePreview) throw err;
-          if (classifyError(err) === 'lease_lost') {
+          if (classifySynthesisError(err) === 'lease_lost') {
             mergeClaimBlocked = true;
           } else {
-            lastError = { errorType: classifyError(err), errorMessage: sanitizeErrorMessage(err) };
+            lastError = { errorType: classifySynthesisError(err), errorMessage: sanitizeErrorMessage(err) };
             await appendResultWarnings(warningsAccum);
             result = await store.saveJobResult(jobId, {
               planId,
@@ -2135,7 +2122,7 @@ export async function answerFollowupQuestion(jobId, question, options = {}) {
   } catch (err) {
     const wrapped = new Error(sanitizeErrorMessage(err));
     wrapped.statusCode = err?.statusCode || err?.status || 502;
-    wrapped.errorType = classifyError(err);
+    wrapped.errorType = classifySynthesisError(err);
     wrapped.expose = true;
     throw wrapped;
   }
