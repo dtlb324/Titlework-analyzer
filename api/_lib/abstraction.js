@@ -1,6 +1,6 @@
 import { createHash } from 'crypto';
 import { hasKeyIllegibleMarker, validateAbstractQuality } from '../../public/ocr-accuracy.js';
-import { clampInt, createTimeoutSignal } from './config-utils.js';
+import { clampInt, createTimeoutSignal, parseSetting } from './config-utils.js';
 import { classifyProviderError } from './provider-error.js';
 import { abstractionApiKeyError, invokeModel, isGeminiModel, sanitizeModelClientError, shouldUseOpenRouter } from './model-client.js';
 import { callLeaseMs, chunkLeaseLostError, isChunkLeaseLostError, renewChunkLease } from './abstraction-lease.js';
@@ -715,8 +715,9 @@ export function estimateAbstractPayloadBytes(chunk, payloadBytes = null, deliver
   }
   const size = (payloadBytes?.byteLength ?? Number(chunk.sizeBytes)) || 0;
   if (isPdfChunk(chunk)) {
+    const fileMin = parseSetting(process.env.GEMINI_FILE_API_MIN_BYTES);
     return estimatePdfPlanningPayloadBytes(size, {
-      geminiFileMinBytes: Number(process.env.GEMINI_FILE_API_MIN_BYTES) || 1_500_000,
+      geminiFileMinBytes: Number.isFinite(fileMin) && fileMin > 0 ? fileMin : 1_500_000,
     });
   }
   if (payloadBytes) {

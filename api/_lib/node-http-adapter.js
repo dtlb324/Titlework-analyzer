@@ -1,12 +1,13 @@
 import { publicRequestId, requireJobPassword, setJobSecurityHeaders } from './auth.js';
+import { parseSetting } from './config-utils.js';
 
 const DEFAULT_MAX_BODY_BYTES = 25 * 1024 * 1024;
 const RESULT_MAX_BODY_BYTES = 5 * 1024 * 1024;
 const METADATA_MAX_BODY_BYTES = 2 * 1024 * 1024;
 
 function configuredMaxBodyBytes() {
-  const raw = Number(process.env.CLOUD_RUN_MAX_BODY_BYTES || DEFAULT_MAX_BODY_BYTES);
-  return Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : DEFAULT_MAX_BODY_BYTES;
+  const value = parseSetting(process.env.CLOUD_RUN_MAX_BODY_BYTES);
+  return Number.isFinite(value) && value > 0 ? Math.floor(value) : DEFAULT_MAX_BODY_BYTES;
 }
 
 export function maxBodyBytesForPath(pathname = '') {

@@ -1,6 +1,6 @@
 
 import { getClientIp } from './_lib/client-ip.js';
-import { clampInt, createTimeoutSignal } from './_lib/config-utils.js';
+import { clampInt, createTimeoutSignal, parseSetting } from './_lib/config-utils.js';
 import { publicRequestId, requireJobPassword, setJobSecurityHeaders } from './_lib/auth.js';
 import { mutateSharedRateLimit } from './_lib/shared-rate-limit.js';
 import {
@@ -11,10 +11,12 @@ import {
 } from './_lib/model-client.js';
 
 const RATE_LIMIT_WINDOW_MS = 60 * 1000;
-const RATE_LIMIT_MAX_REQUESTS = Math.min(
-  Math.max(parseInt(process.env.ANALYZE_RATE_LIMIT_MAX || '300', 10) || 300, 10),
-  600
-);
+function analyzeRateLimitMax() {
+  const value = parseSetting(process.env.ANALYZE_RATE_LIMIT_MAX);
+  const chosen = Number.isFinite(value) && value > 0 ? Math.floor(value) : 300;
+  return Math.min(600, Math.max(10, chosen));
+}
+const RATE_LIMIT_MAX_REQUESTS = analyzeRateLimitMax();
 const DEFAULT_MAX_REQUEST_BYTES = 20_000_000;
 const DEFAULT_UPSTREAM_TIMEOUT_MS = 240_000;
 const MAX_SYSTEM_PROMPT_CHARS = 65_536;

@@ -1,4 +1,5 @@
 import { ABSTRACTION_PROMPT, buildAbstractMessagesForChunk, getAbstractionConfig } from './_lib/abstraction.js';
+import { parseSetting } from './_lib/config-utils.js';
 import { enforceJobRateLimit, publicRequestId, requireJobPassword, setJobSecurityHeaders } from './_lib/auth.js';
 import { isProductionRuntime } from './_lib/runtime-info.js';
 import { geminiApiKeyError, invokeGeminiGenerateContent, resolveGeminiThinkingConfig } from './_lib/gemini-request.js';
@@ -22,7 +23,7 @@ const DIRECT_TIMEOUT_MS = 240_000;
 const OPENROUTER_TIMEOUT_MS = 290_000;
 
 function labMaxTokens() {
-  const raw = Number(process.env.OCR_COMPARE_MAX_TOKENS);
+  const raw = parseSetting(process.env.OCR_COMPARE_MAX_TOKENS);
   return Number.isInteger(raw) && raw >= MIN_LAB_MAX_TOKENS && raw <= MAX_LAB_MAX_TOKENS ? raw : DEFAULT_LAB_MAX_TOKENS;
 }
 
