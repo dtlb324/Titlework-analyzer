@@ -1,4 +1,5 @@
 
+import { HELIUM_ID } from './_lib/gemini-request.js';
 import { getClientIp } from './_lib/client-ip.js';
 import { clampInt, createTimeoutSignal, parseSetting } from './_lib/config-utils.js';
 import { publicRequestId, requireJobPassword, setJobSecurityHeaders } from './_lib/auth.js';
@@ -26,6 +27,7 @@ const BASE_ALLOWED_MODELS = [
   'claude-sonnet-4-6',
   'claude-sonnet-5',
   'claude-sonnet-5-5',
+  HELIUM_ID,
   'gemini-3.1-flash-lite',
   'gemini-2.5-flash',
   'gemini-2.5-pro',

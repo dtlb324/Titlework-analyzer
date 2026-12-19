@@ -338,6 +338,41 @@ test('M3: retryChunkAbstraction throws 409 on lost reset and handleChunkRetry st
   }
 });
 
+test('the browser analyze proxy accepts Helium and sends low on both provider routes', async () => {
+  const savedFetch = globalThis.fetch;
+  const calls = [];
+  try {
+    globalThis.fetch = async (url, init) => {
+      calls.push({ url: String(url), body: JSON.parse(init.body) });
+      return Response.json({
+        candidates: [{ content: { parts: [{ text: 'Fixture' }] }, finishReason: 'STOP' }],
+        choices: [{ message: { content: 'Fixture' }, finish_reason: 'stop' }],
+      });
+    };
+    for (const provider of [undefined, 'openrouter']) {
+      await withEnv({
+        APP_PASSWORD: '', ABSTRACT_MODEL: undefined, SYNTHESIS_PARTIAL_MODEL: undefined,
+        MODEL_PROVIDER: provider, GEMINI_API_KEY: 'fixture', OPENROUTER_API_KEY: 'fixture',
+        GEMINI_THINKING_LEVEL: undefined, GEMINI_THINKING_BUDGET: '0', GEMINI_INCLUDE_THOUGHTS: undefined,
+      }, async () => {
+        const res = mockRes();
+        await analyzeHandler(mockReq({
+          url: '/api/analyze',
+          body: { model: 'gemini-helium', messages: [{ role: 'user', content: 'fixture' }] },
+        }), res);
+        assert.equal(res.statusCode, 200);
+      });
+    }
+    assert.equal(calls.length, 2);
+    assert.match(calls[0].url, /gemini-helium:generateContent$/);
+    assert.deepEqual(calls[0].body.generationConfig.thinkingConfig, { thinkingLevel: 'low' });
+    assert.equal(calls[1].body.model, 'google/gemini-helium');
+    assert.deepEqual(calls[1].body.reasoning, { effort: 'low' });
+  } finally {
+    globalThis.fetch = savedFetch;
+  }
+});
+
 test('M3: analyze rejects [null] messages/content with 400, INT4 validators reject >2147483647, and openrouter-stream tolerates data: null', async () => {
   await withEnv({ APP_PASSWORD: '', GEMINI_API_KEY: 'test-key' }, async () => {
     for (const messages of [[null], [{ role: 'user', content: [null] }]]) {
@@ -904,7 +939,7 @@ test('M10: verify-release rejects valueless env entries & accepts OpenRouter; co
       mode: 'visual',
       gt: { file: 'doc1.png' },
       perModel: {
-        'gemini-3.1-flash-lite': {
+        'gemini-helium': {
           latencyMs: 100,
           usage: { input_tokens: 10, output_tokens: 10 },
           scores: { GRANTOR: 'correct', GRANTEE: 'correct_illegible' },
@@ -912,7 +947,7 @@ test('M10: verify-release rejects valueless env entries & accepts OpenRouter; co
       },
     },
   ], { 'doc1.png': {} });
-  assert(ocrReport.includes('| `gemini-3.1-flash-lite` | 1 (100%) |'), `Expected 100% non-degraded accuracy, got:\n${ocrReport}`);
+  assert(ocrReport.includes('| `gemini-helium` | 1 (100%) |'), `Expected 100% non-degraded accuracy, got:\n${ocrReport}`);
 
   assert.equal(resolveCompareMode({ segmentSummaries: [{ segmentIndex: 0, summaryText: 's' }], plannedSegmentCount: 2 }), 'single-pass');
   let capturedMaxTokens = null;

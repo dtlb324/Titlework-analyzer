@@ -42,6 +42,7 @@ Options:
   --gemini-model <id>           Default: gemini-2.5-pro
   --sonnet-model <id>           Default: claude-sonnet-5-5
   --gemini-thinking-level <lvl> Gemini 3: minimal|low|medium|high (default minimal).
+                                gemini-helium: minimal|low|medium|high|xhigh (default low).
                                 Gemini 4: low|medium|high, plus xhigh on gemini-4-hydrogen only
                                 (default: model default, high on Hydrogen, medium on Carbon/Argon).
                                 Or set GEMINI_THINKING_LEVEL.
@@ -122,8 +123,8 @@ export function resolveMode(ctx) {
 }
 
 // Per-model thinking params for one arm. Gemini 3 defaults to minimal, Gemini 2.5 to a dynamic budget (-1).
-// Gemini 4 takes no budget and no minimal: send a level only if the model supports it, otherwise
-// send none so the model default applies (high on Hydrogen, medium on Carbon and Argon).
+// Use levels, never budgets, on Gemini 4. Helium defaults to low; numbered Gemini 4
+// models keep their provider default when no level is requested.
 export function resolveFinalOpinionThinking(rawModel, thinkingLevel) {
   // OpenRouter slugs (google/gemini-...) are the same models.
   const model = String(rawModel || '').replace(/^google\//i, '');
@@ -412,7 +413,7 @@ async function main() {
   const geminiModelName = String(args.geminiModel || '').replace(/^google\//i, '');
   if (thinkingLevel && isGemini4SeriesModel(geminiModelName)
     && !resolveGeminiThinkingConfig(geminiModelName, { thinkingLevel })) {
-    console.error(`Thinking level "${thinkingLevel}" is not supported by ${args.geminiModel}. Gemini 4 takes low|medium|high, plus xhigh on gemini-4-hydrogen only.`);
+    console.error(`Thinking level "${thinkingLevel}" is not supported by ${args.geminiModel}. Gemini 4 takes low|medium|high, plus xhigh on gemini-4-hydrogen only. gemini-helium takes minimal|low|medium|high|xhigh.`);
     process.exit(1);
   }
   if (thinkingLevel) process.env.GEMINI_THINKING_LEVEL = thinkingLevel;

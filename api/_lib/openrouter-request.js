@@ -1,4 +1,5 @@
 
+import { HELIUM_ID, HELIUM_DEFAULT_LEVEL, resolveGeminiThinkingConfig } from './gemini-request.js';
 import { createTimeoutSignal } from './config-utils.js';
 
 const OPENROUTER_BASE_URL = 'https://openrouter.ai/api/v1';
@@ -53,10 +54,10 @@ export const NON_STREAMING_MAX_TOKENS = 8192;
  * Canonical input shape:
  *   { model, maxTokens, system: string|[{ text }], messages: [{ role, content }] }
  * where content is string or [{ type:'text', text }|{ type:'image'|'document', source:{ type:'base64'|'file_uri', ... } }].
- * Optional `reasoningEffort` adds OpenRouter's unified `reasoning: { effort }`; callers that omit it get the same body as before.
+ * Optional `reasoningEffort` adds OpenRouter's unified `reasoning: { effort }`; Helium defaults to low like direct Gemini.
  * Optional `responseSchema` (a JSON Schema, as sent to Gemini) becomes `response_format: { type: 'json_schema' }`.
  */
-export function buildOpenRouterRequestBody({ model, maxTokens, system, messages, reasoningEffort, responseSchema }) {
+export function buildOpenRouterRequestBody({ model, maxTokens, system, messages, reasoningEffort, thinkingLevel, responseSchema }) {
   const openaiMessages = [];
 
   if (system != null) {
@@ -136,6 +137,9 @@ export function buildOpenRouterRequestBody({ model, maxTokens, system, messages,
   }
 
   const target = mapModelName(model);
+  const effort = target === `google/${HELIUM_ID}`
+    ? resolveGeminiThinkingConfig(HELIUM_ID, { thinkingLevel: reasoningEffort ?? thinkingLevel })?.thinkingLevel ?? HELIUM_DEFAULT_LEVEL
+    : reasoningEffort;
   const isAnthropicTarget = target.startsWith('anthropic/');
 
   const sanitizedMessages = openaiMessages.map(msg => {
@@ -157,7 +161,7 @@ export function buildOpenRouterRequestBody({ model, maxTokens, system, messages,
     model: target,
     max_tokens: maxTokens,
     messages: sanitizedMessages,
-    ...(reasoningEffort ? { reasoning: { effort: reasoningEffort } } : {}),
+    ...(effort ? { reasoning: { effort } } : {}),
     ...(responseSchema
       ? { response_format: { type: 'json_schema', json_schema: { name: 'response', schema: responseSchema } } }
       : {}),
@@ -242,6 +246,7 @@ export async function postOpenRouterChat(request, options = {}) {
     maxTokens: request.maxTokens,
     system: request.system,
     messages: request.messages,
+    thinkingLevel: request.thinkingLevel,
     reasoningEffort: request.reasoningEffort,
     responseSchema: request.responseSchema,
   });

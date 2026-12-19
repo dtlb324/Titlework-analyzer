@@ -1,7 +1,7 @@
 # OCR comparison lab
 
 An opt-in browser page at `/ocr-compare.html` compares the configured current
-Gemini abstraction model (default `gemini-3.1-flash-lite`) with
+Gemini abstraction model (default `gemini-helium` at `low`) with
 `gemini-4-hydrogen` and Anthropic's `claude-haiku-5-5`. It does not change the production abstraction model,
 create durable jobs, save abstracts, or run title-opinion synthesis.
 
@@ -18,7 +18,7 @@ In your git-ignored `.env.local`, configure:
 - `GEMINI_API_KEY` (or `GOOGLE_API_KEY`) — a key with access to both Gemini models
 - `ANTHROPIC_API_KEY` — for Claude Haiku 5.5. If it is missing, only the Haiku
   column reports an error; the Gemini results are still returned
-- Optional `ABSTRACT_MODEL` — baseline model override, restricted to Gemini 3-series
+- Optional `ABSTRACT_MODEL` — baseline model override, restricted to `gemini-helium` or Gemini 3-series
 - Optional `OCR_COMPARE_MAX_TOKENS` — shared output-token limit, including thinking tokens (default 16000)
 
 The isolated lab rejects other baseline models (including Gemini 2.5) with
@@ -72,12 +72,13 @@ Behavior with `OCR_COMPARE_PROVIDER=openrouter`:
 
   | Column | OpenRouter slug |
   | --- | --- |
-  | Current Gemini (`ABSTRACT_MODEL`, default `gemini-3.1-flash-lite`) | `google/gemini-3.1-flash-lite` (`google/<ABSTRACT_MODEL>` for an override) |
+  | Current Gemini (`ABSTRACT_MODEL`, default `gemini-helium` at `low`) | `google/gemini-helium` (`google/<ABSTRACT_MODEL>` for an override) |
   | Gemini 4 Hydrogen | `google/gemini-4-hydrogen` |
   | Claude Haiku 5.5 | `anthropic/claude-haiku-5.5` (dot, not `-5-5`) |
 
 - The effort you pick is sent as OpenRouter's unified `reasoning: { effort }`.
-  Current Gemini at `default` sends no `reasoning` field, so the model's own
+  Helium sends `low` unless overridden. A Gemini 3 baseline at `default`
+  sends no `reasoning` field, so the model's own
   default applies. The effort buttons offer the same levels as in direct mode.
 - Rendered pages go out as `image_url` data URLs. The server does not persist them.
 - A missing `OPENROUTER_API_KEY` returns 503 naming that variable. Any value of
@@ -128,7 +129,7 @@ OCR_COMPARE_OPENROUTER_MODELS=mistralai/mistral-large-4-0,mistralai/mistral-smal
   control, so it sends no `reasoning` field. `none` sends `reasoning: { effort: "none" }`,
   which OpenRouter documents as disabling reasoning. Any other slug shows the slug
   as its label, a single `default` effort (no `reasoning` field) and no computed
-  cost unless OpenRouter reports `usage.cost`. The Haiku and Hydrogen slugs above
+  cost unless OpenRouter reports `usage.cost`. The Helium, Haiku and Hydrogen slugs above
   keep their usual menus and rates.
 - The Gemini-style split of reasoning out of `output_tokens` applies only to
   `google/gemini-*`. For Mistral and every other family, output keeps the
@@ -182,7 +183,8 @@ Supported picks for the same model survive a successful refresh.
 
 | Column | Levels | Starts at | Sent as |
 | --- | --- | --- | --- |
-| Current Gemini | `minimal`, `low`, `medium`, `high` (only `minimal`/`high` for `gemini-3.1-flash-lite-image`; no `minimal` for 3.7/3.8 Flash or Pro baselines; plus `default` when `GEMINI_THINKING_LEVEL` is unset) | the configured level, or `default` | `thinkingLevel`; `default` sends none |
+| Current Gemini (Helium) | `minimal`, `low`, `medium`, `high`, `xhigh` | `low` unless `GEMINI_THINKING_LEVEL` is set | `thinkingLevel` |
+| Current Gemini (Gemini 3 override) | `minimal`, `low`, `medium`, `high` (only `minimal`/`high` for `gemini-3.1-flash-lite-image`; no `minimal` for 3.7/3.8 Flash or Pro baselines; plus `default` when `GEMINI_THINKING_LEVEL` is unset) | the configured level, or `default` | `thinkingLevel`; `default` sends none |
 | Gemini 4 Hydrogen | `low`, `medium`, `high`, `xhigh` (Hydrogen has no `minimal`, `default`, or `max`) | `medium` | `thinkingLevel` |
 | Claude Haiku 5.5 | `low`, `medium`, `high`, `xhigh`, `max` | `medium` | `output_config.effort` |
 
@@ -213,7 +215,7 @@ Accuracy is scored in the browser against the document's embedded text. Images a
   streaming, so the lab streams Haiku calls automatically. Output cut off by the limit is flagged in the UI as truncated.
 - Each model runs at the effort selected on the page (see Effort levels). By
   default the baseline uses the configured production Gemini thinking level, or
-  the provider default if none is set; Gemini 4 Hydrogen and Haiku 5.5 start at `medium`.
+  `low` for Helium and the provider default for Gemini 3 if none is set; Gemini 4 Hydrogen and Haiku 5.5 start at `medium`.
   Haiku 5.5 always runs with adaptive thinking. Sampling parameters are not sent
   (Haiku 5.5 rejects non-default values). Its
   `output_tokens` already include any thinking tokens; the thinking count shown
@@ -243,6 +245,7 @@ input or output counts gets no estimate:
 
 | Model | Input | Output + thinking |
 | --- | ---: | ---: |
+| `gemini-helium` | $1.50 | $7.50 |
 | `gemini-3.1-flash-lite` | $0.25 | $1.50 |
 | `gemini-4-hydrogen` | $1.50 | $7.50 |
 | `gemini-3.8-flash` (only as the Current Gemini baseline), through 2026-12-31 UTC | $0.75 | $3.75 |
@@ -252,7 +255,7 @@ input or output counts gets no estimate:
 
 Sources: https://ai.google.dev/gemini-api/docs/pricing and
 https://platform.claude.com/docs/en/about-claude/pricing . Rates were checked on
-2026-10-07 (Hydrogen: 2026-11-13). Haiku's prompt-length tier uses input plus cache tokens; cache
+2026-10-07 (Hydrogen: 2026-11-13; Helium: 2026-12-19). Haiku's prompt-length tier uses input plus cache tokens; cache
 writes ($0.125 / $0.625) and reads ($0.01 / $0.05) are priced when reported.
 Estimates do not represent actual invoices, free-tier eligibility,
 batch discounts, or other service tiers. Claude image inputs are tokenized

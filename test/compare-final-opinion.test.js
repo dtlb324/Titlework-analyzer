@@ -40,11 +40,12 @@ test('comparison renderer does not fold tables into adjacent headings', () => {
   assert(!html.includes('<h2>CHAIN OF TITLE<br>'), 'Expected heading not to contain table text');
 });
 
-test('final-opinion arms: Gemini 4 never gets a budget or minimal, xhigh is Hydrogen-only, 3 and 2.5 keep their defaults', () => {
+test('final-opinion arms: numbered Gemini 4 models reject budgets and minimal, Helium defaults to low, 3 and 2.5 keep their defaults', () => {
   const prev = process.env.GEMINI_THINKING_BUDGET;
   delete process.env.GEMINI_THINKING_BUDGET;
   try {
     const eq = (actual, expected, label) => assert(JSON.stringify(actual) === JSON.stringify(expected), `${label}: got ${JSON.stringify(actual)}`);
+    eq(resolveFinalOpinionThinking('google/gemini-helium', null), { thinkingLevel: 'low' }, 'Helium low');
     eq(resolveFinalOpinionThinking('gemini-4-hydrogen', null), {}, 'Hydrogen default is the model default, no override');
     eq(resolveFinalOpinionThinking('gemini-4-hydrogen', 'xhigh'), { thinkingLevel: 'xhigh' }, 'Hydrogen xhigh');
     eq(resolveFinalOpinionThinking('gemini-4-hydrogen', 'minimal'), {}, 'Hydrogen minimal is dropped');

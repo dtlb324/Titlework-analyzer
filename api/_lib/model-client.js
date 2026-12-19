@@ -196,6 +196,7 @@ async function invokeOpenRouterModelStream(request, options = {}) {
       maxTokens: request.maxTokens,
       system: request.system,
       messages: request.messages,
+      thinkingLevel: request.thinkingLevel,
       reasoningEffort: request.reasoningEffort,
       responseSchema: request.responseSchema,
     }),

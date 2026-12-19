@@ -33,7 +33,7 @@ test('OCR lab metadata reports current Gemini, Gemini 4 Hydrogen and Haiku 5.5 w
     assert.equal(response.status, 200);
     assert.match(response.headers.get('content-type'), /application\/json/);
     const config = await response.json();
-    assert.deepEqual(config.models.map(model => model.id), ['gemini-3.1-flash-lite', 'gemini-4-hydrogen', 'claude-haiku-5-5']);
+    assert.deepEqual(config.models.map(model => model.id), ['gemini-helium', 'gemini-4-hydrogen', 'claude-haiku-5-5']);
     assert.equal(config.models[1].thinkingLevel, 'medium');
     assert.equal(config.models[2].label, 'Claude Haiku 5.5');
     assert.equal(config.models[2].effort, 'medium');
@@ -41,8 +41,8 @@ test('OCR lab metadata reports current Gemini, Gemini 4 Hydrogen and Haiku 5.5 w
     assert.deepEqual(config.models.map(model => model.maxTokens), [16000, 16000, 16000], 'lab limit is shared and larger than production\'s 2,000');
     assert.equal(config.maxPages, 60);
     assert.equal(config.maxBytes, 12_000_000);
-    assert.deepEqual(config.models.map(model => model.effortLevels), [['default', 'minimal', 'low', 'medium', 'high'], ['low', 'medium', 'high', 'xhigh'], ['low', 'medium', 'high', 'xhigh', 'max']], 'unset baseline keeps a provider-default option; Hydrogen has xhigh and no minimal; Haiku 5.5 takes five levels');
-    assert.deepEqual(config.models.map(model => model.effort), ['default', 'medium', 'medium']);
+    assert.deepEqual(config.models.map(model => model.effortLevels), [['minimal', 'low', 'medium', 'high', 'xhigh'], ['low', 'medium', 'high', 'xhigh'], ['low', 'medium', 'high', 'xhigh', 'max']], 'Helium supports five levels; Hydrogen has xhigh and no minimal; Haiku 5.5 takes five levels');
+    assert.deepEqual(config.models.map(model => model.effort), ['low', 'medium', 'medium']);
   });
 });
 
@@ -52,7 +52,7 @@ test('per-model efforts from the browser reach each provider call and the report
     const response = await request(base, { method: 'POST', body: JSON.stringify({ ...document, efforts: ['low', 'xhigh', 'max'] }) });
     assert.equal(response.status, 200);
     const report = await response.json();
-    assert.equal(calls.find(call => call.model === 'gemini-3.1-flash-lite').thinkingLevel, 'low');
+    assert.equal(calls.find(call => call.model === 'gemini-helium').thinkingLevel, 'low');
     assert.equal(calls.find(call => call.model === 'gemini-4-hydrogen').thinkingLevel, 'xhigh');
     const haiku = calls.find(call => call.model === 'claude-haiku-5-5');
     assert.equal(haiku.effort, 'max');
@@ -67,7 +67,7 @@ test('a configured baseline thinking level is preselected without a separate def
   assert.equal(result.status, 0, result.stderr);
   const baseline = JSON.parse(result.stdout);
   assert.equal(baseline.effort, 'minimal');
-  assert.deepEqual(baseline.effortLevels, ['minimal', 'low', 'medium', 'high']);
+  assert.deepEqual(baseline.effortLevels, ['minimal', 'low', 'medium', 'high', 'xhigh']);
 });
 
 test('baselines that reject minimal get no minimal button', () => {
@@ -80,12 +80,18 @@ test('baselines that reject minimal get no minimal button', () => {
   for (const model of ['gemini-3.8-flash-lite', 'gemini-3.1-flash-lite', 'gemini-3.6-flash']) assert.ok(levels(model).includes('minimal'), model);
 });
 
-test('the default baseline effort omits thinkingLevel so the provider default applies', async () => {
-  const calls = [];
-  await withServer(async base => {
-    assert.equal((await request(base, { method: 'POST', body: JSON.stringify({ ...document, efforts: ['default', 'medium', 'medium'] }) })).status, 200);
-    assert.ok(!('thinkingLevel' in calls.find(call => call.model === 'gemini-3.1-flash-lite')));
-  }, { ocrCompareModelClient: async call => { calls.push(call); return { text: 'GRANTOR: Test' }; } });
+test('legacy Flash-Lite can still use the provider default; Helium uses low', () => {
+  const legacy = baselineWireScenario('gemini-3.1-flash-lite', '', [{ method: 'POST', efforts: ['default', 'medium', 'medium'] }]);
+  assert.equal(legacy.responses[0].code, 200);
+  assert.equal(legacy.calls[0].body.generationConfig.thinkingConfig, undefined);
+  assert.equal(legacy.responses[0].body.models[0].costUsd, (10 * 0.25 + 5 * 1.5) / 1_000_000);
+  const invalid = baselineWireScenario('gemini-3.1-flash-lite', '', [{ method: 'POST', efforts: ['xhigh', 'high', 'medium'] }]);
+  assert.equal(invalid.responses[0].code, 400);
+  assert.equal(invalid.calls.length, 0);
+  const helium = baselineWireScenario('', '', [{ method: 'POST' }]);
+  assert.equal(helium.responses[0].code, 200);
+  assert.match(helium.calls[0].url, /gemini-helium:generateContent$/);
+  assert.deepEqual(helium.calls[0].body.generationConfig.thinkingConfig, { thinkingLevel: 'low' });
 });
 
 test('unsupported or malformed efforts are rejected before any provider call', async () => {
@@ -222,6 +228,8 @@ test('valid configured defaults and omitted efforts preserve old clients and fix
     ['gemini-3.8-flash', 'high', 'high'],
     ['gemini-3.1-pro-preview', 'medium', 'medium'],
     ['gemini-3.1-flash-lite', 'minimal', 'minimal'],
+    ['gemini-helium', '', 'low'],
+    ['gemini-helium', 'medium', 'medium'],
     ['gemini-3.8-flash', '   ', 'default'],
   ]) {
     const { responses: [metadata, report], calls } = baselineWireScenario(model, configured, [{ method: 'GET' }, { method: 'POST' }]);
@@ -332,7 +340,7 @@ test('one upload starts all models concurrently with identical visual input and 
     for (let i = 0; i < 50 && calls.length < 3; i++) await new Promise(resolve => setTimeout(resolve, 5));
     try {
       assert.equal(calls.length, 3, 'All providers must start before any completes');
-      assert.deepEqual(calls.map(call => call.model), ['gemini-3.1-flash-lite', 'gemini-4-hydrogen', 'claude-haiku-5-5']);
+      assert.deepEqual(calls.map(call => call.model), ['gemini-helium', 'gemini-4-hydrogen', 'claude-haiku-5-5']);
       assert.deepEqual(calls[0].messages, calls[1].messages);
       assert.deepEqual(calls[0].messages, calls[2].messages);
       assert.equal(calls[0].system, calls[2].system);
@@ -350,7 +358,7 @@ test('one upload starts all models concurrently with identical visual input and 
     assert.equal(report.pageCount, 1);
     assert.equal(report.models[0].fields.GRANTOR, 'Sample Owner');
     assert.equal(report.models[0].usage.thinking_tokens, 20);
-    assert.equal(report.models[0].costUsd, (100 * 0.25 + 70 * 1.5) / 1_000_000);
+    assert.equal(report.models[0].costUsd, (100 * 1.5 + 70 * 7.5) / 1_000_000);
     assert.equal(report.models.length, 3);
     assert.equal(report.models[2].costUsd, (100 * 0.1 + 50 * 0.5) / 1_000_000, 'Haiku output_tokens already include thinking');
     assert.equal(report.models[2].costRates.source, 'https://platform.claude.com/docs/en/about-claude/pricing');
@@ -627,7 +635,7 @@ test('a missing ANTHROPIC_API_KEY fails only the Haiku column and leaves Gemini 
       assert.equal(response.status, 200);
       const report = await response.json();
       assert.equal(report.models[0].text, 'GRANTOR: Gemini Fixture');
-      assert.equal(report.models[0].costUsd, (10 * 0.25 + 5 * 1.5) / 1_000_000, 'absent Gemini thoughtsTokenCount means zero thinking tokens');
+      assert.equal(report.models[0].costUsd, (10 * 1.5 + 5 * 7.5) / 1_000_000, 'absent Gemini thoughtsTokenCount means zero thinking tokens');
       assert.match(report.models[2].error, /ANTHROPIC_API_KEY is required/);
       assert.equal(anthropicRequests, 0);
     });
@@ -733,7 +741,7 @@ test('a POST selecting low or medium for Hydrogen sends that thinkingLevel to th
   for (const level of ['low', 'medium']) {
     const calls = [];
     await withServer(async base => {
-      const response = await request(base, { method: 'POST', body: JSON.stringify({ ...document, efforts: ['default', level, 'medium'] }) });
+      const response = await request(base, { method: 'POST', body: JSON.stringify({ ...document, efforts: ['low', level, 'medium'] }) });
       assert.equal(response.status, 200);
       const report = await response.json();
       assert.equal(calls.length, 3);
@@ -749,21 +757,21 @@ test('a POST selecting low or medium for Hydrogen sends that thinkingLevel to th
   }
 });
 
-test('Gemini 4 Hydrogen rejects minimal and max before any provider call, and xhigh stays Hydrogen-only', async () => {
+test('Gemini 4 Hydrogen rejects minimal and max before any provider call, and Helium also accepts xhigh', async () => {
   let calls = 0;
   await withServer(async base => {
-    for (const efforts of [['default', 'minimal', 'medium'], ['default', 'max', 'medium'], ['default', 'default', 'medium']]) {
+    for (const efforts of [['low', 'minimal', 'medium'], ['low', 'max', 'medium'], ['low', 'default', 'medium']]) {
       const response = await request(base, { method: 'POST', body: JSON.stringify({ ...document, efforts }) });
       assert.equal(response.status, 400, JSON.stringify(efforts));
       assert.match((await response.json()).error, /Gemini 4 Hydrogen does not support effort/);
     }
     assert.equal(calls, 0);
-    assert.equal((await request(base, { method: 'POST', body: JSON.stringify({ ...document, efforts: ['default', 'xhigh', 'medium'] }) })).status, 200);
+    assert.equal((await request(base, { method: 'POST', body: JSON.stringify({ ...document, efforts: ['low', 'xhigh', 'medium'] }) })).status, 200);
     assert.equal(calls, 3);
-    // The current-Gemini column is a gemini-3 model, which has no xhigh.
+    // Helium supports xhigh, unlike legacy Gemini 3 baselines.
     const baselineXhigh = await request(base, { method: 'POST', body: JSON.stringify({ ...document, efforts: ['xhigh', 'high', 'medium'] }) });
-    assert.equal(baselineXhigh.status, 400);
-    assert.equal(calls, 3);
+    assert.equal(baselineXhigh.status, 200);
+    assert.equal(calls, 6);
   }, { ocrCompareModelClient: async () => { calls++; return { text: 'GRANTOR: Test' }; } });
 });
 
@@ -775,7 +783,7 @@ test('Gemini 4 Hydrogen cost uses $1.50 input and $7.50 output, with thinking bi
     assert.equal(hydrogen.costUsd, (1000 * 1.5 + (500 + 200) * 7.5) / 1_000_000);
     assert.deepEqual({ input: hydrogen.costRates.input, output: hydrogen.costRates.output }, { input: 1.5, output: 7.5 });
     assert.equal(hydrogen.costRates.source, 'https://ai.google.dev/gemini-api/docs/pricing');
-    assert.equal(report.models[0].costUsd, (1000 * 0.25 + 700 * 1.5) / 1_000_000, 'Flash-Lite pricing is unchanged');
+    assert.equal(report.models[0].costUsd, (1000 * 1.5 + 700 * 7.5) / 1_000_000, 'Helium includes thinking tokens');
   }, { ocrCompareModelClient: async call => ({ text: 'GRANTOR: X', usage: call.model.startsWith('claude-') ? { input_tokens: 1, output_tokens: 1 } : { input_tokens: 1000, output_tokens: 500, thinking_tokens: 200 } }) });
   await withServer(async base => {
     const report = await (await request(base, { method: 'POST', body: JSON.stringify(document) })).json();

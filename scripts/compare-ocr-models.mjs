@@ -12,14 +12,14 @@ import { invokeModel } from '../api/_lib/model-client.js';
 
 const MODELS = [
   { id: 'gemini-2.5-flash',      thinking: { thinkingBudget: 0 } },
-  { id: 'gemini-3.1-flash-lite', thinking: { thinkingLevel: 'minimal' } },
+  { id: 'gemini-helium',         thinking: { thinkingLevel: 'low' } },
   { id: 'gemini-3-flash-preview', thinking: { thinkingLevel: 'minimal' } },
   { id: 'gemini-3.5-flash',      thinking: { thinkingLevel: 'minimal' } },
 ];
 
 const PRICING = {
   'gemini-2.5-flash':      { in: 0.30, out: 2.50 },
-  'gemini-3.1-flash-lite': { in: 0.25, out: 1.50 },
+  'gemini-helium':         { in: 1.50, out: 7.50 },
   'gemini-3-flash-preview':{ in: 0.50, out: 3.00 },
   'gemini-3.5-flash':      { in: 1.50, out: 9.00 },
 };

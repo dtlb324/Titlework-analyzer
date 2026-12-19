@@ -1,6 +1,7 @@
 
 import { createHash } from 'crypto';
 import { computeRetryBackoff, extractRetryAfterMs } from './abstraction.js';
+import { HELIUM_ID } from './gemini-request.js';
 import { classifyProviderError } from './provider-error.js';
 import { clampInt, createTimeoutSignal } from './config-utils.js';
 import { invokeModel, isAnthropicModel, isGeminiModel, geminiApiKeyError, modelApiKeyError, shouldUseOpenRouter, sanitizeModelClientError } from './model-client.js';
@@ -17,7 +18,7 @@ export function resolveFinalSynthesisModel() {
   return configured || DEFAULT_FINAL_SYNTHESIS_MODEL;
 }
 
-const DEFAULT_PARTIAL_SYNTHESIS_MODEL_ID = 'gemini-3.1-flash-lite';
+const DEFAULT_PARTIAL_SYNTHESIS_MODEL_ID = HELIUM_ID;
 const REMOVED_PARTIAL_SYNTHESIS_MODELS = new Set([
   'claude-haiku-4-5',
   'claude-3-5-haiku-20241022',
