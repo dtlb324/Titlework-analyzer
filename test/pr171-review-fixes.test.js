@@ -131,7 +131,7 @@ async function textPdf(line) {
   const font = await doc.embedFont(pdfLib.StandardFonts.Helvetica);
   const page = doc.addPage([612, 792]);
   page.drawText(line, { x: 36, y: 740, size: 10, font });
-  page.drawText('Executed January 1, 2020 and recorded January 2, 2020 in Vol 1, Page 2, Section 1, Block C-9.', { x: 36, y: 720, size: 10, font });
+  page.drawText('Executed January 1, 2020 and recorded January 2, 2020 in Vol 1, Page 2, Section 1, Block C-9. Minerals 1/2 conveyed.', { x: 36, y: 720, size: 10, font });
   return Buffer.from(await doc.save({ useObjectStreams: false }));
 }
 

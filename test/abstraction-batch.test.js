@@ -269,8 +269,8 @@ test('processMultiChunkAbstraction isolates visual PDFs into solo calls while ba
     escalationEnabled: false,
     blobLoader: async chunk => blobs.get(chunk.id),
     modelClient: async req => {
-      calls.push({ hasSchema: Boolean(req.responseSchema), contentTypes: req.messages[0].content.map(b => b.type) });
-      if (req.responseSchema) {
+      calls.push({ isBatchSchema: req.responseSchema?.type === 'array', schemaType: req.responseSchema?.type || null, contentTypes: req.messages[0].content.map(b => b.type) });
+      if (req.responseSchema?.type === 'array') {
         return {
           text: JSON.stringify([
             { docIndex: 1, abstract: 'DOC TYPE: Deed\nGRANTOR: Digital A' },
@@ -290,8 +290,8 @@ test('processMultiChunkAbstraction isolates visual PDFs into solo calls while ba
 
   assert(results.every(r => r.status === 'completed'), `Expected all 3 completed, got ${JSON.stringify(results)}`);
   assert(calls.length === 2, `Expected 1 solo visual call + 1 text batch call, got ${calls.length}`);
-  const soloCall = calls.find(c => !c.hasSchema);
-  const batchCall = calls.find(c => c.hasSchema);
+  const soloCall = calls.find(c => !c.isBatchSchema);
+  const batchCall = calls.find(c => c.isBatchSchema);
   assert(soloCall && soloCall.contentTypes.includes('document'), 'Visual scan should run solo with document block');
   assert(batchCall && !batchCall.contentTypes.includes('document'), 'Text batch should contain no document blocks');
   assert(store.abstracts.get('chk_2').abstractText.includes('Scanned C'), 'Solo scan abstract saved');
@@ -320,7 +320,7 @@ test('processMultiChunkAbstraction falls back cleanly to solo processing when ba
     escalationEnabled: false,
     blobLoader: async chunk => blobs.get(chunk.id),
     modelClient: async req => {
-      if (req.responseSchema) {
+      if (req.responseSchema?.type === 'array') {
         batchCount += 1;
         // Misaligned docIndex (shifted 2, 3 instead of 1, 2)
         return {
@@ -461,11 +461,11 @@ async function makeLeaseFixture({ visualCount = 2, textCount = 3, callMs = 120, 
   const calls = [];
   const modelClient = async req => {
     const prompt = JSON.stringify(req.messages);
-    const call = { schema: Boolean(req.responseSchema), prompt, includes: id => prompt.includes(`Digital ${id.replace('chk_', '')}`) };
+    const call = { schema: req.responseSchema?.type === 'array', prompt, includes: id => prompt.includes(`Digital ${id.replace('chk_', '')}`) };
     calls.push(call);
     await sleep(callMs);
     if (onCall) await onCall(calls.length, store, call);
-    if (req.responseSchema) {
+    if (req.responseSchema?.type === 'array') {
       const count = (prompt.match(/START DOCUMENT #/g) || []).length;
       return {
         text: batchReply ? batchReply(count) : JSON.stringify(Array.from({ length: count }, (_, i) => ({ docIndex: i + 1, abstract: `DOC TYPE: Deed\nGRANTOR: Batch ${i + 1}` }))),
@@ -860,7 +860,7 @@ async function makeBatchTextPdf(textLine) {
   const font = await doc.embedFont(StandardFonts.Helvetica);
   const page = doc.addPage([612, 792]);
   page.drawText(textLine, { x: 36, y: 740, size: 10, font });
-  page.drawText('Executed January 1, 2020 and recorded January 2, 2020 in Vol 1, Page 2, Section 1, Block C-9.', { x: 36, y: 720, size: 10, font });
+  page.drawText('Executed January 1, 2020 and recorded January 2, 2020 in Vol 1, Page 2, Section 1, Block C-9. Minerals 1/2 conveyed.', { x: 36, y: 720, size: 10, font });
   return Buffer.from(await doc.save({ useObjectStreams: false }));
 }
 
@@ -1279,7 +1279,7 @@ function leaseTier1(req, flaggedIdx) {
   return JSON.stringify(matches.map(m => {
     const docIndex = Number(m[1]);
     const idx = Number(m[2]);
-    const text = cleanBatchAbstract(`Owner ${idx}`);
+    const text = cleanBatchAbstract('Alice One');
     return {
       docIndex,
       abstract: flaggedIdx.has(idx) ? text.replace('RECORDING REF: Vol 1, Page 2', LEASE_FLAG) : text,
@@ -1732,8 +1732,8 @@ test('lease (#150 double-bill edge): persist-failed escalated chunk stays renewe
         return {
           text: JSON.stringify([
             { docIndex: 1, abstract: '' },
-            { docIndex: 2, abstract: cleanBatchAbstract('Owner 1').replace('RECORDING REF: Vol 1, Page 2', LEASE_FLAG) },
-            { docIndex: 3, abstract: cleanBatchAbstract('Owner 2') },
+            { docIndex: 2, abstract: cleanBatchAbstract('Alice One').replace('RECORDING REF: Vol 1, Page 2', LEASE_FLAG) },
+            { docIndex: 3, abstract: cleanBatchAbstract('Alice One') },
             { docIndex: 4, abstract: '' },
           ]),
           model: 'gemini-3.1-flash-lite',

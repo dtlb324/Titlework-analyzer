@@ -391,7 +391,7 @@ test('validateAbstractQuality and scoreAbstractAgainstText ground identity field
   const embeddedText = [
     'WARRANTY DEED',
     'Know all men by these presents that Ada Owner, grantor, for valuable consideration, grants to Bea Buyer, grantee,',
-    'all of the NW/4 of Section 12, Block C-9, Ward County, Texas.',
+    'all of the NW/4 of Section 12, Block C-9, Ward County, Texas, conveying an undivided 1/2 interest in the minerals.',
     'Witness my hand this 7th day of April, A.D. 1923.',
     'Recorded April 10, 1923 in Book 42, Page 118, Deed Records.',
   ].join('\n');
@@ -406,7 +406,8 @@ test('validateAbstractQuality and scoreAbstractAgainstText ground identity field
     { documentText: embeddedText },
   );
   assert.equal(oneMismatch.textMatch.percent, 80);
-  assert.equal(oneMismatch.valid, true, '4/5 = 80% should pass default 65% grounding threshold');
+  assert.equal(oneMismatch.valid, false, 'Single mismatched identity field must be flagged on full extracted text');
+  assert(oneMismatch.reasons.includes('identity_field_mismatch:DATE RECORDED'), JSON.stringify(oneMismatch.reasons));
 
   const hallucinated = validateAbstractQuality(
     CLEAN_BILATERAL_DEED
@@ -782,4 +783,73 @@ test('pathological whitespace and unclosed parentheses stay fast', () => {
     const elapsed = performance.now() - started;
     assert(elapsed < 500, `${value.slice(0, 24).replace(/\s+/g, ' ')}... took ${Math.round(elapsed)} ms`);
   }
+});
+
+test('validateAbstractQuality flags a single mismatched identity field on full extracted text', () => {
+  const hallucinatedGrantor = validateAbstractQuality(abstractOf({ GRANTOR: 'Zebra Land Corp' }), { documentText: DEED_TEXT });
+  assert.equal(hallucinatedGrantor.valid, false);
+  assert(hallucinatedGrantor.reasons.includes('identity_field_mismatch:GRANTOR'), JSON.stringify(hallucinatedGrantor.reasons));
+
+  const wrongRef = validateAbstractQuality(abstractOf({ 'RECORDING REF': 'Vol. 999, Page 1' }), { documentText: DEED_TEXT });
+  assert.equal(wrongRef.valid, false);
+  assert(wrongRef.reasons.includes('identity_field_mismatch:RECORDING REF'), JSON.stringify(wrongRef.reasons));
+
+  const wrongSurname = validateAbstractQuality(abstractOf({ GRANTOR: 'John A. Smith and Mary B. Jones' }), { documentText: DEED_TEXT });
+  assert.equal(wrongSurname.valid, false);
+  assert(wrongSurname.reasons.includes('identity_field_mismatch:GRANTOR'), JSON.stringify(wrongSurname.reasons));
+});
+
+test('validateAbstractQuality keeps partial text coverage (hybrid PDFs) conservative', () => {
+  const partialStampMissing = validateAbstractQuality(
+    abstractOf({ 'RECORDING REF': 'Vol. 412, Page 233', 'DATE RECORDED': 'March 10, 1952' }),
+    {
+      documentText: DEED_TEXT.replace('Filed for record March 10, 1952 and recorded in Vol. 412, Page 233, Deed Records.', ''),
+      textCoverage: 'partial',
+    },
+  );
+  assert.equal(partialStampMissing.valid, true, `Hybrid stamped field absent from text layer must not false-positive: ${JSON.stringify(partialStampMissing.reasons)}`);
+
+  const partialMostlyWrong = validateAbstractQuality(
+    abstractOf({ GRANTOR: 'Zebra Land Corp', GRANTEE: 'Omega Trust', 'RECORDING REF': 'Vol. 999, Page 1' }),
+    { documentText: DEED_TEXT, textCoverage: 'partial' },
+  );
+  assert.equal(partialMostlyWrong.valid, false);
+  assert(partialMostlyWrong.reasons.includes('low_text_match'), JSON.stringify(partialMostlyWrong.reasons));
+});
+
+test('validateAbstractQuality grounds numeric fractions in FRACTION CONVEYED and RESERVATIONS on full text', () => {
+  const textWithHalf = DEED_TEXT.replace('together with all oil, gas and minerals.', 'conveying an undivided 1/2 mineral interest and reserving 1/16 of all royalty.');
+  assert.equal(validateAbstractQuality(abstractOf({ 'FRACTION CONVEYED': 'an undivided 1/2 mineral interest', RESERVATIONS: 'reserving 1/16 of all royalty' }), { documentText: textWithHalf }).valid, true);
+
+  const textWithWords = DEED_TEXT.replace('together with all oil, gas and minerals.', 'conveying an undivided one-half mineral interest and reserving an undivided one-sixteenth royalty.');
+  assert.equal(validateAbstractQuality(abstractOf({ 'FRACTION CONVEYED': '1/2 mineral interest', RESERVATIONS: '1/16 royalty' }), { documentText: textWithWords }).valid, true);
+
+  const wrongFraction = validateAbstractQuality(abstractOf({ 'FRACTION CONVEYED': 'an undivided 1/4 mineral interest' }), { documentText: textWithHalf });
+  assert.equal(wrongFraction.valid, false);
+  assert(wrongFraction.reasons.includes('fraction_mismatch'), JSON.stringify(wrongFraction.reasons));
+
+  const wrongReservation = validateAbstractQuality(abstractOf({ 'FRACTION CONVEYED': '1/2 mineral interest', RESERVATIONS: 'reserving 1/64 of all royalty' }), { documentText: textWithHalf });
+  assert.equal(wrongReservation.valid, false);
+  assert(wrongReservation.reasons.includes('reservation_fraction_mismatch'), JSON.stringify(wrongReservation.reasons));
+
+  const partialFraction = validateAbstractQuality(abstractOf({ 'FRACTION CONVEYED': '1/4 mineral interest' }), { documentText: textWithHalf, textCoverage: 'partial' });
+  assert(!partialFraction.reasons.includes('fraction_mismatch'), 'Partial text coverage must not flag fraction_mismatch');
+});
+
+test('validateAbstractQuality grounds legal description identifiers on full text', () => {
+  const texasText = [
+    'MINERAL DEED',
+    'JOHN A. SMITH and wife, MARY B. SMITH convey to ROBERT L. JONES',
+    'Section 12, Block C-9, Abstract No. 405, Ward County, Texas.',
+    'Witness our hands March 3, 1952. Filed March 10, 1952, Vol. 412, Page 233.',
+  ].join('\n');
+  assert.equal(validateAbstractQuality(abstractOf({ 'LEGAL DESC': 'Sec. 12, Blk. C-9, A-405, Ward County, TX' }), { documentText: texasText }).valid, true);
+
+  const wrongSection = validateAbstractQuality(abstractOf({ 'LEGAL DESC': 'Sec. 21, Blk. C-9, A-405, Ward County, TX' }), { documentText: texasText });
+  assert.equal(wrongSection.valid, false);
+  assert(wrongSection.reasons.includes('legal_desc_mismatch'), JSON.stringify(wrongSection.reasons));
+
+  const wrongAbstract = validateAbstractQuality(abstractOf({ 'LEGAL DESC': 'Sec. 12, Blk. C-9, Abstract 450, Ward County, TX' }), { documentText: texasText });
+  assert.equal(wrongAbstract.valid, false);
+  assert(wrongAbstract.reasons.includes('legal_desc_mismatch'), JSON.stringify(wrongAbstract.reasons));
 });

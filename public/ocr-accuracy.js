@@ -417,6 +417,16 @@ function dateMatchesDocumentText(rawDate, haystack, documentText) {
     const ymd = new RegExp(`(?<!\\d)${date.year}[/-]0?${date.month}[/-]0?${date.day}(?!\\d)`);
     if (mdy.test(documentText) || ymd.test(documentText)) return true;
   }
+  if (!parsed.some(date => date.month != null && date.day != null)) {
+    const monthYear = parsed.find(date => date.month != null && date.day == null);
+    if (monthYear) {
+      const monthName = FULL_MONTH_NAMES[monthYear.month];
+      if (monthName && containsField(haystack, `${monthName} ${monthYear.year}`)) return true;
+    } else {
+      const approxYear = String(rawDate || '').trim().match(/^(?:ca\.?|circa|about|approx\.?|approximately|~)?\s*((?:1[7-9]|20|21)\d{2})\b(?:\s*\([^()]{0,120}\))?\s*\.?$/i);
+      if (approxYear && containsField(haystack, approxYear[1])) return true;
+    }
+  }
   return false;
 }
 
@@ -515,14 +525,74 @@ function allPartiesPresent(raw, haystack) {
   });
 }
 
-export function scoreAbstractAgainstText(documentText, fields) {
+const STAMP_IDENTITY_FIELDS = new Set(['RECORDING REF', 'DATE RECORDED']);
+const FRACTION_WORD_PATTERNS = new Map([
+  ['1/2', /(?:\bone[\s-]+half\b|\b50(?:\.0+)?%|\b0\.5\b)/i],
+  ['1/4', /(?:\bone[\s-]+(?:fourth|quarter)\b|\b25(?:\.0+)?%|\b0\.25\b)/i],
+  ['3/4', /(?:\bthree[\s-]+(?:fourths?|quarters?)\b|\b75(?:\.0+)?%|\b0\.75\b)/i],
+  ['1/8', /(?:\bone[\s-]+eighth\b|\b12\.5%|\b0\.125\b)/i],
+  ['3/8', /(?:\bthree[\s-]+eighths?\b|\b37\.5%|\b0\.375\b)/i],
+  ['5/8', /(?:\bfive[\s-]+eighths?\b|\b62\.5%|\b0\.625\b)/i],
+  ['7/8', /(?:\bseven[\s-]+eighths?\b|\b87\.5%|\b0\.875\b)/i],
+  ['1/16', /(?:\bone[\s-]+sixteenth\b|\b6\.25%|\b0\.0625\b)/i],
+  ['3/16', /(?:\bthree[\s-]+sixteenths?\b|\b18\.75%|\b0\.1875\b)/i],
+  ['1/32', /(?:\bone[\s-]+thirty[\s-]+second\b|\b3\.125%|\b0\.03125\b)/i],
+  ['1/64', /(?:\bone[\s-]+sixty[\s-]+fourth\b|\b1\.5625%|\b0\.015625\b)/i],
+  ['1/128', /\bone[\s-]+one[\s-]+hundred[\s-]+twenty[\s-]+eighth\b/i],
+]);
+
+function extractNumericFractions(value) {
+  const text = String(value || '');
+  const found = new Set();
+  for (const match of text.matchAll(/(?<!\d\/)(?<!\d)(\d{1,4})\s*\/\s*(\d{1,4})(?!\s*\/\d)(?!\d)/g)) {
+    found.add(`${match[1]}/${match[2]}`);
+  }
+  return [...found];
+}
+
+function fractionMatchesDocumentText(fraction, rawDocumentText) {
+  const [num, den] = fraction.split('/');
+  const numericPattern = new RegExp(`(?<!\\d\\/)(?<!\\d)${num}\\s*\\/\\s*${den}(?!\\s*\\/\\d)(?!\\d)`);
+  if (numericPattern.test(rawDocumentText)) return true;
+  const wordPattern = FRACTION_WORD_PATTERNS.get(fraction);
+  return Boolean(wordPattern && wordPattern.test(rawDocumentText));
+}
+
+function extractLegalIdentifiers(value) {
+  const text = String(value || '');
+  const ids = [];
+  const patterns = [
+    /\b(?:section|sec\.?)\s+(\d+[a-z]?)\b/gi,
+    /\b(?:block|blk\.?)\s+([a-z0-9]+(?:-[a-z0-9]+)?)\b/gi,
+    /\b(?:abstract|abst\.?)\s*(?:no\.?\s*)?(\d+)\b/gi,
+    /\ba-(\d+)\b/gi,
+    /\b(?:township|twp\.?)\s+(\d+)\b/gi,
+    /\b(?:range|rng\.?)\s+(\d+)\b/gi,
+  ];
+  for (const pattern of patterns) {
+    for (const match of text.matchAll(pattern)) {
+      ids.push(match[1].toLowerCase());
+    }
+  }
+  return [...new Set(ids)];
+}
+
+function legalIdentifiersGrounded(legalDesc, haystack) {
+  const ids = extractLegalIdentifiers(legalDesc);
+  if (!ids.length) return true;
+  return ids.every(id => containsField(haystack, normalizeForMatch(id)));
+}
+
+function analyzeAbstractAgainstText(documentText, fields) {
   if (typeof documentText !== 'string' || !documentText.trim()) {
-    return { status: 'none', reason: 'no-document-text' };
+    return { status: 'none', reason: 'no-document-text', unmatchedIdentityFields: [], unmatchedNonStampFields: [] };
   }
   const haystack = normalizeForMatch(documentText);
   let refHaystack = null;
   let matched = 0;
   let scored = 0;
+  const unmatchedIdentityFields = [];
+  const unmatchedNonStampFields = [];
 
   for (const name of IDENTITY_FIELDS) {
     const raw = fields?.[name];
@@ -530,35 +600,60 @@ export function scoreAbstractAgainstText(documentText, fields) {
     if (isGroundingAbstention(raw, name)) continue;
 
     scored += 1;
+    let isMatch = false;
     const needle = normalizeForMatch(raw);
     if (needle && containsField(haystack, needle)) {
-      matched += 1;
-      continue;
-    }
-
-    if (name === 'DATE EXECUTED' || name === 'DATE RECORDED') {
-      if (dateMatchesDocumentText(raw, haystack, documentText)) {
-        matched += 1;
-      }
-      continue;
-    }
-
-    if (name === 'GRANTOR' || name === 'GRANTEE') {
-      if (allPartiesPresent(raw, haystack)) matched += 1;
-      continue;
-    }
-
-    if (name === 'RECORDING REF') {
+      isMatch = true;
+    } else if (name === 'DATE EXECUTED' || name === 'DATE RECORDED') {
+      isMatch = dateMatchesDocumentText(raw, haystack, documentText);
+    } else if (name === 'GRANTOR' || name === 'GRANTEE') {
+      isMatch = allPartiesPresent(raw, haystack);
+    } else if (name === 'RECORDING REF') {
       if (refHaystack === null) refHaystack = normalizeRecordingRef(documentText);
       const refNeedle = normalizeRecordingRef(raw);
       if (refNeedle && containsField(refHaystack, refNeedle)) {
-        matched += 1;
+        isMatch = true;
+      } else {
+        const refParts = raw
+          .split(/;\s*|,\s*(?=(?:book|vol|volume|inst|instrument|doc|document|case|file|reception)\b)/i)
+          .map(part => part.trim())
+          .filter(Boolean);
+        if (refParts.length >= 2) {
+          isMatch = refParts.every(part => {
+            const normalizedPart = normalizeRecordingRef(part);
+            return Boolean(normalizedPart && containsField(refHaystack, normalizedPart));
+          });
+        }
       }
+    }
+
+    if (isMatch) {
+      matched += 1;
+    } else {
+      unmatchedIdentityFields.push(name);
+      if (!STAMP_IDENTITY_FIELDS.has(name)) unmatchedNonStampFields.push(name);
     }
   }
 
-  if (scored === 0) return { status: 'none', reason: 'no-fields' };
-  return { status: 'scored', matched, scored, percent: Math.floor(100 * matched / scored) };
+  if (scored === 0) {
+    return { status: 'none', reason: 'no-fields', unmatchedIdentityFields, unmatchedNonStampFields };
+  }
+  return {
+    status: 'scored',
+    matched,
+    scored,
+    percent: Math.floor(100 * matched / scored),
+    unmatchedIdentityFields,
+    unmatchedNonStampFields,
+  };
+}
+
+export function scoreAbstractAgainstText(documentText, fields) {
+  const analysis = analyzeAbstractAgainstText(documentText, fields);
+  if (analysis.status !== 'scored') {
+    return { status: analysis.status, reason: analysis.reason };
+  }
+  return { status: 'scored', matched: analysis.matched, scored: analysis.scored, percent: analysis.percent };
 }
 
 export function isFieldAbstained(value, field) {
@@ -603,7 +698,8 @@ export function hasKeyIllegibleMarker(text) {
 }
 
 export function validateAbstractQuality(text, options = {}) {
-  const { documentText = null, minTextMatchPercent = 65 } = options || {};
+  const { documentText = null, minTextMatchPercent = 65, textCoverage = 'full' } = options || {};
+  const isPartialText = textCoverage === 'partial';
   const fields = parseAbstractFields(text);
   const reasons = [];
   const docType = String(fields['DOC TYPE'] || '').trim();
@@ -658,9 +754,45 @@ export function validateAbstractQuality(text, options = {}) {
 
   let textMatch = null;
   if (typeof documentText === 'string' && documentText.trim()) {
-    textMatch = scoreAbstractAgainstText(documentText, fields);
-    if (textMatch.status === 'scored' && textMatch.scored >= 2 && textMatch.percent < minTextMatchPercent) {
-      reasons.push('low_text_match');
+    const analysis = analyzeAbstractAgainstText(documentText, fields);
+    textMatch = analysis.status === 'scored'
+      ? { status: 'scored', matched: analysis.matched, scored: analysis.scored, percent: analysis.percent }
+      : { status: analysis.status, reason: analysis.reason };
+    if (isPartialText) {
+      // Hybrid PDFs omit scanned/stamped pages from extractedText, so missing recording stamp fields alone are expected.
+      if (
+        analysis.status === 'scored'
+        && (analysis.unmatchedNonStampFields.length >= 2 || analysis.unmatchedIdentityFields.length >= 3)
+      ) {
+        reasons.push('low_text_match');
+      }
+    } else {
+      if (analysis.status === 'scored' && analysis.scored >= 2 && analysis.percent < minTextMatchPercent) {
+        reasons.push('low_text_match');
+      }
+      for (const field of analysis.unmatchedIdentityFields) {
+        reasons.push(`identity_field_mismatch:${field}`);
+      }
+      const fractionConveyed = fields['FRACTION CONVEYED'];
+      if (typeof fractionConveyed === 'string' && fractionConveyed.trim() && !isGroundingAbstention(fractionConveyed, 'FRACTION CONVEYED')) {
+        const fractions = extractNumericFractions(fractionConveyed);
+        if (fractions.length && !fractions.every(fraction => fractionMatchesDocumentText(fraction, documentText))) {
+          reasons.push('fraction_mismatch');
+        }
+      }
+      const reservations = fields['RESERVATIONS'];
+      if (typeof reservations === 'string' && reservations.trim() && !isGroundingAbstention(reservations, 'RESERVATIONS')) {
+        const resFractions = extractNumericFractions(reservations);
+        if (resFractions.length && !resFractions.every(fraction => fractionMatchesDocumentText(fraction, documentText))) {
+          reasons.push('reservation_fraction_mismatch');
+        }
+      }
+      const legalDesc = fields['LEGAL DESC'];
+      if (typeof legalDesc === 'string' && legalDesc.trim() && !isGroundingAbstention(legalDesc, 'LEGAL DESC')) {
+        if (!legalIdentifiersGrounded(legalDesc, normalizeForMatch(documentText))) {
+          reasons.push('legal_desc_mismatch');
+        }
+      }
     }
   }
 
