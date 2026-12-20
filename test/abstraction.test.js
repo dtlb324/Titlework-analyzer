@@ -5,6 +5,7 @@ import {
   assertSafeBlobUrl,
   buildAbstractMessagesForChunk,
   buildAbstractMessagesForChunks,
+  buildEscalationQualityContext,
   computePdfSplitRanges,
   resolveChunkDelivery,
   estimateAbstractPayloadBytes,
@@ -822,7 +823,7 @@ test('Phase 4: worker claims pending chunks under a lease', async () => {
     const doc = await PDFDocument.create();
     const font = await doc.embedFont(StandardFonts.Helvetica);
     const page = doc.addPage([612, 792]);
-    page.drawText(`STATE OF TEXAS\nCOUNTY OF REEVES\nWARRANTY DEED\nDOCUMENT: ${label}\nGRANTOR: John Smith\nGRANTEE: Mary Jones\nExecuted January 1, 2020\nRecorded January 2, 2020, Vol 1, Page 2\nSection 1, Block C-9\n`.repeat(3), { x: 72, y: 700, size: 11, font, lineHeight: 14, maxWidth: 460 });
+    page.drawText(`STATE OF TEXAS\nCOUNTY OF REEVES\nWARRANTY DEED\nDOCUMENT: ${label}\nGRANTOR: John Smith\nGRANTEE: Mary Jones\nExecuted January 1, 2020\nRecorded January 2, 2020, Vol 1, Page 2\nSection 1, Block C-9. Minerals 1/2 conveyed.\n`.repeat(3), { x: 72, y: 700, size: 11, font, lineHeight: 14, maxWidth: 460 });
     return Buffer.from(await doc.save());
   }
   const pdfA = await makeTextPdf('A');
@@ -2754,6 +2755,183 @@ test('processChunkAbstraction sets MEDIA_RESOLUTION_HIGH on direct Gemini visual
     else process.env.MODEL_PROVIDER = prevProvider;
     if (prevEscalation === undefined) delete process.env.ABSTRACTION_ESCALATION_ENABLED;
     else process.env.ABSTRACTION_ESCALATION_ENABLED = prevEscalation;
+  }
+});
+
+test('Bundle B: hybrid PDFs pass partial-coverage extractedText to quality validation and escalation', () => {
+  const ctxHybrid = buildEscalationQualityContext(
+    { id: 'chk_h', mediaType: 'application/pdf', originalFilename: 'hybrid.pdf' },
+    { mode: 'hybrid', extractedText: 'John Smith conveys to Mary Jones. Executed March 3, 1952.' },
+  );
+  assert(ctxHybrid.isCsv === false, 'Hybrid PDF must not be marked CSV');
+  assert(ctxHybrid.documentText && ctxHybrid.documentText.includes('John Smith'), 'Hybrid PDF must expose extractedText');
+  assert(ctxHybrid.textCoverage === 'partial', `Expected textCoverage=partial for hybrid PDF, got ${ctxHybrid.textCoverage}`);
+
+  const ctxText = buildEscalationQualityContext(
+    { id: 'chk_t', mediaType: 'application/pdf', originalFilename: 'text.pdf' },
+    { mode: 'text', extractedText: 'Full extracted deed text' },
+  );
+  assert(ctxText.textCoverage === 'full', `Expected textCoverage=full for text PDF, got ${ctxText.textCoverage}`);
+
+  const stampMissingEval = evaluateAbstractEscalation(
+    cleanAbstract('Hybrid clean.')
+      .replace('GRANTOR: John Smith', 'GRANTOR: John Smith')
+      .replace('RECORDING REF: Vol 1, Page 2', 'RECORDING REF: Vol 412, Page 233')
+      .replace('DATE RECORDED: January 2, 2020', 'DATE RECORDED: January 5, 2020'),
+    { inputTokens: 100, outputTokens: 50 },
+    2000,
+    {
+      isCsv: false,
+      documentText: 'WARRANTY DEED\nGrantor: John Smith conveys to Grantee: Mary Jones.\nExecuted January 1, 2020.\nSection 1, Block C-9, Ward County, Texas.',
+      textCoverage: 'partial',
+    },
+  );
+  assert(stampMissingEval.shouldEscalate === false, `Hybrid stamp absent from digital text must not escalate: ${JSON.stringify(stampMissingEval.reasons)}`);
+
+  const hallucinatedHybridEval = evaluateAbstractEscalation(
+    cleanAbstract('Hybrid hallucinated.')
+      .replace('GRANTOR: John Smith', 'GRANTOR: Zebra Corp')
+      .replace('GRANTEE: Mary Jones', 'GRANTEE: Omega Trust'),
+    { inputTokens: 100, outputTokens: 50 },
+    2000,
+    {
+      isCsv: false,
+      documentText: 'WARRANTY DEED\nGrantor: John Smith conveys to Grantee: Mary Jones.\nExecuted January 1, 2020.',
+      textCoverage: 'partial',
+    },
+  );
+  assert(hallucinatedHybridEval.shouldEscalate === true && hallucinatedHybridEval.reasons.includes('low_text_match'), `Hybrid hallucination across non-stamp fields must escalate: ${JSON.stringify(hallucinatedHybridEval.reasons)}`);
+});
+
+test('Bundle B: solo Gemini non-CSV abstraction sends SOLO_ABSTRACT_RESPONSE_SCHEMA, formats JSON to canonical text, and keeps escalation enabled', async () => {
+  const { PDFDocument } = await import('pdf-lib');
+  const visualDoc = await PDFDocument.create();
+  visualDoc.addPage([612, 792]);
+  const visualPdfBytes = Buffer.from(await visualDoc.save());
+  const store = createMemoryPhase3Store([makeChunk({ id: 'chk_solo_schema', sizeBytes: visualPdfBytes.byteLength })]);
+  const prevEsc = process.env.ABSTRACTION_ESCALATION_ENABLED;
+  process.env.ABSTRACTION_ESCALATION_ENABLED = 'true';
+  const requests = [];
+  try {
+    const result = await processChunkAbstraction(store.chunks.get('chk_solo_schema'), {
+      store,
+      workerId: 'wkr_solo_schema',
+      blobLoader: async () => ({ bytes: visualPdfBytes, mediaType: 'application/pdf' }),
+      modelClient: async req => {
+        requests.push(req);
+        if (req.escalation) {
+          return { text: cleanAbstract('Escalated verified.'), model: 'claude-sonnet-5-5', usage: { input_tokens: 40, output_tokens: 30 } };
+        }
+        return {
+          text: JSON.stringify({
+            docType: 'Warranty Deed',
+            dateExecuted: 'January 1, 2020',
+            dateRecorded: 'January 2, 2020',
+            recordingRef: 'ILLEGIBLE - VERIFY MANUALLY',
+            grantor: 'John Smith',
+            grantee: 'Mary Jones',
+            legalDesc: 'Section 1, Block C-9, Ward County, Texas',
+            surface: 'yes',
+            minerals: 'yes - 1/2',
+            royaltyNpri: 'no',
+            term: 'perpetual',
+            afterAcquiredTitle: 'no',
+            fractionConveyed: '1/2',
+            reservations: 'none stated',
+            warranty: 'full',
+            acknowledgment: 'yes',
+            issues: 'stamp smeared',
+            confidence: 'Medium - recording ref illegible.',
+          }),
+          model: 'gemini-3.1-flash-lite',
+          usage: { input_tokens: 30, output_tokens: 40 },
+        };
+      },
+    });
+    assert(result.status === 'completed', `Expected completed, got ${result.status}`);
+    assert(requests.length === 2, `Solo schema must NOT disable escalation; expected 2 calls, got ${requests.length}`);
+    assert(requests[0].responseSchema?.type === 'object', `Expected object responseSchema on solo Gemini call, got ${JSON.stringify(requests[0].responseSchema)}`);
+    assert(requests[0].responseSchema.required.includes('grantor') && requests[0].responseSchema.required.includes('fractionConveyed'), 'Solo schema must require template fields');
+    assert(!('responseSchema' in requests[1]), 'Claude escalation must not receive responseSchema');
+    assert(store.abstracts.get('chk_solo_schema').modelUsed === 'claude-sonnet-5-5', 'Expected escalated result saved');
+  } finally {
+    if (prevEsc === undefined) delete process.env.ABSTRACTION_ESCALATION_ENABLED;
+    else process.env.ABSTRACTION_ESCALATION_ENABLED = prevEsc;
+  }
+
+  // Also check clean solo JSON formats cleanly to canonical 18-line abstract without escalating.
+  const store2 = createMemoryPhase3Store([makeChunk({ id: 'chk_solo_fmt', sizeBytes: visualPdfBytes.byteLength })]);
+  await processChunkAbstraction(store2.chunks.get('chk_solo_fmt'), {
+    store: store2,
+    workerId: 'wkr_solo_fmt',
+    escalationEnabled: false,
+    blobLoader: async () => ({ bytes: visualPdfBytes, mediaType: 'application/pdf' }),
+    modelClient: async () => ({
+      text: JSON.stringify({
+        docType: 'Mineral Deed',
+        dateExecuted: 'March 3, 1952',
+        dateRecorded: 'March 10, 1952',
+        recordingRef: 'Vol. 412, Page 233',
+        grantor: 'John A. Smith',
+        grantee: 'Robert L. Jones',
+        legalDesc: 'Section 12, Block C-9, Ward County, Texas',
+        surface: 'no',
+        minerals: 'yes - 1/2',
+        royaltyNpri: 'no',
+        term: 'perpetual',
+        afterAcquiredTitle: 'no',
+        fractionConveyed: 'an undivided 1/2 mineral interest',
+        reservations: 'none stated',
+        warranty: 'full',
+        acknowledgment: 'yes',
+        issues: 'none noted',
+        confidence: 'High.',
+      }),
+      model: 'gemini-3.1-flash-lite',
+      usage: { input_tokens: 20, output_tokens: 30 },
+    }),
+  });
+  const savedFmt = store2.abstracts.get('chk_solo_fmt').abstractText;
+  assert(savedFmt.includes('DOC TYPE: Mineral Deed'), `Expected formatted DOC TYPE, got ${savedFmt}`);
+  assert(savedFmt.includes('ROYALTY/NPRI: no'), 'Expected ROYALTY/NPRI label');
+  assert(savedFmt.includes('AFTER-ACQUIRED TITLE: no'), 'Expected AFTER-ACQUIRED TITLE label');
+  assert(savedFmt.includes('FRACTION CONVEYED: an undivided 1/2 mineral interest'), 'Expected FRACTION CONVEYED label');
+
+  // CSV solo chunks must NOT attach SOLO_ABSTRACT_RESPONSE_SCHEMA.
+  const csvStore = createMemoryPhase3Store([makeChunk({ id: 'chk_csv_no_schema', mediaType: 'text/csv', originalFilename: 'owners.csv', sizeBytes: 40 })]);
+  const csvReqs = [];
+  await processChunkAbstraction(csvStore.chunks.get('chk_csv_no_schema'), {
+    store: csvStore,
+    workerId: 'wkr_csv',
+    escalationEnabled: false,
+    blobLoader: async () => ({ bytes: Buffer.from('owner,interest\nAlice,1/2\n'), mediaType: 'text/csv' }),
+    modelClient: async req => {
+      csvReqs.push(req);
+      return { text: 'Alice owns 1/2 interest.', model: 'gemini-3.1-flash-lite', usage: { input_tokens: 10, output_tokens: 10 } };
+    },
+  });
+  assert(!('responseSchema' in csvReqs[0]), 'CSV solo chunk must omit SOLO_ABSTRACT_RESPONSE_SCHEMA');
+
+  // OpenRouter-routed solo Gemini chunks must NOT attach SOLO_ABSTRACT_RESPONSE_SCHEMA.
+  const prevProvider = process.env.MODEL_PROVIDER;
+  process.env.MODEL_PROVIDER = 'openrouter';
+  try {
+    const orStore = createMemoryPhase3Store([makeChunk({ id: 'chk_or_no_schema', sizeBytes: visualPdfBytes.byteLength })]);
+    const orReqs = [];
+    await processChunkAbstraction(orStore.chunks.get('chk_or_no_schema'), {
+      store: orStore,
+      workerId: 'wkr_or',
+      escalationEnabled: false,
+      blobLoader: async () => ({ bytes: visualPdfBytes, mediaType: 'application/pdf' }),
+      modelClient: async req => {
+        orReqs.push(req);
+        return { text: cleanAbstract('OpenRouter plain.'), model: 'gemini-3.1-flash-lite', usage: { input_tokens: 10, output_tokens: 10 } };
+      },
+    });
+    assert(!('responseSchema' in orReqs[0]), 'OpenRouter-routed solo Gemini chunk must omit SOLO_ABSTRACT_RESPONSE_SCHEMA');
+  } finally {
+    if (prevProvider === undefined) delete process.env.MODEL_PROVIDER;
+    else process.env.MODEL_PROVIDER = prevProvider;
   }
 });
 
