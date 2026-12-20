@@ -987,7 +987,11 @@ export async function runModelAbstraction({
   options = {},
 }) {
   const modelClient = getModelClient(options);
-  const schemaForModel = responseSchema && isGeminiModel(model) ? responseSchema : null;
+  const schemaForModel = responseSchema
+    && isGeminiModel(model)
+    && !(responseSchema === SOLO_ABSTRACT_RESPONSE_SCHEMA && shouldUseOpenRouter(model))
+    ? responseSchema
+    : null;
   const hasVisualMedia = messagesHaveVisualMedia(messages);
   const mediaResolutionForModel = isGeminiModel(model) && !shouldUseOpenRouter(model) && hasVisualMedia
     ? resolveGeminiMediaResolution(mediaResolution)
@@ -1538,7 +1542,7 @@ export async function processChunkAbstraction(chunk, options = {}) {
       payloadBytes,
       escalationModel: options.escalationModel ?? resolveEscalationModel(),
       escalationMaxTokens: options.escalationMaxTokens ?? resolveEscalationMaxTokens(),
-      responseSchema: !isCsvChunk(processingChunk) && isGeminiModel(model) ? SOLO_ABSTRACT_RESPONSE_SCHEMA : null,
+      responseSchema: !isCsvChunk(processingChunk) && isGeminiModel(model) && !shouldUseOpenRouter(model) ? SOLO_ABSTRACT_RESPONSE_SCHEMA : null,
       chunk: processingChunk,
       rawPayloadBytes: payload.bytes,
       sequenceIndex,

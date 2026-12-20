@@ -273,7 +273,7 @@ test('BUG-07: an error after the paid batch call never re-fires the Sonnet escal
       escalations += 1;
       return { text: cleanBatchAbstract('Bob Two'), model: 'claude-sonnet-5-5', usage: {} };
     }
-    if (request.responseSchema) {
+    if (request.responseSchema?.type === 'array') {
       failClaim = true; // the next claim, in the post-batch fallback, hits a transient database error
       return {
         text: JSON.stringify([{ docIndex: 1, abstract: cleanBatchAbstract('Alice One') }, { docIndex: 2, abstract: flagged }]),

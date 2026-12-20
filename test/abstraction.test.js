@@ -2911,6 +2911,28 @@ test('Bundle B: solo Gemini non-CSV abstraction sends SOLO_ABSTRACT_RESPONSE_SCH
     },
   });
   assert(!('responseSchema' in csvReqs[0]), 'CSV solo chunk must omit SOLO_ABSTRACT_RESPONSE_SCHEMA');
+
+  // OpenRouter-routed solo Gemini chunks must NOT attach SOLO_ABSTRACT_RESPONSE_SCHEMA.
+  const prevProvider = process.env.MODEL_PROVIDER;
+  process.env.MODEL_PROVIDER = 'openrouter';
+  try {
+    const orStore = createMemoryPhase3Store([makeChunk({ id: 'chk_or_no_schema', sizeBytes: visualPdfBytes.byteLength })]);
+    const orReqs = [];
+    await processChunkAbstraction(orStore.chunks.get('chk_or_no_schema'), {
+      store: orStore,
+      workerId: 'wkr_or',
+      escalationEnabled: false,
+      blobLoader: async () => ({ bytes: visualPdfBytes, mediaType: 'application/pdf' }),
+      modelClient: async req => {
+        orReqs.push(req);
+        return { text: cleanAbstract('OpenRouter plain.'), model: 'gemini-3.1-flash-lite', usage: { input_tokens: 10, output_tokens: 10 } };
+      },
+    });
+    assert(!('responseSchema' in orReqs[0]), 'OpenRouter-routed solo Gemini chunk must omit SOLO_ABSTRACT_RESPONSE_SCHEMA');
+  } finally {
+    if (prevProvider === undefined) delete process.env.MODEL_PROVIDER;
+    else process.env.MODEL_PROVIDER = prevProvider;
+  }
 });
 
 for (const { name, fn } of tests) {

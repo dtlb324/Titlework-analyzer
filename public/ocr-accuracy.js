@@ -421,7 +421,15 @@ function dateMatchesDocumentText(rawDate, haystack, documentText) {
     const monthYear = parsed.find(date => date.month != null && date.day == null);
     if (monthYear) {
       const monthName = FULL_MONTH_NAMES[monthYear.month];
-      if (monthName && containsField(haystack, `${monthName} ${monthYear.year}`)) return true;
+      if (
+        monthName
+        && (
+          containsField(haystack, `${monthName} ${monthYear.year}`)
+          || new RegExp(`(?<!${WORD})${monthName}\\s+_+\\s+${monthYear.year}(?!${WORD})`, 'u').test(haystack)
+        )
+      ) {
+        return true;
+      }
     } else {
       const approxYear = String(rawDate || '').trim().match(/^(?:ca\.?|circa|about|approx\.?|approximately|~)?\s*((?:1[7-9]|20|21)\d{2})\b(?:\s*\([^()]{0,120}\))?\s*\.?$/i);
       if (approxYear && containsField(haystack, approxYear[1])) return true;
@@ -527,60 +535,106 @@ function allPartiesPresent(raw, haystack) {
 
 const STAMP_IDENTITY_FIELDS = new Set(['RECORDING REF', 'DATE RECORDED']);
 const FRACTION_WORD_PATTERNS = new Map([
-  ['1/2', /(?:\bone[\s-]+half\b|\b50(?:\.0+)?%|\b0\.5\b)/i],
-  ['1/4', /(?:\bone[\s-]+(?:fourth|quarter)\b|\b25(?:\.0+)?%|\b0\.25\b)/i],
-  ['3/4', /(?:\bthree[\s-]+(?:fourths?|quarters?)\b|\b75(?:\.0+)?%|\b0\.75\b)/i],
-  ['1/8', /(?:\bone[\s-]+eighth\b|\b12\.5%|\b0\.125\b)/i],
-  ['3/8', /(?:\bthree[\s-]+eighths?\b|\b37\.5%|\b0\.375\b)/i],
-  ['5/8', /(?:\bfive[\s-]+eighths?\b|\b62\.5%|\b0\.625\b)/i],
-  ['7/8', /(?:\bseven[\s-]+eighths?\b|\b87\.5%|\b0\.875\b)/i],
-  ['1/16', /(?:\bone[\s-]+sixteenth\b|\b6\.25%|\b0\.0625\b)/i],
-  ['3/16', /(?:\bthree[\s-]+sixteenths?\b|\b18\.75%|\b0\.1875\b)/i],
-  ['1/32', /(?:\bone[\s-]+thirty[\s-]+second\b|\b3\.125%|\b0\.03125\b)/i],
-  ['1/64', /(?:\bone[\s-]+sixty[\s-]+fourth\b|\b1\.5625%|\b0\.015625\b)/i],
-  ['1/128', /\bone[\s-]+one[\s-]+hundred[\s-]+twenty[\s-]+eighth\b/i],
+  ['1/2', /(?:\bone[\s-]+half\b|½|\b50(?:\.0+)?\s*%|(?<!\d)0?\.50*(?!\d|\s*%))/i],
+  ['1/4', /(?:\bone[\s-]+(?:fourth|quarter)\b|¼|\b25(?:\.0+)?\s*%|(?<!\d)0?\.250*(?!\d|\s*%))/i],
+  ['3/4', /(?:\bthree[\s-]+(?:fourths?|quarters?)\b|¾|\b75(?:\.0+)?\s*%|(?<!\d)0?\.750*(?!\d|\s*%))/i],
+  ['1/3', /(?:\bone[\s-]+third\b|⅓|\b33\.3+\s*%|(?<!\d)0?\.333+(?!\d|\s*%))/i],
+  ['2/3', /(?:\btwo[\s-]+thirds?\b|⅔|\b66\.(?:6+7?|7)\s*%|(?<!\d)0?\.(?:666+7?|667)(?!\d|\s*%))/i],
+  ['1/5', /(?:\bone[\s-]+fifth\b|\b20(?:\.0+)?\s*%|(?<!\d)0?\.20*(?!\d|\s*%))/i],
+  ['1/6', /(?:\bone[\s-]+sixth\b|\b16\.(?:6+7?|7)\s*%|(?<!\d)0?\.(?:166+7?|167)(?!\d|\s*%))/i],
+  ['1/8', /(?:\bone[\s-]+eighth\b|⅛|\b12\.50*\s*%|(?<!\d)0?\.1250*(?!\d|\s*%))/i],
+  ['3/8', /(?:\bthree[\s-]+eighths?\b|⅜|\b37\.50*\s*%|(?<!\d)0?\.3750*(?!\d|\s*%))/i],
+  ['5/8', /(?:\bfive[\s-]+eighths?\b|⅝|\b62\.50*\s*%|(?<!\d)0?\.6250*(?!\d|\s*%))/i],
+  ['7/8', /(?:\bseven[\s-]+eighths?\b|⅞|\b87\.50*\s*%|(?<!\d)0?\.8750*(?!\d|\s*%))/i],
+  ['1/10', /(?:\bone[\s-]+tenth\b|\b10(?:\.0+)?\s*%|(?<!\d)0?\.10*(?!\d|\s*%))/i],
+  ['1/12', /(?:\bone[\s-]+twelfth\b)/i],
+  ['1/16', /(?:\bone[\s-]+sixteenth\b|\b6\.250*\s*%|(?<!\d)0?\.06250*(?!\d|\s*%))/i],
+  ['3/16', /(?:\bthree[\s-]+sixteenths?\b|\b18\.750*\s*%|(?<!\d)0?\.18750*(?!\d|\s*%))/i],
+  ['5/16', /(?:\bfive[\s-]+sixteenths?\b|\b31\.250*\s*%|(?<!\d)0?\.31250*(?!\d|\s*%))/i],
+  ['7/16', /(?:\bseven[\s-]+sixteenths?\b|\b43\.750*\s*%|(?<!\d)0?\.43750*(?!\d|\s*%))/i],
+  ['1/24', /(?:\bone[\s-]+twenty[\s-]+fourth\b)/i],
+  ['1/32', /(?:\bone[\s-]+thirty[\s-]+second\b|\b3\.1250*\s*%|(?<!\d)0?\.031250*(?!\d|\s*%))/i],
+  ['3/32', /(?:\bthree[\s-]+thirty[\s-]+seconds?\b|\b9\.3750*\s*%|(?<!\d)0?\.093750*(?!\d|\s*%))/i],
+  ['1/64', /(?:\bone[\s-]+sixty[\s-]+fourth\b|\b1\.56250*\s*%|(?<!\d)0?\.0156250*(?!\d|\s*%))/i],
+  ['1/128', /(?:\b(?:one[\s-]+)?one[\s-]+hundred[\s-]+(?:and[\s-]+)?twenty[\s-]+eighth\b|(?<!\d)0?\.78125\d*\s*%|(?<!\d)0?\.0078125\d*(?!\d|\s*%))/i],
 ]);
 
 function extractNumericFractions(value) {
   const text = String(value || '');
   const found = new Set();
-  for (const match of text.matchAll(/(?<!\d\/)(?<!\d)(\d{1,4})\s*\/\s*(\d{1,4})(?!\s*\/\d)(?!\d)/g)) {
-    found.add(`${match[1]}/${match[2]}`);
+  for (const match of text.matchAll(/(?<!\d\s*\/\s*)(?<!\d)(\d{1,4})\s*\/\s*(\d{1,4})(?!\s*\/\s*\d)(?!\d)/g)) {
+    const fraction = `${match[1]}/${match[2]}`;
+    if (
+      (fraction === '1/2' || fraction === '1/4')
+      && /\b(?:n|s|e|w|ne|nw|se|sw|n\.e|n\.w|s\.e|s\.w)\.?\s+$/i.test(text.slice(0, match.index))
+    ) {
+      continue;
+    }
+    found.add(fraction);
   }
   return [...found];
 }
 
 function fractionMatchesDocumentText(fraction, rawDocumentText) {
   const [num, den] = fraction.split('/');
-  const numericPattern = new RegExp(`(?<!\\d\\/)(?<!\\d)${num}\\s*\\/\\s*${den}(?!\\s*\\/\\d)(?!\\d)`);
+  const numericPattern = new RegExp(`(?<!\\d\\s*\\/\\s*)(?<!\\d)${num}\\s*\\/\\s*${den}(?!\\s*\\/\\s*\\d)(?!\\d)`);
   if (numericPattern.test(rawDocumentText)) return true;
   const wordPattern = FRACTION_WORD_PATTERNS.get(fraction);
   return Boolean(wordPattern && wordPattern.test(rawDocumentText));
 }
 
+const BLOCK_ID_STOPWORDS = new Set([
+  'no', 'number', 'of', 'in', 'on', 'at', 'to', 'by', 'as', 'is', 'the', 'and',
+  'or', 'not', 'for', 'from', 'with', 'per', 'map', 'plat', 'line', 'corner',
+  'tract', 'survey', 'section', 'sec',
+]);
+const NON_ABSTRACT_A_PREFIX = /\b(?:block|blk\.?|lot|tract|unit|parcel|survey|well|lease|exhibit|schedule|part|section|sec\.?)\s*(?:no\.?\s*|#\s*)?$/i;
+
 function extractLegalIdentifiers(value) {
   const text = String(value || '');
   const ids = [];
-  const patterns = [
-    /\b(?:section|sec\.?)\s+(\d+[a-z]?)\b/gi,
-    /\b(?:block|blk\.?)\s+([a-z0-9]+(?:-[a-z0-9]+)?)\b/gi,
-    /\b(?:abstract|abst\.?)\s*(?:no\.?\s*)?(\d+)\b/gi,
-    /\ba-(\d+)\b/gi,
-    /\b(?:township|twp\.?)\s+(\d+)\b/gi,
-    /\b(?:range|rng\.?)\s+(\d+)\b/gi,
-  ];
-  for (const pattern of patterns) {
-    for (const match of text.matchAll(pattern)) {
-      ids.push(match[1].toLowerCase());
-    }
+  const seen = new Set();
+  const push = (kind, rawVal) => {
+    const val = rawVal.toLowerCase();
+    const key = `${kind}:${val}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    ids.push({ kind, value: val });
+  };
+  for (const match of text.matchAll(/\b(?:section|sec\.?)\s*(?:no\.?\s*|#\s*)?(\d+[a-z]?)\b/gi)) {
+    push('section', match[1]);
   }
-  return [...new Set(ids)];
+  for (const match of text.matchAll(/\b(?:block|blk\.?)\s*(?:no\.?\s*|#\s*)?([a-z0-9]+(?:-[a-z0-9]+)?)\b/gi)) {
+    if (BLOCK_ID_STOPWORDS.has(match[1].toLowerCase())) continue;
+    push('block', match[1]);
+  }
+  for (const match of text.matchAll(/\b(?:abstract|abst\.?)\s*(?:no\.?\s*|#\s*)?(\d+)\b/gi)) {
+    push('abstract', match[1]);
+  }
+  for (const match of text.matchAll(/\ba-(\d+)\b/gi)) {
+    if (NON_ABSTRACT_A_PREFIX.test(text.slice(0, match.index))) continue;
+    push('abstract', match[1]);
+  }
+  for (const match of text.matchAll(/\b(?:township|twp\.?)\s*(?:no\.?\s*|#\s*)?(\d+)(?:\s*[ns]\b)?/gi)) {
+    push('township', match[1]);
+  }
+  for (const match of text.matchAll(/\b(?:range|rng\.?)\s*(?:no\.?\s*|#\s*)?(\d+)(?:\s*[ew]\b)?/gi)) {
+    push('range', match[1]);
+  }
+  return ids;
 }
 
 function legalIdentifiersGrounded(legalDesc, haystack) {
   const ids = extractLegalIdentifiers(legalDesc);
   if (!ids.length) return true;
-  return ids.every(id => containsField(haystack, normalizeForMatch(id)));
+  return ids.every(({ kind, value }) => {
+    const normalized = normalizeForMatch(value);
+    if (containsField(haystack, normalized)) return true;
+    if (kind === 'abstract') return containsField(haystack, `a-${normalized}`);
+    if (kind === 'township') return new RegExp(`(?<!${WORD})t-?${normalized}-?[ns](?!${WORD})`, 'u').test(haystack);
+    if (kind === 'range') return new RegExp(`(?<!${WORD})r-?${normalized}-?[ew](?!${WORD})`, 'u').test(haystack);
+    return false;
+  });
 }
 
 function analyzeAbstractAgainstText(documentText, fields) {
@@ -615,7 +669,7 @@ function analyzeAbstractAgainstText(documentText, fields) {
         isMatch = true;
       } else {
         const refParts = raw
-          .split(/;\s*|,\s*(?=(?:book|vol|volume|inst|instrument|doc|document|case|file|reception)\b)/i)
+          .split(/;\s*|,\s*(?=(?:book|bk|vol|volume|inst|instr|instrument|doc|document|case|file|reception|clerk)\b)/i)
           .map(part => part.trim())
           .filter(Boolean);
         if (refParts.length >= 2) {

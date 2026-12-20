@@ -853,3 +853,84 @@ test('validateAbstractQuality grounds legal description identifiers on full text
   assert.equal(wrongAbstract.valid, false);
   assert(wrongAbstract.reasons.includes('legal_desc_mismatch'), JSON.stringify(wrongAbstract.reasons));
 });
+
+test('validateAbstractQuality handles A-405, Block A-12, Block No., stopwords, and T/R legal forms', () => {
+  const shortAbstractText = [
+    'MINERAL DEED',
+    'JOHN A. SMITH and wife, MARY B. SMITH convey to ROBERT L. JONES',
+    'Section 12, Block C-9, A-405, Ward County, Texas.',
+    'Witness our hands March 3, 1952. Filed March 10, 1952, Vol. 412, Page 233.',
+  ].join('\n');
+  assert.equal(validateAbstractQuality(abstractOf({ 'LEGAL DESC': 'Sec. 12, Blk. C-9, A-405, Ward County, TX' }), { documentText: shortAbstractText }).valid, true);
+  assert.equal(validateAbstractQuality(abstractOf({ 'LEGAL DESC': 'Sec. 12, Blk. C-9, Abstract 405, Ward County, TX' }), { documentText: shortAbstractText }).valid, true);
+  const wrongShortAbstract = validateAbstractQuality(abstractOf({ 'LEGAL DESC': 'Sec. 12, Blk. C-9, A-450, Ward County, TX' }), { documentText: shortAbstractText });
+  assert.equal(wrongShortAbstract.valid, false);
+  assert(wrongShortAbstract.reasons.includes('legal_desc_mismatch'), JSON.stringify(wrongShortAbstract.reasons));
+
+  const blockA12Text = shortAbstractText.replace('Section 12, Block C-9, A-405', 'Section 12, Block A-12');
+  assert.equal(validateAbstractQuality(abstractOf({ 'LEGAL DESC': 'Sec. 12, Block A-12, Ward County, TX' }), { documentText: blockA12Text }).valid, true);
+
+  const blockNoText = shortAbstractText.replace('Block C-9', 'Block No. 4');
+  assert.equal(validateAbstractQuality(abstractOf({ 'LEGAL DESC': 'Sec. 12, Block C-9, Ward County, TX' }), { documentText: shortAbstractText.replace('Block C-9', 'Block C-9') }).valid, true);
+  assert.equal(validateAbstractQuality(abstractOf({ 'LEGAL DESC': 'Sec. 12, Block No. C-9, Ward County, TX' }), { documentText: shortAbstractText }).valid, true);
+  const wrongBlockNo = validateAbstractQuality(abstractOf({ 'LEGAL DESC': 'Sec. 12, Block No. 7, Ward County, TX' }), { documentText: blockNoText });
+  assert.equal(wrongBlockNo.valid, false);
+  assert(wrongBlockNo.reasons.includes('legal_desc_mismatch'), JSON.stringify(wrongBlockNo.reasons));
+
+  const blockOfLandText = shortAbstractText.replace('Section 12, Block C-9, A-405', 'A certain tract of land');
+  assert.equal(validateAbstractQuality(abstractOf({ 'LEGAL DESC': 'Block of land in Ward County, TX' }), { documentText: blockOfLandText }).valid, true);
+
+  for (const tr of ['T4N, R3W', 'T-4-N, R-3-W']) {
+    const trText = shortAbstractText.replace('Section 12, Block C-9, A-405', `Section 12, ${tr}`);
+    assert.equal(validateAbstractQuality(abstractOf({ 'LEGAL DESC': 'Sec. 12, Township 4N, Range 3W' }), { documentText: trText }).valid, true, tr);
+    const wrongTwp = validateAbstractQuality(abstractOf({ 'LEGAL DESC': 'Sec. 12, Township 5N, Range 3W' }), { documentText: trText });
+    assert(wrongTwp.reasons.includes('legal_desc_mismatch'), `${tr}: ${JSON.stringify(wrongTwp.reasons)}`);
+    const wrongRng = validateAbstractQuality(abstractOf({ 'LEGAL DESC': 'Sec. 12, Township 4N, Range 8W' }), { documentText: trText });
+    assert(wrongRng.reasons.includes('legal_desc_mismatch'), `${tr}: ${JSON.stringify(wrongRng.reasons)}`);
+  }
+});
+
+test('validateAbstractQuality handles decimal/percent/unicode/word/aliquot fractions, blank-day dates, and Bk./Instr. refs', () => {
+  const deedWith = clause => DEED_TEXT.replace('together with all oil, gas and minerals.', clause);
+  const okFraction = (frac, clause) => assert.equal(
+    validateAbstractQuality(abstractOf({ 'FRACTION CONVEYED': frac }), { documentText: deedWith(clause) }).valid,
+    true,
+    `${frac} vs "${clause}"`,
+  );
+  okFraction('1/2 mineral interest', 'conveying a 0.50 mineral interest.');
+  okFraction('1/2 mineral interest', 'conveying a .50 mineral interest.');
+  okFraction('1/8 mineral interest', 'conveying a 0.125000 mineral interest.');
+  okFraction('1/16 mineral interest', 'conveying a .0625 mineral interest.');
+  okFraction('1/8 mineral interest', 'conveying a 12.50% mineral interest.');
+  okFraction('1/2 mineral interest', 'conveying an undivided ½ mineral interest.');
+  okFraction('1/4 mineral interest', 'conveying an undivided ¼ mineral interest.');
+  okFraction('1/3 mineral interest', 'conveying an undivided one-third mineral interest.');
+  okFraction('1/128 royalty', 'conveying a one-hundred-twenty-eighth royalty.');
+
+  const aliquotOk = validateAbstractQuality(
+    abstractOf({ 'FRACTION CONVEYED': '1/2 mineral interest', RESERVATIONS: 'reserving the N 1/2 and NW 1/4 of Section 12' }),
+    { documentText: deedWith('conveying 1/2 mineral interest, reserving the North Half and Northwest Quarter of Section 12.') },
+  );
+  assert.equal(aliquotOk.valid, true, JSON.stringify(aliquotOk.reasons));
+
+  const percentNotDecimal = validateAbstractQuality(
+    abstractOf({ 'FRACTION CONVEYED': '1/2 mineral interest' }),
+    { documentText: deedWith('conveying a 0.5% mineral interest.') },
+  );
+  assert(percentNotDecimal.reasons.includes('fraction_mismatch'), JSON.stringify(percentNotDecimal.reasons));
+
+  const wrongFraction = validateAbstractQuality(
+    abstractOf({ 'FRACTION CONVEYED': '1/3 mineral interest' }),
+    { documentText: deedWith('conveying an undivided 1/4 mineral interest.') },
+  );
+  assert(wrongFraction.reasons.includes('fraction_mismatch'), JSON.stringify(wrongFraction.reasons));
+
+  const blankDayText = DEED_TEXT.replace('March 3, 1952', 'March ___, 1952');
+  const blankDayOk = validateAbstractQuality(abstractOf({ 'DATE EXECUTED': 'March 1952 (day blank)' }), { documentText: blankDayText });
+  assert.equal(blankDayOk.valid, true, JSON.stringify(blankDayOk.reasons));
+
+  const multiRefText = DEED_TEXT.replace('Vol. 412, Page 233', 'Instr. 98765 and Bk. 412, Page 233');
+  const multiRefOk = validateAbstractQuality(abstractOf({ 'RECORDING REF': 'Bk. 412, Page 233, Instr. 98765' }), { documentText: multiRefText });
+  assert.equal(multiRefOk.valid, true, JSON.stringify(multiRefOk.reasons));
+});
+
