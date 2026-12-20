@@ -339,7 +339,8 @@ test('release workflows and image context encode immutable Cloud Run deployment 
   assert(releaseWorkflow.includes('SYNTHESIS_PARTIAL_MAX_TOKENS=5000'), 'Expected raised 5000-token partial synthesis output cap on API deploy');
   assert(!releaseWorkflow.includes('SYNTHESIS_MAX_TOKENS=5000'), 'Old 5000-token synthesis cap must not remain');
   assert(!releaseWorkflow.includes('SYNTHESIS_PARTIAL_MAX_TOKENS=4000'), 'Old 4000-token partial synthesis cap must not remain');
-  assert(releaseWorkflow.includes('ABSTRACTION_ESCALATION_ENABLED=false'), 'Expected Phase 0 abstraction escalation off on API deploy');
+  assert(releaseWorkflow.includes('ABSTRACTION_ESCALATION_ENABLED=true'), 'Expected abstraction escalation on for flagged abstracts');
+  assert(!releaseWorkflow.includes('ABSTRACTION_ESCALATION_ENABLED=false'), 'Abstraction escalation must not be switched off on deploy');
   const workerDeploySection = releaseWorkflow.slice(
     releaseWorkflow.indexOf('Deploy worker from immutable image'),
     releaseWorkflow.indexOf('Deploy API from immutable image'),
@@ -359,7 +360,7 @@ test('release workflows and image context encode immutable Cloud Run deployment 
     'SYNTHESIS_PARTIAL_MAX_TOKENS=5000',
     'SYNTHESIS_CHUNK_SIZE=50',
     'BULK_SYNTHESIS_CHUNK_SIZE=50',
-    'ABSTRACTION_ESCALATION_ENABLED=false',
+    'ABSTRACTION_ESCALATION_ENABLED=true',
   ]) {
     assert(workerDeploySection.includes(sharedEnvVar), `Expected worker deploy to set ${sharedEnvVar}`);
     assert(apiDeploySection.includes(sharedEnvVar), `Expected API deploy to set ${sharedEnvVar}`);
