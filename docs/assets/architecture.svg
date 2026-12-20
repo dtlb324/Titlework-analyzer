@@ -114,7 +114,7 @@
     <!-- Gemini -->
     <rect x="753" y="84" width="223" height="122" rx="12" class="card"/>
     <rect x="753" y="84" width="223" height="3" rx="1.5" fill="url(#goldBar)"/>
-    <text x="769" y="113" class="sans card-title">Gemini 3.1 Flash-Lite</text>
+    <text x="769" y="113" class="sans card-title">Gemini Helium · low</text>
     <rect x="769" y="122" width="154" height="21" rx="5" class="badge-bg"/>
     <text x="777" y="136" class="mono badge-text">Abstraction &amp; Partials</text>
     <text x="769" y="162" class="sans body-text">Batched text PDFs, solo high-</text>

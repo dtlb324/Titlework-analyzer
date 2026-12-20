@@ -12,8 +12,10 @@ export function isGeminiModel(model) {
   return /^gemini-/i.test(String(model || '').trim());
 }
 
-// Gemini 3 takes minimal/low/medium/high. Gemini 4 has no minimal and no thinkingBudget (HTTP 400).
-// Carbon and Argon take low/medium/high; xhigh is Hydrogen only (https://aistudio.google.com/docs/thinking).
+// Helium uses a non-numbered model ID and accepts levels, never a token budget.
+export const HELIUM_ID = 'gemini-helium';
+export const HELIUM_DEFAULT_LEVEL = 'low';
+export const HELIUM_LEVELS = Object.freeze(['minimal', 'low', 'medium', 'high', 'xhigh']);
 const GEMINI_3_THINKING_LEVELS = new Set(['minimal', 'low', 'medium', 'high']);
 const GEMINI_4_THINKING_LEVELS = new Set(['low', 'medium', 'high']);
 const GEMINI_4_HYDROGEN_THINKING_LEVELS = new Set([...GEMINI_4_THINKING_LEVELS, 'xhigh']);
@@ -71,8 +73,12 @@ export function isGemini3SeriesModel(model) {
   return /^gemini-3/i.test(String(model || '').trim());
 }
 
+export function isGeminiHeliumModel(model) {
+  return String(model || '').trim().toLowerCase() === HELIUM_ID;
+}
+
 export function isGemini4SeriesModel(model) {
-  return /^gemini-4/i.test(String(model || '').trim());
+  return isGeminiHeliumModel(model) || /^gemini-4/i.test(String(model || '').trim());
 }
 
 export function isGemini4HydrogenModel(model) {
@@ -81,6 +87,10 @@ export function isGemini4HydrogenModel(model) {
 
 function normalizeThinkingLevel(model, raw) {
   const level = String(raw || '').trim().toLowerCase();
+  if (isGeminiHeliumModel(model)) {
+    if (!level) return HELIUM_DEFAULT_LEVEL;
+    return HELIUM_LEVELS.includes(level) ? level : null;
+  }
   const allowed = isGemini4HydrogenModel(model)
     ? GEMINI_4_HYDROGEN_THINKING_LEVELS
     : isGemini4SeriesModel(model) ? GEMINI_4_THINKING_LEVELS : GEMINI_3_THINKING_LEVELS;
@@ -191,8 +201,13 @@ export function buildGeminiGenerateContentBody({
   if (systemText.trim()) {
     body.systemInstruction = { parts: [{ text: systemText }] };
   }
-  const resolvedThinking = thinkingConfig
-    ?? resolveGeminiThinkingConfig(model, { thinkingBudget, thinkingLevel });
+  // Even a prebuilt legacy config must not leak a budget or select a higher provider default.
+  const resolvedThinking = isGeminiHeliumModel(model)
+    ? resolveGeminiThinkingConfig(model, {
+      thinkingLevel: thinkingConfig?.thinkingLevel ?? thinkingLevel,
+      includeThoughts: thinkingConfig?.includeThoughts,
+    }) ?? { thinkingLevel: HELIUM_DEFAULT_LEVEL }
+    : thinkingConfig ?? resolveGeminiThinkingConfig(model, { thinkingBudget, thinkingLevel });
   if (resolvedThinking && Object.keys(resolvedThinking).length) {
     body.generationConfig.thinkingConfig = resolvedThinking;
   } else if (!isGemini4SeriesModel(model) && supportsThinkingBudget(model) && explicitThinkingBudget(thinkingBudget) !== null) {
@@ -318,7 +333,7 @@ export async function invokeGeminiGenerateContent(request, options = {}) {
       usage: normalizeGeminiUsage(data.usageMetadata),
       stopReason: data?.candidates?.[0]?.finishReason || null,
       thoughtSummaries: thoughtSummaries.length ? thoughtSummaries : undefined,
-      thinkingConfig: thinkingConfig || undefined,
+      thinkingConfig: thinkingConfig || (isGeminiHeliumModel(model) ? body.generationConfig.thinkingConfig : undefined),
       raw: data,
     };
   } finally {

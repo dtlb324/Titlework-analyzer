@@ -2,7 +2,7 @@ import { ABSTRACTION_PROMPT, buildAbstractMessagesForChunk, getAbstractionConfig
 import { parseSetting } from './_lib/config-utils.js';
 import { enforceJobRateLimit, publicRequestId, requireJobPassword, setJobSecurityHeaders } from './_lib/auth.js';
 import { isProductionRuntime } from './_lib/runtime-info.js';
-import { geminiApiKeyError, invokeGeminiGenerateContent, resolveGeminiMediaResolution, resolveGeminiThinkingConfig } from './_lib/gemini-request.js';
+import { HELIUM_ID, HELIUM_DEFAULT_LEVEL, HELIUM_LEVELS, isGeminiHeliumModel, geminiApiKeyError, invokeGeminiGenerateContent, resolveGeminiMediaResolution, resolveGeminiThinkingConfig } from './_lib/gemini-request.js';
 import { invokeAnthropicModel, invokeAnthropicModelStream, isAnthropicModel, NON_STREAMING_MAX_TOKENS, sanitizeModelClientError } from './_lib/model-client.js';
 import { normalizeOpenRouterResponse, openRouterErrorText, postOpenRouterChat } from './_lib/openrouter-request.js';
 import { parseAbstractFields } from '../public/ocr-accuracy.js';
@@ -40,7 +40,11 @@ function usesOpenRouter() {
 
 // Exact-model exception from https://ai.google.dev/gemini-api/docs/generate-content/thinking.
 const HYDROGEN_ID = 'gemini-4-hydrogen';
-const GEMINI_EFFORTS = new Map([['gemini-3.1-flash-lite-image', ['minimal', 'high']], [HYDROGEN_ID, ['low', 'medium', 'high', 'xhigh']]]);
+const GEMINI_EFFORTS = new Map([
+  ['gemini-3.1-flash-lite-image', ['minimal', 'high']],
+  [HELIUM_ID, HELIUM_LEVELS],
+  [HYDROGEN_ID, ['low', 'medium', 'high', 'xhigh']],
+]);
 const GEMINI_NO_MINIMAL = /^gemini-3(?:[.-][78]-flash(?!-lite)|.*-pro(?:-|$))/i;
 const HAIKU_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
 
@@ -63,6 +67,7 @@ const OPENROUTER_MODELS = new Map([
   ['mistralai/mistral-small-2603', { label: 'Mistral Small 4', effortLevels: ['high', 'none'], effort: 'none', rates: { input: 0.15, output: 0.6 } }],
   ['mistralai/mistral-small-3.2-24b-instruct', { label: 'Mistral Small 3.2 24B', effortLevels: ['default'], effort: 'default', rates: { input: 0.1, output: 0.3 } }],
   ['anthropic/claude-haiku-5.5', { label: 'Claude Haiku 5.5', effortLevels: HAIKU_EFFORTS, effort: 'medium', costId: HAIKU_ID }],
+  [`google/${HELIUM_ID}`, { label: 'Gemini Helium', effortLevels: HELIUM_LEVELS, effort: HELIUM_DEFAULT_LEVEL, costId: HELIUM_ID }],
   ['google/gemini-4-hydrogen', { label: 'Gemini 4 Hydrogen', effortLevels: geminiEfforts(HYDROGEN_ID), effort: 'medium', costId: HYDROGEN_ID }],
 ]);
 const OPENROUTER_SLUG = /^[a-z0-9][a-z0-9._~-]*\/[a-z0-9][a-z0-9._:~-]*$/i;
@@ -99,8 +104,8 @@ function models() {
     });
   }
   const config = getAbstractionConfig();
-  if (!/^gemini-3[.-][a-z0-9.-]+$/i.test(config.model)) {
-    const error = new Error('OCR comparison requires a Gemini 3-series ABSTRACT_MODEL.');
+  if (!isGeminiHeliumModel(config.model) && !/^gemini-3[.-][a-z0-9.-]+$/i.test(config.model)) {
+    const error = new Error('OCR comparison requires gemini-helium or a Gemini 3-series ABSTRACT_MODEL.');
     error.statusCode = 503;
     throw error;
   }
@@ -229,7 +234,7 @@ function estimateCost(id, usage) {
   if (id === HAIKU_ID) return estimateHaikuCost(usage);
   const rates = id === 'gemini-3.1-flash-lite'
     ? { input: 0.25, output: 1.5 }
-    : id === HYDROGEN_ID
+    : id === HYDROGEN_ID || isGeminiHeliumModel(id)
       ? { input: 1.5, output: 7.5 }
       : id === 'gemini-3.8-flash'
         ? (new Date().toISOString() < '2027-01-01' ? { input: 0.75, output: 3.75 } : { input: 1.5, output: 7.5 })

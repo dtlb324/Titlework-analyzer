@@ -1788,19 +1788,19 @@ test('getSynthesisConfig uses Sonnet for final merge model', () => {
   assert(config.model === 'claude-sonnet-5-5', `Expected Sonnet 5.5 final model, got ${config.model}`);
 });
 
-test('resolvePartialSynthesisModel uses Gemini Flash for segment work', () => {
+test('resolvePartialSynthesisModel uses Gemini Helium for segment work', () => {
   const previous = process.env.SYNTHESIS_PARTIAL_MODEL;
   process.env.SYNTHESIS_PARTIAL_MODEL = 'claude-haiku-4-5';
-  assert(resolvePartialSynthesisModel() === 'gemini-3.1-flash-lite', 'Haiku partial override must fall back to Gemini Flash Lite');
+  assert(resolvePartialSynthesisModel() === 'gemini-helium', 'Haiku partial override must fall back to Gemini Helium');
   process.env.SYNTHESIS_PARTIAL_MODEL = 'claude-sonnet-5';
-  assert(resolvePartialSynthesisModel() === 'gemini-3.1-flash-lite', 'Sonnet partial override must fall back to Gemini Flash Lite');
+  assert(resolvePartialSynthesisModel() === 'gemini-helium', 'Sonnet partial override must fall back to Gemini Helium');
   if (previous) process.env.SYNTHESIS_PARTIAL_MODEL = previous;
   else delete process.env.SYNTHESIS_PARTIAL_MODEL;
 });
 
-test('getPartialSynthesisConfig defaults to Gemini Flash for segment work', () => {
+test('getPartialSynthesisConfig defaults to Gemini Helium for segment work', () => {
   const partial = getPartialSynthesisConfig();
-  assert(partial.model === 'gemini-3.1-flash-lite', `Expected Gemini Flash Lite partial model, got ${partial.model}`);
+  assert(partial.model === 'gemini-helium', `Expected Gemini Helium partial model, got ${partial.model}`);
   assert(partial.maxTokens === 5000, 'Partial synthesis should use the configured partial output cap');
 });
 

@@ -18,10 +18,10 @@ const MAX_RETRIES = 8;
 const MAX_PDF_CHUNK_RAW_BYTES = 7_500_000;
 const LONG_PDF_PAGE_THRESHOLD = 15;
 
-const ABSTRACT_MODEL = 'gemini-3.1-flash-lite';
+const ABSTRACT_MODEL = 'gemini-helium';
 const ABSTRACT_ESCALATION_MODEL = 'claude-sonnet-5-5';
 const SYNTHESIS_MODEL = 'claude-sonnet-5-5';
-const SYNTHESIS_PARTIAL_MODEL = 'gemini-3.1-flash-lite';
+const SYNTHESIS_PARTIAL_MODEL = 'gemini-helium';
 const ABSTRACT_MAX_TOKENS = 2000;
 const SYNTHESIS_PARTIAL_MAX_TOKENS = 5000;
 const ABSTRACT_ESCALATION_MAX_TOKENS = 4096;

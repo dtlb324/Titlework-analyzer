@@ -50,14 +50,14 @@ Titlework Analyzer is built with **Node.js 26 ESM and zero web framework** (`nod
 ### End-to-end job pipeline
 
 1. **Direct-to-GCS upload:** The browser creates a job record in Neon, requests a signed `PUT` URL (signing `Content-Type` and `Content-Length`), and uploads each file directly to GCS. Up to 400 files are accepted per job (`PDF`, `CSV`, `JPEG`, `PNG`, `GIF`, `WEBP`). Intake warns when a PDF has 15+ pages and may bundle multiple instruments.
-2. **Document abstraction (`gemini-3.1-flash-lite`):**
+2. **Document abstraction (`gemini-helium`, low effort):**
    - Workers claim chunks with an atomic, lease-guarded `UPDATE ... RETURNING` query and renew leases before each paid model call. If no worker is running, leaving the browser tab open lets the API run bounded batches (`WORKFLOW_KICK_ON_START`, on by default).
    - **Text vs. visual routing:** Clean text-extracted PDFs and CSVs can be packed into multi-document batches (default up to 6 docs, keyed by document index). Scanned, stamped, image-backed, or large PDFs and images run solo with Gemini `MEDIA_RESOLUTION_HIGH`. Oversized visual PDFs upload through the Gemini Files API or split by page range with one-page overlap.
    - **Quality checks & escalation:** Deterministic quality checks (`validateAbstractQuality`) inspect abstracts for missing key fields or defects. When `ABSTRACTION_ESCALATION_ENABLED` is on, flagged chunks get a single visual re-read on `claude-sonnet-5-5`. If unreadable values remain marked `ILLEGIBLE - VERIFY MANUALLY`, the UI offers a **Re-read as high-DPI page images** action that renders pages locally in the browser (`public/pdf-raster.js` via `pdfjs-dist`).
    - If server-side abstraction is unavailable, the browser can fall back to client-driven batching (up to 24 small documents per call) and client-side PDF splitting.
-3. **Synthesis & follow-ups (`claude-sonnet-5-5` + `gemini-3.1-flash-lite`):**
+3. **Synthesis & follow-ups (`claude-sonnet-5-5` + `gemini-helium`):**
    - Small jobs synthesize in a single `claude-sonnet-5-5` pass.
-   - Large jobs split abstracts into parallel segments summarized by `gemini-3.1-flash-lite`, optionally compact large merge inputs, and merge into a final ownership opinion with `claude-sonnet-5-5` (optionally streamed to `GET /api/jobs/:id/synthesis/preview`).
+   - Large jobs split abstracts into parallel segments summarized by `gemini-helium` at low effort, optionally compact large merge inputs, and merge into a final ownership opinion with `claude-sonnet-5-5` (optionally streamed to `GET /api/jobs/:id/synthesis/preview`).
    - Follow-up questions run against `claude-sonnet-5-5` with conversation history stored in `followup_messages`.
 4. **Resumability & export:** Every job is bookmarkable at `#/job/<id>` (recent jobs at `#/jobs`). Users can cancel jobs, retry single or failed chunks, and export the final opinion to PDF in the browser with `jsPDF`.
 
@@ -372,12 +372,12 @@ Set runtime variables on both Cloud Run services unless a row says API only or w
 | Name | Default / behavior if unset |
 |---|---|
 | `SYNTHESIS_MODEL` | `claude-sonnet-5-5`. A Gemini ID or Haiku ID is ignored and replaced with the default. |
-| `SYNTHESIS_PARTIAL_MODEL` | `gemini-3.1-flash-lite`. Any ID not starting with `gemini-` is ignored (including Claude and Haiku). |
-| `ABSTRACT_MODEL` | `gemini-3.1-flash-lite`. A Haiku ID is replaced with the default. |
+| `SYNTHESIS_PARTIAL_MODEL` | `gemini-helium`. Accepts `gemini-` IDs and `google/gemini-` OpenRouter slugs; other IDs are ignored. |
+| `ABSTRACT_MODEL` | `gemini-helium`. A Haiku ID is replaced with the default. |
 | `ABSTRACT_ESCALATION_MODEL` | `claude-sonnet-5-5`. Used when a low-confidence or defective abstract is re-read. |
-| `GEMINI_THINKING_LEVEL` | Omitted. Accepts `minimal`, `low`, `medium`, `high` for `gemini-3` models, and `low`, `medium`, `high`, `xhigh` for `gemini-4` models. Other values are ignored. |
-| `GEMINI_THINKING_BUDGET` | `0` for Gemini models other than `gemini-3` / `gemini-4` (which use `GEMINI_THINKING_LEVEL`). |
-| `GEMINI_INCLUDE_THOUGHTS` | Off. `true` adds thought summaries only for `gemini-3` / `gemini-4` models with an accepted `GEMINI_THINKING_LEVEL`. |
+| `GEMINI_THINKING_LEVEL` | `low` for `gemini-helium` on Google and OpenRouter, omitted for other models by default. Helium accepts `minimal`, `low`, `medium`, `high`, `xhigh`. Gemini 3 supports up to `high` (model-dependent); numbered Gemini 4 IDs support `low`, `medium`, `high`, plus `xhigh` on Hydrogen. |
+| `GEMINI_THINKING_BUDGET` | Legacy token budget; not sent for Helium or numbered Gemini 4 models. |
+| `GEMINI_INCLUDE_THOUGHTS` | Off. On direct Google requests, `true` adds thought summaries for Helium and Gemini 3/4 models with an active thinking level. |
 
 ### Abstraction settings
 

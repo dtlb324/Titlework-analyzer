@@ -576,9 +576,9 @@ test('POST /api/jobs/:id/abstraction/start rejects jobs before uploads are ready
 test('resolveAbstractModel ignores removed Claude Haiku model ids', () => {
   const previous = process.env.ABSTRACT_MODEL;
   process.env.ABSTRACT_MODEL = 'claude-haiku-4-5';
-  assert(resolveAbstractModel() === 'gemini-3.1-flash-lite', 'Expected Haiku override to fall back to Gemini Flash Lite');
+  assert(resolveAbstractModel() === 'gemini-helium', 'Expected Haiku override to fall back to Gemini Helium');
   process.env.ABSTRACT_MODEL = 'claude-haiku-4-5-20251001';
-  assert(resolveAbstractModel() === 'gemini-3.1-flash-lite', 'Expected Haiku version suffix to fall back to Gemini Flash Lite');
+  assert(resolveAbstractModel() === 'gemini-helium', 'Expected Haiku version suffix to fall back to Gemini Helium');
   if (previous) process.env.ABSTRACT_MODEL = previous;
   else delete process.env.ABSTRACT_MODEL;
 });
@@ -625,8 +625,8 @@ test('browser abstraction fallback mirrors single-instrument prompt and token bu
   assert(!appJs.includes('INSTRUMENT 1 OF M'), 'Browser prompt should not ask for multi-instrument sub-sections');
   assert(!appJs.includes('multiple clearly identifiable recorded instruments'), 'Browser prompt should not ask for multi-instrument detection');
   assert(appJs.includes('const ABSTRACT_MAX_TOKENS = 2000'), 'Expected browser abstraction token default to match server default');
-  assert(appJs.includes("const ABSTRACT_MODEL = 'gemini-3.1-flash-lite'"), 'Expected browser fallback to use Gemini Flash Lite for abstraction');
-  assert(appJs.includes("const SYNTHESIS_PARTIAL_MODEL = 'gemini-3.1-flash-lite'"), 'Expected browser partial synthesis to use Gemini Flash Lite');
+  assert(appJs.includes("const ABSTRACT_MODEL = 'gemini-helium'"), 'Expected browser fallback to use Gemini Helium for abstraction');
+  assert(appJs.includes("const SYNTHESIS_PARTIAL_MODEL = 'gemini-helium'"), 'Expected browser partial synthesis to use Gemini Helium');
   assert(!appJs.includes('claude-haiku-4-5'), 'Browser abstraction must not reference Claude Haiku');
   assert(appJs.includes("const ABSTRACT_ESCALATION_MODEL = 'claude-sonnet-5-5'"), 'Expected browser fallback to define Sonnet 5.5 escalation model');
   assert(appJs.includes('callAbstractionWithEscalation'), 'Expected browser fallback to use abstraction escalation helper');
@@ -1502,10 +1502,10 @@ test('processChunkAbstraction escalates flagged abstracts to Sonnet and saves th
 
   const saved = store.abstracts.get('chk_flagged');
   assert(result.status === 'completed', `Expected completed escalation, got ${result.status}`);
-  assert(models.join(',') === 'gemini-3.1-flash-lite,claude-sonnet-5-5', `Expected Gemini Flash Lite then Sonnet 5.5, got ${models.join(',')}`);
+  assert(models.join(',') === 'gemini-helium,claude-sonnet-5-5', `Expected Gemini Helium then Sonnet 5.5, got ${models.join(',')}`);
   assert(saved.modelUsed === 'claude-sonnet-5-5', `Expected Sonnet 5.5 saved, got ${saved.modelUsed}`);
   assert(saved.abstractText.includes('Sonnet verified'), 'Expected escalated abstract text saved');
-  assert(saved.inputTokens === 30 && saved.outputTokens === 45, 'Expected token usage summed across Gemini Flash Lite and Sonnet calls');
+  assert(saved.inputTokens === 30 && saved.outputTokens === 45, 'Expected token usage summed across Gemini Helium and Sonnet calls');
 });
 
 test('processChunkAbstraction stops before the escalation call when its lease was taken, and marks nothing', async () => {
@@ -1616,7 +1616,7 @@ test('processChunkAbstraction keeps clean Gemini abstracts on the cheap path', a
   });
 
   const saved = store.abstracts.get('chk_clean');
-  assert(models.join(',') === 'gemini-3.1-flash-lite', `Expected only Gemini Flash Lite, got ${models.join(',')}`);
+  assert(models.join(',') === 'gemini-helium', `Expected only Gemini Helium, got ${models.join(',')}`);
   assert(saved.modelUsed === 'gemini-2.5-flash', `Expected Gemini Flash saved, got ${saved.modelUsed}`);
 });
 
@@ -1642,7 +1642,7 @@ test('processChunkAbstraction fails a max_tokens abstract instead of saving it a
   assert(result.failure.errorType === 'output_truncated', `Expected output_truncated, got ${result.failure.errorType}`);
   assert(!store.abstracts.has('chk_truncated'), 'A truncated abstract must not be saved');
   assert(store.chunks.get('chk_truncated').abstractionStatus === 'failed', 'Chunk must be failed, not completed');
-  assert(models.join(',') === 'gemini-3.1-flash-lite,claude-sonnet-5-5', `Expected one escalation attempt, got ${models.join(',')}`);
+  assert(models.join(',') === 'gemini-helium,claude-sonnet-5-5', `Expected one escalation attempt, got ${models.join(',')}`);
 });
 
 test('processChunkAbstraction fails a truncated abstract when the escalation call errors', async () => {
@@ -2686,7 +2686,7 @@ test('processChunkAbstraction sets MEDIA_RESOLUTION_HIGH on direct Gemini visual
         blobLoader: async () => ({ bytes, mediaType: chunk.mediaType }),
         modelClient: async req => {
           requests.push(req);
-          if (extraOptions.escalate && req.model === 'gemini-3.1-flash-lite') {
+          if (extraOptions.escalate && req.model === 'gemini-helium') {
             return { text: 'DOC TYPE: Deed\nISSUES: ILLEGIBLE - VERIFY MANUALLY\nCONFIDENCE: low', model: req.model, usage: {} };
           }
           return { text: 'DOC TYPE: Deed\nGRANTOR: John Doe\nCONFIDENCE: clear', model: req.model, usage: {} };

@@ -23,7 +23,7 @@ in `README.md` — follow it; this file is a pointer, not a copy.
   No migration files — bump `CURRENT_SCHEMA_VERSION` whenever DDL changes.
   GCS signed URLs live in `api/_lib/storage.js`; the browser uploads straight to
   the bucket.
-- AI: `gemini-3.1-flash-lite` abstracts each chunk (`api/_lib/abstraction.js`)
+- AI: `gemini-helium` (low effort) abstracts each chunk (`api/_lib/abstraction.js`)
   and writes partial synthesis on large jobs. `claude-sonnet-5-5` writes the
   final opinion, answers follow-ups, and re-reads low-confidence abstracts
   (`api/_lib/synthesis.js`, `ABSTRACT_ESCALATION_MODEL`).

@@ -5,7 +5,8 @@ import { buildOpenRouterRequestBody, invokeOpenRouterModel } from '../api/_lib/o
 
 const PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aM1kAAAAASUVORK5CYII=';
 const upload = { filename: 'deed.png', pages: [{ mediaType: 'image/png', data: PNG }] };
-const LAB_ENV = { APP_PASSWORD: 'ocr-test-password', OCR_COMPARE_ENABLED: 'true', OCR_COMPARE_PROVIDER: 'openrouter', OPENROUTER_API_KEY: 'synthetic-openrouter-key', NODE_ENV: 'test' };
+// Keep the explicit legacy baseline in compatibility tests; the default is tested separately below.
+const LAB_ENV = { ABSTRACT_MODEL: 'gemini-3.1-flash-lite', APP_PASSWORD: 'ocr-test-password', OCR_COMPARE_ENABLED: 'true', OCR_COMPARE_PROVIDER: 'openrouter', OPENROUTER_API_KEY: 'synthetic-openrouter-key', NODE_ENV: 'test' };
 const UNSET = ['GEMINI_API_KEY', 'GOOGLE_API_KEY', 'ANTHROPIC_API_KEY', 'MODEL_PROVIDER', 'GEMINI_THINKING_LEVEL', 'GEMINI_THINKING_BUDGET', 'GEMINI_INCLUDE_THOUGHTS', 'ABSTRACT_MODEL', 'OCR_COMPARE_MAX_TOKENS', 'K_SERVICE'];
 
 // Runs fn with a fresh environment and a stub fetch; nothing here can reach a real provider.
@@ -48,6 +49,28 @@ function recordingFetch(calls, answers = ANSWERS) {
     return answers[body.model]();
   };
 }
+
+test('Helium uses low in app requests, the default lab and explicit OpenRouter columns', async () => {
+  const slug = 'google/gemini-helium';
+  for (const override of [undefined, `${slug},google/gemini-4-hydrogen,anthropic/claude-haiku-5.5`]) {
+    const calls = [];
+    const answers = { ...ANSWERS, [slug]: () => completion(slug, { prompt_tokens: 1000, completion_tokens: 700, completion_tokens_details: { reasoning_tokens: 200 } }) };
+    await withLab({ ABSTRACT_MODEL: undefined, OCR_COMPARE_OPENROUTER_MODELS: override }, recordingFetch(calls, answers), async () => {
+      for (const model of ['gemini-helium', slug, 'Gemini-Helium', 'GOOGLE/GEMINI-HELIUM']) {
+        const body = buildOpenRouterRequestBody({ model, messages: [] });
+        assert.equal(body.model.toLowerCase(), slug);
+        assert.deepEqual(body.reasoning, { effort: 'low' });
+        assert.deepEqual(buildOpenRouterRequestBody({ model, messages: [], reasoningEffort: 'medium' }).reasoning, { effort: 'medium' });
+      }
+      const res = await call('POST', upload);
+      assert.equal(res.code, 200);
+      assert.equal(calls.length, 3);
+      assert.deepEqual(calls.find(c => c.body.model === slug).body.reasoning, { effort: 'low' });
+      assert.equal(res.body.models[0].effort, 'low');
+      assert.equal(res.body.models[0].costUsd, (1000 * 1.5 + 700 * 7.5) / 1_000_000);
+    });
+  }
+});
 
 test('OCR_COMPARE_PROVIDER=openrouter sends all three columns to OpenRouter with the right slugs and reasoning efforts', async () => {
   const runs = [

@@ -269,20 +269,20 @@ test('processMultiChunkAbstraction isolates visual PDFs into solo calls while ba
     escalationEnabled: false,
     blobLoader: async chunk => blobs.get(chunk.id),
     modelClient: async req => {
-      calls.push({ isBatchSchema: req.responseSchema?.type === 'array', schemaType: req.responseSchema?.type || null, contentTypes: req.messages[0].content.map(b => b.type) });
+      calls.push({ model: req.model, isBatchSchema: req.responseSchema?.type === 'array', schemaType: req.responseSchema?.type || null, contentTypes: req.messages[0].content.map(b => b.type) });
       if (req.responseSchema?.type === 'array') {
         return {
           text: JSON.stringify([
             { docIndex: 1, abstract: 'DOC TYPE: Deed\nGRANTOR: Digital A' },
             { docIndex: 2, abstract: 'DOC TYPE: Deed\nGRANTOR: Digital B' },
           ]),
-          model: 'gemini-3.1-flash-lite',
+          model: req.model,
           usage: { input_tokens: 100, output_tokens: 40 },
         };
       }
       return {
         text: 'DOC TYPE: Deed\nGRANTOR: Scanned C',
-        model: 'gemini-3.1-flash-lite',
+        model: req.model,
         usage: { input_tokens: 80, output_tokens: 25 },
       };
     },
@@ -290,6 +290,7 @@ test('processMultiChunkAbstraction isolates visual PDFs into solo calls while ba
 
   assert(results.every(r => r.status === 'completed'), `Expected all 3 completed, got ${JSON.stringify(results)}`);
   assert(calls.length === 2, `Expected 1 solo visual call + 1 text batch call, got ${calls.length}`);
+  assert(calls.every(c => c.model === 'gemini-helium'), 'Both the scan and the structured text batch use Helium');
   const soloCall = calls.find(c => !c.isBatchSchema);
   const batchCall = calls.find(c => c.isBatchSchema);
   assert(soloCall && soloCall.contentTypes.includes('document'), 'Visual scan should run solo with document block');

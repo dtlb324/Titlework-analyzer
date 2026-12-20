@@ -25,6 +25,30 @@ function test(name, fn) {
   tests.push({ name, fn });
 }
 
+test('Helium defaults to low, ignores legacy budgets and accepts explicit levels', () => {
+  const previous = process.env.GEMINI_THINKING_LEVEL;
+  try {
+    delete process.env.GEMINI_THINKING_LEVEL;
+    const model = 'gemini-helium';
+    for (const thinkingLevel of [undefined, '  ', 'minimal', 'low', 'medium', 'high', 'xhigh']) {
+      const body = buildGeminiGenerateContentBody({ model, messages: [], thinkingLevel, thinkingBudget: 0 });
+      const config = body.generationConfig.thinkingConfig;
+      assert(config?.thinkingLevel === (thinkingLevel?.trim() || 'low'), JSON.stringify(config));
+      assert(!('thinkingBudget' in config), 'Helium must not receive thinkingBudget');
+    }
+    const stale = buildGeminiGenerateContentBody({ model, messages: [], thinkingConfig: { thinkingBudget: 0 } });
+    assert(stale.generationConfig.thinkingConfig.thinkingLevel === 'low', 'legacy thinkingConfig must not override Helium low');
+    assert(!('thinkingBudget' in stale.generationConfig.thinkingConfig), 'remove stale raw budget');
+    process.env.GEMINI_THINKING_LEVEL = 'HIGH';
+    assert(resolveGeminiThinkingConfig(model).thinkingLevel === 'high', 'explicit server override');
+    assert(resolveGeminiThinkingConfig(model, { thinkingLevel: 'low' }).thinkingLevel === 'low', 'request wins');
+    assert(!resolveGeminiThinkingConfig(model, { thinkingLevel: 'max' }), 'invalid level');
+  } finally {
+    if (previous === undefined) delete process.env.GEMINI_THINKING_LEVEL;
+    else process.env.GEMINI_THINKING_LEVEL = previous;
+  }
+});
+
 test('isGeminiModel detects gemini model ids', () => {
   assert(isGeminiModel('gemini-2.5-flash'), 'Expected gemini-2.5-flash');
   assert(!isGeminiModel('claude-haiku-4-5'), 'Claude should not match');
