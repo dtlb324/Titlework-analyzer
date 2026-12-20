@@ -541,6 +541,80 @@ test('server synthesis keeps the tab-open notice (worker loop is off in producti
   assert(script.includes('showKeepOpenNotice()'), 'Expected runServerSynthesis to show the keep-open notice');
 });
 
+test('/api/analyze sets mediaResolution on direct Gemini visual calls only and honors GEMINI_PDF_MEDIA_RESOLUTION', async () => {
+  const prev = {
+    APP_PASSWORD: process.env.APP_PASSWORD,
+    GEMINI_API_KEY: process.env.GEMINI_API_KEY,
+    ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY,
+    OPENROUTER_API_KEY: process.env.OPENROUTER_API_KEY,
+    MODEL_PROVIDER: process.env.MODEL_PROVIDER,
+    GEMINI_PDF_MEDIA_RESOLUTION: process.env.GEMINI_PDF_MEDIA_RESOLUTION,
+    DATABASE_URL: process.env.DATABASE_URL,
+  };
+  const origFetch = globalThis.fetch;
+  const calls = [];
+  process.env.APP_PASSWORD = 'analyze-media-res-pw';
+  process.env.GEMINI_API_KEY = 'synthetic-gemini-key';
+  process.env.ANTHROPIC_API_KEY = 'synthetic-anthropic-key';
+  delete process.env.OPENROUTER_API_KEY;
+  delete process.env.MODEL_PROVIDER;
+  delete process.env.DATABASE_URL;
+  globalThis.fetch = async (url, init) => {
+    const body = JSON.parse(init.body);
+    calls.push({ url: String(url), body });
+    if (String(url).startsWith('https://generativelanguage.googleapis.com/')) {
+      return new Response(JSON.stringify({ candidates: [{ content: { parts: [{ text: 'ok' }] }, finishReason: 'STOP' }], usageMetadata: { promptTokenCount: 1, candidatesTokenCount: 1 } }), { status: 200 });
+    }
+    if (String(url) === 'https://api.anthropic.com/v1/messages') {
+      return new Response(JSON.stringify({ model: body.model, content: [{ type: 'text', text: 'ok' }], stop_reason: 'end_turn', usage: { input_tokens: 1, output_tokens: 1 } }), { status: 200 });
+    }
+    if (String(url) === 'https://openrouter.ai/api/v1/chat/completions') {
+      return new Response(JSON.stringify({ model: body.model, choices: [{ message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }], usage: { prompt_tokens: 1, completion_tokens: 1 } }), { status: 200 });
+    }
+    throw new Error(`Unexpected fetch URL: ${url}`);
+  };
+  const pdfMsg = [{ role: 'user', content: [{ type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: 'JVBERi0xLjQ=' } }, { type: 'text', text: 'Abstract' }] }];
+  const pngData = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aM1kAAAAASUVORK5CYII=';
+  const imgMsg = [{ role: 'user', content: [{ type: 'image', source: { type: 'base64', media_type: 'image/png', data: pngData } }, { type: 'text', text: 'Abstract' }] }];
+  const txtMsg = [{ role: 'user', content: [{ type: 'text', text: 'Abstract text only' }] }];
+  const run = async (body, ip) => {
+    const res = mockRes();
+    await handler(mockReq(body, { 'x-app-password': 'analyze-media-res-pw', 'x-forwarded-for': ip }), res);
+    assert(res.statusCode === 200, `Expected 200, got ${res.statusCode}: ${JSON.stringify(res.body)}`);
+  };
+  try {
+    delete process.env.GEMINI_PDF_MEDIA_RESOLUTION;
+    await run({ model: 'gemini-3.1-flash-lite', messages: pdfMsg }, '198.51.100.1');
+    assert(calls.at(-1).body.generationConfig.mediaResolution === 'MEDIA_RESOLUTION_HIGH', 'Default Gemini visual PDF must set MEDIA_RESOLUTION_HIGH');
+
+    process.env.GEMINI_PDF_MEDIA_RESOLUTION = 'medium';
+    await run({ model: 'gemini-3.1-flash-lite', messages: imgMsg }, '198.51.100.2');
+    assert(calls.at(-1).body.generationConfig.mediaResolution === 'MEDIA_RESOLUTION_MEDIUM', 'Gemini visual image must honor GEMINI_PDF_MEDIA_RESOLUTION=medium');
+
+    process.env.GEMINI_PDF_MEDIA_RESOLUTION = 'false';
+    await run({ model: 'gemini-3.1-flash-lite', messages: pdfMsg }, '198.51.100.3');
+    assert(!('mediaResolution' in calls.at(-1).body.generationConfig), 'GEMINI_PDF_MEDIA_RESOLUTION=false must omit mediaResolution');
+
+    delete process.env.GEMINI_PDF_MEDIA_RESOLUTION;
+    await run({ model: 'gemini-3.1-flash-lite', messages: txtMsg }, '198.51.100.4');
+    assert(!('mediaResolution' in calls.at(-1).body.generationConfig), 'Text-only Gemini call must omit mediaResolution');
+
+    await run({ model: 'claude-sonnet-5-5', messages: pdfMsg }, '198.51.100.5');
+    assert(!('mediaResolution' in calls.at(-1).body), 'Anthropic call must omit mediaResolution');
+
+    process.env.MODEL_PROVIDER = 'openrouter';
+    process.env.OPENROUTER_API_KEY = 'synthetic-openrouter-key';
+    await run({ model: 'gemini-3.1-flash-lite', messages: pdfMsg }, '198.51.100.6');
+    assert(!('generationConfig' in calls.at(-1).body) && !('mediaResolution' in calls.at(-1).body), 'OpenRouter call must omit generationConfig and mediaResolution');
+  } finally {
+    globalThis.fetch = origFetch;
+    for (const [k, v] of Object.entries(prev)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
+});
+
 let failed = 0;
 let skipped = 0;
 
