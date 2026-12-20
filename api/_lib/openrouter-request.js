@@ -137,7 +137,7 @@ export function buildOpenRouterRequestBody({ model, maxTokens, system, messages,
   }
 
   const target = mapModelName(model);
-  const effort = target === `google/${HELIUM_ID}`
+  const effort = target.toLowerCase() === `google/${HELIUM_ID}`
     ? resolveGeminiThinkingConfig(HELIUM_ID, { thinkingLevel: reasoningEffort ?? thinkingLevel })?.thinkingLevel ?? HELIUM_DEFAULT_LEVEL
     : reasoningEffort;
   const isAnthropicTarget = target.startsWith('anthropic/');

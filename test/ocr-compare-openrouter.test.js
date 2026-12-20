@@ -56,9 +56,9 @@ test('Helium uses low in app requests, the default lab and explicit OpenRouter c
     const calls = [];
     const answers = { ...ANSWERS, [slug]: () => completion(slug, { prompt_tokens: 1000, completion_tokens: 700, completion_tokens_details: { reasoning_tokens: 200 } }) };
     await withLab({ ABSTRACT_MODEL: undefined, OCR_COMPARE_OPENROUTER_MODELS: override }, recordingFetch(calls, answers), async () => {
-      for (const model of ['gemini-helium', slug]) {
+      for (const model of ['gemini-helium', slug, 'Gemini-Helium', 'GOOGLE/GEMINI-HELIUM']) {
         const body = buildOpenRouterRequestBody({ model, messages: [] });
-        assert.equal(body.model, slug);
+        assert.equal(body.model.toLowerCase(), slug);
         assert.deepEqual(body.reasoning, { effort: 'low' });
         assert.deepEqual(buildOpenRouterRequestBody({ model, messages: [], reasoningEffort: 'medium' }).reasoning, { effort: 'medium' });
       }
