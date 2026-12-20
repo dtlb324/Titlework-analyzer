@@ -1,14 +1,16 @@
 
-import { HELIUM_ID } from './_lib/gemini-request.js';
 import { getClientIp } from './_lib/client-ip.js';
 import { clampInt, createTimeoutSignal, parseSetting } from './_lib/config-utils.js';
 import { publicRequestId, requireJobPassword, setJobSecurityHeaders } from './_lib/auth.js';
 import { mutateSharedRateLimit } from './_lib/shared-rate-limit.js';
+import { HELIUM_ID, messagesHaveVisualMedia, resolveGeminiMediaResolution } from './_lib/gemini-request.js';
 import {
   invokeModel,
+  isGeminiModel,
   mapModelResponseToAnalyzeProxy,
   modelApiKeyError,
   sanitizeModelClientError,
+  shouldUseOpenRouter,
 } from './_lib/model-client.js';
 
 const RATE_LIMIT_WINDOW_MS = 60 * 1000;
@@ -259,11 +261,17 @@ export default async function handler(req, res) {
     let status = 200;
     let safeResponse;
     try {
+      const mediaResolution = isGeminiModel(safeBody.model)
+        && !shouldUseOpenRouter(safeBody.model)
+        && messagesHaveVisualMedia(safeBody.messages)
+        ? resolveGeminiMediaResolution()
+        : null;
       const result = await invokeModel({
         model: safeBody.model,
         maxTokens: safeBody.max_tokens,
         system: safeBody.system,
         messages: safeBody.messages,
+        ...(mediaResolution ? { mediaResolution } : {}),
       }, {
         timeoutMs: analyzeConfig.upstreamTimeoutMs,
         createTimeoutSignal: () => timeout,

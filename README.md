@@ -385,7 +385,7 @@ Set runtime variables on both Cloud Run services unless a row says API only or w
 |---|---|
 | `ABSTRACT_MAX_TOKENS` | `2000`, range 512 to 4096. |
 | `ABSTRACT_ESCALATION_MAX_TOKENS` | `4096`, range 512 to 8192. |
-| `ABSTRACTION_ESCALATION_ENABLED` | On, unless `false`. The release workflow sets `false` on the API. |
+| `ABSTRACTION_ESCALATION_ENABLED` | On, unless `false`. The release workflow sets `true` on the API and worker. |
 | `ABSTRACTION_PDF_TEXT_FIRST` | On, unless `false`. Allows clean text PDFs to be sent as extracted text. |
 | `ABSTRACTION_PDF_TEXT_STRICT` | On, unless `false`. Uses the stricter text-quality floors below. |
 | `ABSTRACTION_PDF_TEXT_MIN_CHARS_PER_PAGE` | `80`, or `100` when strict. Range 20 to 2000. |
@@ -492,7 +492,7 @@ When `DEPLOY_TO_CLOUD_RUN=true`, `.github/workflows/release.yml` passes these vi
 | `SYNTHESIS_STREAM_ENABLED` | `true` on the API. |
 | `SYNTHESIS_COMPACTION_ENABLED` | `true` on the API. |
 | `SYNTHESIS_LARGE_JOB_MULTI_SEGMENT` | `true` on the API. |
-| `ABSTRACTION_ESCALATION_ENABLED` | `false` on the API. |
+| `ABSTRACTION_ESCALATION_ENABLED` | `true` on the API and worker. |
 
 *Other script-only variables:* Cloud Run automatically sets `K_REVISION` (alias `CLOUD_RUN_REVISION`). `scripts/verify-release.mjs` accepts env fallbacks (`GCP_PROJECT_ID`, `GCP_REGION`, `API_SERVICE`, `WORKER_SERVICE`, `RELEASE_VERSION`, `GITHUB_REF_NAME`, `GITHUB_SHA`, `IMAGE_DIGEST`, `API_URL`) when CLI flags are omitted. Offline comparison scripts (`scripts/compare-final-opinion.mjs`, `scripts/compare-ocr-models.mjs`) read `DATABASE_URL`/`POSTGRES_URL`, `GEMINI_API_KEY`/`GOOGLE_API_KEY`, `GEMINI_THINKING_LEVEL`, and `GEMINI_THINKING_BUDGET`.
 
@@ -522,7 +522,7 @@ Defaults and flags that reduce token spend:
 - Keep `ABSTRACTION_BATCH_ENABLED` on (default) so small text chunks share a request.
 - Keep `GEMINI_FILE_API_ENABLED` on (default) so large visual files upload via the Files API instead of inline base64.
 - Tune output caps: `ABSTRACT_MAX_TOKENS`, `SYNTHESIS_PARTIAL_MAX_TOKENS`, `SYNTHESIS_MAX_TOKENS`, and `SYNTHESIS_MERGE_MAX_TOKENS`.
-- Set `ABSTRACTION_ESCALATION_ENABLED=false` to skip Sonnet escalation re-reads (the release workflow sets this on the API).
+- Set `ABSTRACTION_ESCALATION_ENABLED=false` to skip Sonnet escalation re-reads (the release workflow leaves them on).
 
 ---
 

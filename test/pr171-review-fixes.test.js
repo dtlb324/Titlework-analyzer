@@ -131,7 +131,7 @@ async function textPdf(line) {
   const font = await doc.embedFont(pdfLib.StandardFonts.Helvetica);
   const page = doc.addPage([612, 792]);
   page.drawText(line, { x: 36, y: 740, size: 10, font });
-  page.drawText('Executed January 1, 2020 and recorded January 2, 2020 in Vol 1, Page 2, Section 1, Block C-9.', { x: 36, y: 720, size: 10, font });
+  page.drawText('Executed January 1, 2020 and recorded January 2, 2020 in Vol 1, Page 2, Section 1, Block C-9. Minerals 1/2 conveyed.', { x: 36, y: 720, size: 10, font });
   return Buffer.from(await doc.save({ useObjectStreams: false }));
 }
 
@@ -153,7 +153,7 @@ async function escalationFixture() {
       counts.escalations += 1;
       return { text: batchAbstract('Bob Two'), model: 'claude-sonnet-5-5', usage: {} };
     }
-    if (request.responseSchema) {
+    if (request.responseSchema?.type === 'array') {
       return {
         text: JSON.stringify([{ docIndex: 1, abstract: batchAbstract('Alice One') }, { docIndex: 2, abstract: FLAGGED }]),
         model: 'gemini-3.1-flash-lite', usage: {},
@@ -209,6 +209,9 @@ test('finding 2: a billed batch escalation is not issued again after the chunk i
   await quietly(() => processAbstractionBatch(jobId, { store, workerId: 'wkr_B', modelClient, blobLoader, budgetMs: 5_000 }));
   assert.equal(counts.escalations, 1, 'the reclaimed chunk keeps its Tier 1 abstract instead of paying again');
   assert.equal((await chunkRow(flaggedId)).abstraction_status, 'completed');
+  const savedAbstract = await store.getDocumentAbstractByChunkId(jobId, flaggedId);
+  assert.ok(savedAbstract?.abstractText?.includes('Bob Two'), 'expected saved Tier 1 abstract text');
+  assert.ok(!savedAbstract.abstractText.trimStart().startsWith('['), 'solo reclaim must not save a batch JSON array');
 });
 
 test('finding 2: a reclaimed batch whose escalations were already billed issues none again', async () => {
@@ -217,7 +220,7 @@ test('finding 2: a reclaimed batch whose escalations were already billed issues 
   await pg.db.query(`UPDATE document_chunks SET abstraction_status = 'processing', abstraction_worker_id = 'wkr_A',
     abstraction_escalation_started = true, abstraction_lease_expires_at = now() - interval '1 minute' WHERE job_id = $1`, [jobId]);
   const both = async request => {
-    if (request.responseSchema) {
+    if (request.responseSchema?.type === 'array') {
       return { text: JSON.stringify([{ docIndex: 1, abstract: FLAGGED }, { docIndex: 2, abstract: FLAGGED }]), model: 'gemini-3.1-flash-lite', usage: {} };
     }
     return modelClient(request);

@@ -791,3 +791,61 @@ test('Gemini 4 Hydrogen cost uses $1.50 input and $7.50 output, with thinking bi
     assert.equal(report.models[1].costUsd, 0.00525);
   }, { ocrCompareModelClient: async call => ({ text: 'GRANTOR: X', usage: call.model.startsWith('claude-') ? { input_tokens: 1, output_tokens: 1 } : { input_tokens: 1000, output_tokens: 500 } }) });
 });
+
+test('direct Gemini lab calls send MEDIA_RESOLUTION_HIGH by default and honor GEMINI_PDF_MEDIA_RESOLUTION, while Claude omits it', () => {
+  const scenario = (envOverride = {}) => {
+    const result = spawnSync(process.execPath, ['--input-type=module', '-e', `
+      import { createOcrCompareHandler } from './api/ocr-compare.js';
+      const calls = [];
+      globalThis.fetch = async (url, init) => {
+        const body = JSON.parse(init.body);
+        calls.push({ url: String(url), body });
+        if (String(url).startsWith('https://generativelanguage.googleapis.com/')) {
+          return new Response(JSON.stringify({ candidates: [{ content: { parts: [{ text: 'GRANTOR: Res Fixture' }] }, finishReason: 'STOP' }], usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 5 } }));
+        }
+        if (String(url) === 'https://api.anthropic.com/v1/messages') {
+          return new Response(JSON.stringify({ model: body.model, content: [{ type: 'text', text: 'GRANTOR: Res Fixture' }], stop_reason: 'end_turn', usage: { input_tokens: 10, output_tokens: 5 } }));
+        }
+        throw new Error('Unexpected network target blocked: ' + url);
+      };
+      const res = { setHeader() {}, status(code) { this.code = code; return this; }, json(body) { this.body = body; return this; } };
+      await createOcrCompareHandler()({ method: 'POST', headers: { 'x-app-password': 'ocr-test-password' }, socket: {}, body: ${JSON.stringify(document)} }, res);
+      console.log(JSON.stringify({ code: res.code, calls }));
+    `], { encoding: 'utf8', env: { ...process.env, GEMINI_API_KEY: 'synthetic-no-network', ANTHROPIC_API_KEY: 'synthetic-no-network', MODEL_PROVIDER: '', OPENROUTER_API_KEY: '', ...envOverride } });
+    assert.equal(result.status, 0, result.stderr);
+    return JSON.parse(result.stdout);
+  };
+
+  const defaultRun = scenario({ GEMINI_PDF_MEDIA_RESOLUTION: '' });
+  assert.equal(defaultRun.code, 200);
+  const [dBaseline, dHydrogen, dHaiku] = defaultRun.calls;
+  assert.equal(dBaseline.body.generationConfig.mediaResolution, 'MEDIA_RESOLUTION_HIGH');
+  assert.equal(dHydrogen.body.generationConfig.mediaResolution, 'MEDIA_RESOLUTION_HIGH');
+  assert.ok(!('mediaResolution' in dHaiku.body));
+
+  const mediumRun = scenario({ GEMINI_PDF_MEDIA_RESOLUTION: 'medium' });
+  assert.equal(mediumRun.code, 200);
+  assert.equal(mediumRun.calls[0].body.generationConfig.mediaResolution, 'MEDIA_RESOLUTION_MEDIUM');
+  assert.equal(mediumRun.calls[1].body.generationConfig.mediaResolution, 'MEDIA_RESOLUTION_MEDIUM');
+  assert.ok(!('mediaResolution' in mediumRun.calls[2].body));
+
+  const disabledRun = scenario({ GEMINI_PDF_MEDIA_RESOLUTION: 'false' });
+  assert.equal(disabledRun.code, 200);
+  assert.ok(!('mediaResolution' in disabledRun.calls[0].body.generationConfig));
+  assert.ok(!('mediaResolution' in disabledRun.calls[1].body.generationConfig));
+});
+
+test('OpenRouter lab mode does not attach mediaResolution to modelClient calls', async () => {
+  const res = spawnSync(process.execPath, ['--input-type=module', '-e', `
+    import { createOcrCompareHandler } from './api/ocr-compare.js';
+    const seen = [];
+    const handler = createOcrCompareHandler({ modelClient: async call => { seen.push(call); return { text: 'GRANTOR: Test' }; } });
+    const res = { setHeader() {}, status(code) { this.code = code; return this; }, json(body) { this.body = body; return this; } };
+    await handler({ method: 'POST', headers: { 'x-app-password': 'ocr-test-password' }, socket: {}, body: ${JSON.stringify(document)} }, res);
+    console.log(JSON.stringify({ code: res.code, hasMediaRes: seen.map(c => 'mediaResolution' in c) }));
+  `], { encoding: 'utf8', env: { ...process.env, OCR_COMPARE_PROVIDER: 'openrouter', OPENROUTER_API_KEY: 'synthetic-key' } });
+  assert.equal(res.status, 0, res.stderr);
+  const parsed = JSON.parse(res.stdout);
+  assert.equal(parsed.code, 200);
+  assert.deepEqual(parsed.hasMediaRes, [false, false, false]);
+});

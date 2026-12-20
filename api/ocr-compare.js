@@ -2,7 +2,7 @@ import { ABSTRACTION_PROMPT, buildAbstractMessagesForChunk, getAbstractionConfig
 import { parseSetting } from './_lib/config-utils.js';
 import { enforceJobRateLimit, publicRequestId, requireJobPassword, setJobSecurityHeaders } from './_lib/auth.js';
 import { isProductionRuntime } from './_lib/runtime-info.js';
-import { HELIUM_ID, HELIUM_DEFAULT_LEVEL, HELIUM_LEVELS, isGeminiHeliumModel, geminiApiKeyError, invokeGeminiGenerateContent, resolveGeminiThinkingConfig } from './_lib/gemini-request.js';
+import { HELIUM_ID, HELIUM_DEFAULT_LEVEL, HELIUM_LEVELS, isGeminiHeliumModel, geminiApiKeyError, invokeGeminiGenerateContent, resolveGeminiMediaResolution, resolveGeminiThinkingConfig } from './_lib/gemini-request.js';
 import { invokeAnthropicModel, invokeAnthropicModelStream, isAnthropicModel, NON_STREAMING_MAX_TOKENS, sanitizeModelClientError } from './_lib/model-client.js';
 import { normalizeOpenRouterResponse, openRouterErrorText, postOpenRouterChat } from './_lib/openrouter-request.js';
 import { parseAbstractFields } from '../public/ocr-accuracy.js';
@@ -321,8 +321,9 @@ export function createOcrCompareHandler({ modelClient = invokeLabModel } = {}) {
       content.splice(1, 0, ...upload.pages.slice(1).map(page => ({ type: 'image', source: { type: 'base64', media_type: page.mediaType, data: page.bytes.toString('base64') } })));
       const results = await Promise.all(pair.map(async model => {
         const started = Date.now();
+        const mediaResolution = !viaOpenRouter && !isAnthropicModel(model.id) ? resolveGeminiMediaResolution() : null;
         try {
-          const result = await modelClient({ model: model.id, maxTokens: model.maxTokens, system: ABSTRACTION_PROMPT, messages, ...(isAnthropicModel(model.id) ? { effort: model.effort } : model.effort === 'default' ? {} : { thinkingLevel: model.effort }) }, { timeoutMs: viaOpenRouter ? OPENROUTER_TIMEOUT_MS : DIRECT_TIMEOUT_MS, createTimeoutSignal: ms => ({ signal: AbortSignal.timeout(ms), cleanup() {} }) });
+          const result = await modelClient({ model: model.id, maxTokens: model.maxTokens, system: ABSTRACTION_PROMPT, messages, ...(isAnthropicModel(model.id) ? { effort: model.effort } : model.effort === 'default' ? {} : { thinkingLevel: model.effort }), ...(mediaResolution ? { mediaResolution } : {}) }, { timeoutMs: viaOpenRouter ? OPENROUTER_TIMEOUT_MS : DIRECT_TIMEOUT_MS, createTimeoutSignal: ms => ({ signal: AbortSignal.timeout(ms), cleanup() {} }) });
           const text = String(result.text || '');
           const usage = withThinkingTokens(result.usage || {});
           return { ...model, text, fields: fieldsFromText(text), usage, latencyMs: Date.now() - started, stopReason: result.stopReason || null, modelVersion: result.model || model.id, ...(viaOpenRouter ? estimateOpenRouterCost(model.id, usage, result.costUsd, result.costSource) : estimateCost(model.id, usage)) };

@@ -56,7 +56,7 @@ async function textPdfOf(lines, scanBytesPerPage, pageCount = 1) {
   const font = await doc.embedFont(StandardFonts.Helvetica);
   for (let p = 0; p < pageCount; p++) {
     const page = doc.addPage([612, 792]);
-    lines.forEach((line, i) => page.drawText(`Page ${p + 1} ${line}`, { x: 36, y: 760 - i * 14, size: 10, font }));
+    lines.forEach((line, i) => page.drawText(`Page ${p + 1} ${line}`, { x: 36, y: 760 - i * 14, size: 7, font }));
     page.node.set(PDFName.of('ScanData'), doc.context.register(doc.context.stream(randomBytes(scanBytesPerPage))));
   }
   return Buffer.from(await doc.save({ useObjectStreams: false }));

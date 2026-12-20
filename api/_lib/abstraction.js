@@ -66,6 +66,54 @@ export const BATCH_ABSTRACT_RESPONSE_SCHEMA = {
   },
 };
 
+const SOLO_ABSTRACT_FIELD_MAP = [
+  ['docType', 'DOC TYPE'],
+  ['dateExecuted', 'DATE EXECUTED'],
+  ['dateRecorded', 'DATE RECORDED'],
+  ['recordingRef', 'RECORDING REF'],
+  ['grantor', 'GRANTOR'],
+  ['grantee', 'GRANTEE'],
+  ['legalDesc', 'LEGAL DESC'],
+  ['surface', 'SURFACE'],
+  ['minerals', 'MINERALS'],
+  ['royaltyNpri', 'ROYALTY/NPRI'],
+  ['term', 'TERM'],
+  ['afterAcquiredTitle', 'AFTER-ACQUIRED TITLE'],
+  ['fractionConveyed', 'FRACTION CONVEYED'],
+  ['reservations', 'RESERVATIONS'],
+  ['warranty', 'WARRANTY'],
+  ['acknowledgment', 'ACKNOWLEDGMENT'],
+  ['issues', 'ISSUES'],
+  ['confidence', 'CONFIDENCE'],
+];
+
+export const SOLO_ABSTRACT_RESPONSE_SCHEMA = {
+  type: 'object',
+  properties: Object.fromEntries(SOLO_ABSTRACT_FIELD_MAP.map(([key]) => [key, { type: 'string' }])),
+  required: SOLO_ABSTRACT_FIELD_MAP.map(([key]) => key),
+};
+
+export function formatSoloStructuredAbstract(rawText) {
+  const trimmed = String(rawText || '').trim();
+  if (!trimmed) return rawText;
+  const cleaned = trimmed.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim();
+  if (!cleaned.startsWith('{')) return rawText;
+  let parsed = null;
+  try {
+    parsed = JSON.parse(cleaned);
+  } catch {
+    return rawText;
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return rawText;
+  if (!SOLO_ABSTRACT_FIELD_MAP.some(([key]) => Object.hasOwn(parsed, key))) return rawText;
+  return SOLO_ABSTRACT_FIELD_MAP
+    .map(([key, label]) => {
+      const value = parsed[key] == null ? '' : String(parsed[key]).replace(/\r\n?/g, '\n').trim();
+      return `${label}: ${value}`;
+    })
+    .join('\n');
+}
+
 export const ABSTRACTION_PROMPT = `You are an expert oil and gas title attorney abstracting a single courthouse instrument. Be accurate, concise, and cautious. Extract only what is clearly visible.
 
 Respond in this exact format - no extra commentary:
@@ -753,7 +801,7 @@ function logEscalationFailure({ chunk = null, model, reasons = [], errorType, me
 }
 
 export function isAbstractionEscalationEnabled({ model, escalationModel, options = {}, responseSchema = null } = {}) {
-  return !responseSchema
+  return (!responseSchema || responseSchema === SOLO_ABSTRACT_RESPONSE_SCHEMA)
     && options?.escalationEnabled !== false
     && process.env.ABSTRACTION_ESCALATION_ENABLED !== 'false'
     && Boolean(escalationModel)
@@ -762,9 +810,12 @@ export function isAbstractionEscalationEnabled({ model, escalationModel, options
 
 export function buildEscalationQualityContext(chunk, delivery = null) {
   const isCsv = chunk ? isCsvChunk(chunk) : false;
+  const mode = delivery?.mode;
+  const hasExtractedText = !isCsv && (mode === 'text' || mode === 'hybrid') && Boolean(String(delivery?.extractedText || '').trim());
   return {
     isCsv,
-    documentText: !isCsv && delivery?.mode === 'text' ? (delivery.extractedText || null) : null,
+    documentText: hasExtractedText ? delivery.extractedText : null,
+    textCoverage: hasExtractedText ? (mode === 'hybrid' ? 'partial' : 'full') : null,
   };
 }
 
@@ -936,7 +987,11 @@ export async function runModelAbstraction({
   options = {},
 }) {
   const modelClient = getModelClient(options);
-  const schemaForModel = responseSchema && isGeminiModel(model) ? responseSchema : null;
+  const schemaForModel = responseSchema
+    && isGeminiModel(model)
+    && !(responseSchema === SOLO_ABSTRACT_RESPONSE_SCHEMA && shouldUseOpenRouter(model))
+    ? responseSchema
+    : null;
   const hasVisualMedia = messagesHaveVisualMedia(messages);
   const mediaResolutionForModel = isGeminiModel(model) && !shouldUseOpenRouter(model) && hasVisualMedia
     ? resolveGeminiMediaResolution(mediaResolution)
@@ -954,6 +1009,9 @@ export async function runModelAbstraction({
     ...(schemaForModel ? { responseSchema: schemaForModel } : {}),
     ...(mediaResolutionForModel ? { mediaResolution: mediaResolutionForModel } : {}),
   });
+  if (schemaForModel === SOLO_ABSTRACT_RESPONSE_SCHEMA && response?.stopReason !== 'max_tokens') {
+    response = { ...response, text: formatSoloStructuredAbstract(response.text) };
+  }
   let usage = extractUsage(response.usage);
   let finalPayloadBytes = payloadBytes;
   const escalationEnabled = isAbstractionEscalationEnabled({ model, escalationModel, options, responseSchema });
@@ -1157,7 +1215,10 @@ export function evaluateAbstractEscalation(text, usage = {}, maxTokens = ABSTRAC
   }
   let quality = null;
   if (value && context?.checkStructure !== false && !context?.isCsv) {
-    quality = validateAbstractQuality(value, { documentText: context?.documentText ?? null });
+    quality = validateAbstractQuality(value, {
+      documentText: context?.documentText ?? null,
+      textCoverage: context?.textCoverage ?? 'full',
+    });
     for (const reason of quality.reasons) {
       reasons.push(reason);
     }
@@ -1481,6 +1542,7 @@ export async function processChunkAbstraction(chunk, options = {}) {
       payloadBytes,
       escalationModel: options.escalationModel ?? resolveEscalationModel(),
       escalationMaxTokens: options.escalationMaxTokens ?? resolveEscalationMaxTokens(),
+      responseSchema: !isCsvChunk(processingChunk) && isGeminiModel(model) && !shouldUseOpenRouter(model) ? SOLO_ABSTRACT_RESPONSE_SCHEMA : null,
       chunk: processingChunk,
       rawPayloadBytes: payload.bytes,
       sequenceIndex,
