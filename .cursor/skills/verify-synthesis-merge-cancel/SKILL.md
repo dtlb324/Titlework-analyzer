@@ -36,7 +36,7 @@ is required (`java` on PATH, or set `JAVA`).
 | --- | --- |
 | `mergeCanceled` gate before both merge branches | `processSynthesisJob` in `api/_lib/synthesis.js` |
 | Lease claim refuses canceled | `claimSynthesisMerge` in `api/_lib/jobs.js` |
-| Paid merge guard refuses canceled or duplicate billing | `beginPaidMerge` in `api/_lib/jobs.js` |
+| Paid merge checks owner, work status and prior attempts; refusal stops billing | `beginPaidMerge` in `api/_lib/jobs.js` and `runOrRecoverMerge` in `api/_lib/synthesis.js` |
 | Result insert refuses canceled; status CAS | `saveJobResult` in `api/_lib/jobs.js` |
 | Cancel clears merge lease | `cancelJob` in `api/_lib/jobs.js` |
 

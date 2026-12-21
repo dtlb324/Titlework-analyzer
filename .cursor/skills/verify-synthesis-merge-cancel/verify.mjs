@@ -59,6 +59,26 @@ function sliceMethod(source, signature) {
   return nextMethod === -1 ? source.slice(start) : source.slice(start, nextMethod);
 }
 
+export function checkPaidMergeGuard(synthesis, jobs) {
+  const beginPaidFn = sliceMethod(jobs, 'async beginPaidMerge');
+  if (
+    !beginPaidFn.includes('AND synthesis_merge_worker_id = ${workerId}') ||
+    !beginPaidFn.includes('AND status = ANY(${SYNTHESIS_WORK_STATUSES}::text[])') ||
+    !beginPaidFn.includes('AND NOT synthesis_merge_started')
+  ) {
+    throw new Error('jobs.js: beginPaidMerge must check merge ownership, work status and NOT synthesis_merge_started.');
+  }
+
+  const merge = synthesis.match(/^async function runOrRecoverMerge\(mergeArgs\) \{[^]*?^}/m)?.[0] ?? '';
+  const guard = 'if (store?.beginPaidMerge && !await store.beginPaidMerge(jobId, mergeArgs.options.planId, mergeArgs.options.mergeWorkerId)) {';
+  const guardIndex = merge.indexOf(guard);
+  const billIndex = merge.indexOf('mergeSegmentsIntoOpinion(');
+  const refusal = merge.slice(guardIndex + guard.length, billIndex);
+  if (guardIndex < 0 || billIndex < guardIndex || !/^\s*throw new Error\([^\n]+\);\s*}\s*return\s+$/.test(refusal)) {
+    throw new Error('synthesis.js: runOrRecoverMerge must stop on a refused beginPaidMerge before billing.');
+  }
+}
+
 function checkCodeAnchors() {
   const synthesis = read(SYNTHESIS_JS);
   const jobs = read(JOBS_JS);
@@ -90,15 +110,7 @@ function checkCodeAnchors() {
     fail('claimSynthesisMerge must refuse canceled jobs.', { file: 'api/_lib/jobs.js' });
   }
 
-  const beginPaidFn = sliceMethod(jobs, 'async beginPaidMerge');
-  if (
-    !beginPaidFn.includes('AND status = ANY(${SYNTHESIS_WORK_STATUSES}::text[])') ||
-    !beginPaidFn.includes('AND NOT synthesis_merge_started')
-  ) {
-    fail('beginPaidMerge must guard on SYNTHESIS_WORK_STATUSES and NOT synthesis_merge_started.', {
-      file: 'api/_lib/jobs.js',
-    });
-  }
+  checkPaidMergeGuard(synthesis, jobs);
 
   const saveFn = sliceMethod(jobs, 'async saveJobResult');
   if (!/AND status = \$\{job\.status\}/.test(saveFn)) {
@@ -310,6 +322,6 @@ async function main() {
   });
 }
 
-main().catch(error => {
+if (import.meta.main) main().catch(error => {
   fail(error?.message || String(error));
 });

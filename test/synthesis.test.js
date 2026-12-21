@@ -1,4 +1,6 @@
 import { readFileSync } from 'fs';
+import { throws } from 'node:assert/strict';
+import { checkPaidMergeGuard } from '../.cursor/skills/verify-synthesis-merge-cancel/verify.mjs';
 import { fileURLToPath } from 'url';
 import { dirname, join } from 'path';
 import jobsRouteHandler from '../api/jobs/[...path].js';
@@ -1586,6 +1588,18 @@ test('Synthesize with warnings does not clobber an existing partial_failed opini
   const after = await store.getJobResult('job_test_1');
   assert(job.status === 'partial_failed', `Expected existing synthesized job to stay partial_failed, got ${job.status}`);
   assert(after?.finalTitleOpinion.includes('Existing opinion'), 'Expected existing opinion to remain');
+});
+
+test('paid merge verifier rejects missing ownership, skipped authorization and ignored refusal', () => {
+  const synthesis = readFileSync(join(root, 'api/_lib/synthesis.js'), 'utf8');
+  const jobs = readFileSync(join(root, 'api/_lib/jobs.js'), 'utf8');
+  checkPaidMergeGuard(synthesis, jobs);
+  const unowned = jobs.replace(/(async beginPaidMerge[^]*?)AND synthesis_merge_worker_id = \$\{workerId\}/, '$1');
+  throws(() => checkPaidMergeGuard(synthesis, unowned), /merge ownership/);
+  const skipped = synthesis.replace('await store.beginPaidMerge(', 'await store.skipGuard(');
+  throws(() => checkPaidMergeGuard(skipped, jobs), /before billing/);
+  const ignored = synthesis.replace('throw new Error(\'Merge already attempted', 'new Error(\'Merge already attempted');
+  throws(() => checkPaidMergeGuard(ignored, jobs), /before billing/);
 });
 
 test('canceled jobs skip the final merge and save no result', async () => {
