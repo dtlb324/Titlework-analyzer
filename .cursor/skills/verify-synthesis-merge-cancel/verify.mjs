@@ -1,9 +1,4 @@
 #!/usr/bin/env node
-/**
- * Structural + TLC check for the synthesis merge/cancel protocol.
- * Exit 0 only when the code still has the merge gate and the single-statement
- * saveJobResult, TLC ran, and every must-hold invariant holds.
- */
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import {
@@ -34,7 +29,6 @@ const TLC_JAR_URL =
 const TLC_JAR_SHA256 =
   '936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88';
 
-/** Invariants that must hold for the current protocol. */
 const MUST_HOLD = new Set([
   'TypeOK',
   'CanceledNeverLeaves',
@@ -43,10 +37,6 @@ const MUST_HOLD = new Set([
   'NoResultWhileCanceled',
 ]);
 
-/**
- * Invariants expected to fail on the current code. Empty since saveJobResult
- * became one statement, which closed the insert-then-cancel window.
- */
 const KNOWN_FINDINGS = new Set();
 
 function fail(message, extra = {}) {
@@ -62,11 +52,17 @@ function read(path) {
   return readFileSync(path, 'utf8');
 }
 
+function sliceMethod(source, signature) {
+  const start = source.indexOf(signature);
+  if (start === -1) return '';
+  const nextMethod = source.indexOf('\n    async ', start + signature.length);
+  return nextMethod === -1 ? source.slice(start) : source.slice(start, nextMethod);
+}
+
 function checkCodeAnchors() {
   const synthesis = read(SYNTHESIS_JS);
   const jobs = read(JOBS_JS);
 
-  // A worker abort also skips the merge, so the gate may OR in the signal.
   const gateRe =
     /const mergeGateJob = await store\.getJob\(jobId\);\s*(?:\/\/[^\n]*\n\s*)*const mergeCanceled = mergeGateJob\?\.status === 'canceled'(?: \|\| Boolean\(options\.signal\?\.aborted\))?;/;
   if (!gateRe.test(synthesis)) {
@@ -89,19 +85,27 @@ function checkCodeAnchors() {
     }
   }
 
-  const claimFn = jobs.slice(jobs.indexOf('async claimSynthesisMerge'));
-  // SYNTHESIS_WORK_STATUSES excludes canceled, so either form refuses a canceled job.
-  if (!claimFn.includes("AND status <> 'canceled'") && !claimFn.includes('AND status = ANY(${SYNTHESIS_WORK_STATUSES}::text[])')) {
+  const claimFn = sliceMethod(jobs, 'async claimSynthesisMerge');
+  if (!claimFn.includes('AND status = ANY(${SYNTHESIS_WORK_STATUSES}::text[])')) {
     fail('claimSynthesisMerge must refuse canceled jobs.', { file: 'api/_lib/jobs.js' });
   }
 
-  const saveFn = jobs.slice(jobs.indexOf('async saveJobResult'));
+  const beginPaidFn = sliceMethod(jobs, 'async beginPaidMerge');
+  if (
+    !beginPaidFn.includes('AND status = ANY(${SYNTHESIS_WORK_STATUSES}::text[])') ||
+    !beginPaidFn.includes('AND NOT synthesis_merge_started')
+  ) {
+    fail('beginPaidMerge must guard on SYNTHESIS_WORK_STATUSES and NOT synthesis_merge_started.', {
+      file: 'api/_lib/jobs.js',
+    });
+  }
+
+  const saveFn = sliceMethod(jobs, 'async saveJobResult');
   if (!/AND status = \$\{job\.status\}/.test(saveFn)) {
     fail('saveJobResult must CAS job status with AND status = ${job.status}.', {
       file: 'api/_lib/jobs.js',
     });
   }
-  // The insert reads only the row the guarded status update returned, so a canceled job gets no result.
   if (!/WITH saved_job AS \(\s*UPDATE analysis_jobs/.test(saveFn) || !/FROM saved_job/.test(saveFn)) {
     fail('saveJobResult must insert job_results only from the guarded status update (one statement).', {
       file: 'api/_lib/jobs.js',
@@ -111,6 +115,7 @@ function checkCodeAnchors() {
   return {
     synthesisGate: true,
     claimRefusesCanceled: true,
+    beginPaidMergeGuarded: true,
     saveJobResultCas: true,
   };
 }
@@ -177,24 +182,8 @@ function parseBrokenInvariants(reportText) {
   for (const name of [...MUST_HOLD, ...KNOWN_FINDINGS]) {
     const heading = new RegExp(`##\\s+${name}\\s+breaks`, 'i');
     if (heading.test(reportText)) broken.add(name);
-    const holdsLine = reportText.match(/## Rules that hold\n([^\n#]+)/);
-    // absence from holds is not enough; rely on explicit breaks headings + TLC text
     if (new RegExp(`Invariant\\s+${name}\\s+is violated`, 'i').test(reportText)) broken.add(name);
     if (new RegExp(`Error: Invariant\\s+${name}\\s+failed`, 'i').test(reportText)) broken.add(name);
-  }
-  const holdsMatch = reportText.match(/## Rules that hold\n([^\n]+)/);
-  if (holdsMatch) {
-    const holding = new Set(
-      holdsMatch[1]
-        .split(',')
-        .map(s => s.trim())
-        .filter(Boolean),
-    );
-    for (const name of [...MUST_HOLD, ...KNOWN_FINDINGS]) {
-      if (!holding.has(name) && reportText.includes(name)) {
-        // If named in a breaks section already captured; otherwise leave alone.
-      }
-    }
   }
   return broken;
 }
@@ -264,7 +253,6 @@ async function main() {
   const missingFindings = [...KNOWN_FINDINGS].filter(name => !broken.has(name));
   const failedMustHold = [...MUST_HOLD].filter(name => broken.has(name));
 
-  // Cross-check the report's "Rules that hold" line.
   const holdsMatch = tlc.report.match(/## Rules that hold\n([^\n]+)/);
   const holding = new Set(
     (holdsMatch?.[1] || '')
@@ -276,9 +264,7 @@ async function main() {
     if (!holding.has(name)) failedMustHold.push(name);
   }
   for (const name of KNOWN_FINDINGS) {
-    if (holding.has(name) && !broken.has(name)) {
-      // finding now holds
-    } else if (!holding.has(name)) {
+    if (!holding.has(name)) {
       broken.add(name);
     }
   }

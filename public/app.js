@@ -5209,12 +5209,6 @@ function removeStagedFile(stageId) {
   focusAfterRemoval(selector, 'uploadZone');
 }
 
-// Index-based entry point kept for existing callers (the audit probes); rows remove by stageId.
-function removeFile(i) {
-  const entry = files[i];
-  if (entry) removeStagedFile(entry.stageId);
-}
-
 function esc(s) {
   return String(s ?? '')
     .replace(/&/g, '&amp;')

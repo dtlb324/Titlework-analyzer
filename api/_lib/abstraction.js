@@ -1344,14 +1344,14 @@ export async function splitPdfChunk(parentChunk, bytes, reason, options) {
   }
 }
 
-// Cleanup must never replace the error that abandoned the split, so failures here are swallowed.
 async function abandonSplitChildren(store, parentChunk, childIds, failure) {
-  const abandon = store.discardSplitChunk
-    ? childId => store.discardSplitChunk(parentChunk.jobId, childId, { splitParentChunkId: parentChunk.id, workerId: failure.workerId })
-    : store.markChunkAbstractionFailed
-      ? childId => store.markChunkAbstractionFailed(parentChunk.jobId, childId, failure)
-      : null;
-  if (abandon) await Promise.allSettled(childIds.map(abandon));
+  if (!store.discardSplitChunk) return;
+  await Promise.allSettled(
+    childIds.map(childId => store.discardSplitChunk(parentChunk.jobId, childId, {
+      splitParentChunkId: parentChunk.id,
+      workerId: failure.workerId,
+    })),
+  );
 }
 
 export function computeRetryBackoff(attempt, retryAfterMs = 0) {

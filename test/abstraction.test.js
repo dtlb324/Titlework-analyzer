@@ -1799,7 +1799,7 @@ test('Bug fix: split child checksumSha256 matches child PDF bytes', async () => 
   }
 });
 
-test('Bug fix: partial PDF split marks created children failed when supersede fails', async () => {
+test('Bug fix: partial PDF split discards created children when supersede fails', async () => {
   const wholeChunk = {
     ...makeChunk({ id: 'chk_partial_split', sizeBytes: 1_200_000 }),
     pageStart: 1,
@@ -1820,6 +1820,12 @@ test('Bug fix: partial PDF split marks created children failed when supersede fa
     return child;
   };
   store.markChunkAbstractionSplitSuperseded = async () => null;
+  store.discardSplitChunk = async (_jobId, childId, { splitParentChunkId }) => {
+    const child = store.chunks.get(childId);
+    if (!child || child.splitParentChunkId !== splitParentChunkId || child.abstractionStatus !== 'pending') return null;
+    store.chunks.delete(childId);
+    return child;
+  };
 
   const { PDFDocument } = await import('pdf-lib');
   const pdf = await PDFDocument.create();
@@ -1839,8 +1845,8 @@ test('Bug fix: partial PDF split marks created children failed when supersede fa
 
   assert(createCalls === 2, `Expected two children before supersede failure, got ${createCalls}`);
   assert(result.status === 'failed' || result.status === 'retry_wait', `Expected failure after split supersede miss, got ${result.status}`);
-  const failedChildren = [...store.chunks.values()].filter(chunk => chunk.splitParentChunkId === 'chk_partial_split' && chunk.abstractionStatus === 'failed');
-  assert(failedChildren.length === 2, `Expected created split children to be marked failed, got ${failedChildren.length}`);
+  const remainingChildren = [...store.chunks.values()].filter(chunk => chunk.splitParentChunkId === 'chk_partial_split');
+  assert(remainingChildren.length === 0, `Expected created split children to be discarded, got ${remainingChildren.length}`);
 });
 
 test('Phase 4: /abstraction/process drains another batch when /abstraction/start hits its budget', async () => {
