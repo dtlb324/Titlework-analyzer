@@ -1332,13 +1332,15 @@ export async function splitPdfChunk(parentChunk, bytes, reason, options) {
 }
 
 async function abandonSplitChildren(store, parentChunk, childIds, failure) {
-  if (!store.discardSplitChunk) return;
-  await Promise.allSettled(
-    childIds.map(childId => store.discardSplitChunk(parentChunk.jobId, childId, {
+  await Promise.allSettled(childIds.map(async childId => {
+    if (!store.discardSplitChunk) {
+      return store.markChunkAbstractionFailed?.(parentChunk.jobId, childId, failure);
+    }
+    return store.discardSplitChunk(parentChunk.jobId, childId, {
       splitParentChunkId: parentChunk.id,
       workerId: failure.workerId,
-    })),
-  );
+    });
+  }));
 }
 
 export function computeRetryBackoff(attempt, retryAfterMs = 0) {
