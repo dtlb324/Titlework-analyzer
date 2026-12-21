@@ -1544,9 +1544,7 @@ TRAPS = [
 ]
 
 
-class SetRef(Flowable):
-    """Zero-size marker that tells the page footer which instrument it is on."""
-
+class FooterInstrumentMarker(Flowable):
     def __init__(self, idx):
         super().__init__()
         self.idx = idx
@@ -1597,7 +1595,7 @@ def build_pdf():
                                                      textColor="#8a1c1c"))]
     for i, ins in enumerate(INSTRUMENTS):
         story.append(PageBreak())
-        story.append(SetRef(i))
+        story.append(FooterInstrumentMarker(i))
         story.append(Paragraph(ins["title"], S_TITLE))
         if ins["subtitle"]:
             story.append(Paragraph(ins["subtitle"], S_SUB))

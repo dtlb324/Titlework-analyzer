@@ -24,7 +24,6 @@ function parseArgs(argv) {
     if (!arg.startsWith('--')) continue;
     const key = arg.slice(2);
     const next = argv[i + 1];
-    // An empty value (an unset shell variable) is still this flag's value, so main() falls back to the env.
     if (next === undefined || next.startsWith('--')) {
       args[key] = true;
     } else {
@@ -140,7 +139,7 @@ async function describeRevision({ project, region, revision }) {
 
 async function collectServiceFacts({ project, region, service, name, describeServiceFn = describeService, describeRevisionFn = describeRevision }) {
   const serviceJson = await describeServiceFn({ project, region, service });
-  // Only a ready revision is serving; the latest created one may have failed its health check.
+  // Cloud Run's latestCreatedRevisionName can name a revision that never became ready.
   const revisionName = serviceJson?.status?.latestReadyRevisionName;
   const revisionJson = revisionName ? await describeRevisionFn({ project, region, revision: revisionName }) : null;
   return {

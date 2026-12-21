@@ -1,6 +1,5 @@
 #!/usr/bin/env node
-// Usage: docker buildx imagetools inspect REF --raw | node scripts/resolve-image-digest.mjs PUSHED_DIGEST
-// Prints the digest Cloud Run reports for the deployed image.
+// Cloud Run reports the linux/amd64 image digest in status.imageDigest, not the pushed index digest.
 import { readFileSync } from 'fs';
 import { fileURLToPath } from 'url';
 

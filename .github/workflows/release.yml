@@ -15,10 +15,6 @@ env:
   API_SERVICE: ${{ vars.API_SERVICE }}
   WORKER_SERVICE: ${{ vars.WORKER_SERVICE }}
   GCP_RUNTIME_SERVICE_ACCOUNT: ${{ vars.GCP_RUNTIME_SERVICE_ACCOUNT }}
-  # Cloud Run deployment is opt-in. Set the repository variable
-  # DEPLOY_TO_CLOUD_RUN to `true` (plus the GCP_* variables in README "Deploy")
-  # to build, deploy, and verify. Without it, a tag validates the version, runs
-  # the tests, and publishes the GitHub Release only.
   DEPLOY_TO_CLOUD_RUN: ${{ vars.DEPLOY_TO_CLOUD_RUN }}
 
 jobs:
