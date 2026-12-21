@@ -418,10 +418,8 @@ let highDpiRereadInFlight = false;
 let lastFailedAbstractionContext = null;
 const sessionSourceFilesByJob = new Map();
 const sessionAbstractsByJob = new Map();
-// Intake runs as a serialized queue per drop zone ("lane"). Build is enabled only when the home lane is idle.
 let nextStageId = 1;
 let buildStarting = false;
-// Bumped each time this tab starts a run, so a slow boot-time resume check can tell it has been overtaken.
 let buildEpoch = 0;
 const intakeLanes = {
   home: { key: 'home', pending: 0, chain: Promise.resolve(), results: [], progressId: 'intakeProgress', summaryId: 'intakeSummary', list: () => files, render: () => renderFileList(), refresh: () => refreshBuildState() },
@@ -513,11 +511,8 @@ document.addEventListener('DOMContentLoaded', async () => {
   if (canLoadInitialRoute) applyRoute(parseRoute());
 });
 
-// The one API boundary for the job view, poller, actions, follow-ups and the password ping. It never throws and
-// never hands parser text to the UI: callers branch on `kind` and read `data` only when it is 'ok'.
 const isJsonObject = data => Boolean(data) && typeof data === 'object' && !Array.isArray(data);
 const isJobPayload = data => isJsonObject(data) && isJsonObject(data.job) && typeof data.job.id === 'string' && Boolean(data.job.id) && typeof data.job.status === 'string' && Boolean(data.job.status);
-// A job reply must be for the job that was asked for; a reply naming another id is unreadable, not that job.
 const isJobPayloadFor = jobId => data => isJobPayload(data) && data.job.id === jobId;
 const isResultPayload = data => isJsonObject(data) && isJsonObject(data.result) && typeof data.result.finalTitleOpinion === 'string' && Boolean(data.result.finalTitleOpinion.trim());
 
@@ -550,7 +545,6 @@ async function fetchApiJson(url, init = {}, validate = isJsonObject) {
   return { kind: 'ok', status, data };
 }
 
-// A server-provided error sentence, or a plain fallback. Never parser output.
 function apiErrorText(r, fallback) {
   const msg = r && isJsonObject(r.data) && typeof r.data.error === 'string' ? r.data.error.trim() : '';
   return msg && msg.length <= 300 ? msg : fallback;
@@ -581,8 +575,6 @@ function showPasswordGate() {
   if (gate) gate.style.display = 'block';
 }
 
-// Any 401 from the app's own API lands here: show the gate, forget the password, pause polling, and keep
-// everything else (staged files, drafts, the route) so re-entry picks up where the reader was.
 function handleUnauthorized(source) {
   clearStoredPassword();
   const state = activeJobPollState;
@@ -635,7 +627,6 @@ function showMain() {
   if (parseRoute().name === 'home') resumeLastAnalysisJob();
 }
 
-// Enter and the button can both fire; a second ping would cost a second strike toward the lockout.
 let passwordCheckInFlight = null;
 
 function checkPassword() {
@@ -643,7 +634,6 @@ function checkPassword() {
   const pw = document.getElementById('passwordInput').value.trim();
   if (!pw) return;
   persistPassword(pw);
-  // A poller paused by a 401 on the home view belongs to this tab's run; it resumes after re-entry.
   const paused = activeJobPollState && activeJobPollState.pausedForAuth && !activeJobPollState.cancelled ? activeJobPollState : null;
   passwordCheckInFlight = fetchApiJson('/api/analyze', {
     method: 'POST',
@@ -675,7 +665,6 @@ function checkPassword() {
 
 function resumePollerAfterAuth(paused) {
   if (!paused) return;
-  // On a job route, applyRoute -> loadJobView already starts a fresh poller for that job.
   if (parseRoute().name === 'job') return;
   if (activeJobPollState === paused && !paused.cancelled) {
     paused.pausedForAuth = false;
@@ -929,7 +918,7 @@ function intakeRejection(file) {
   return '';
 }
 
-// A PDF must carry a %PDF- header. Readers tolerate a little leading junk, so look in the first 1 KB.
+// Acrobat accepts the %PDF- header anywhere in the first 1024 bytes.
 async function hasPdfHeader(file) {
   if (typeof file?.slice !== 'function') return true;
   const bytes = new Uint8Array(await file.slice(0, 1024).arrayBuffer());
@@ -938,13 +927,10 @@ async function hasPdfHeader(file) {
   return head.includes('%PDF-');
 }
 
-// Shared intake core for both drop zones. Validates each file, stages what fits, and never stops on one
-// bad file. Returns one summary per selection: { offered, accepted, rejected:[{name,reason}], duplicates, overCap }.
 async function ingestUploadedFiles(newFiles, targetArray, onProgress, isStale = () => false) {
   const result = { offered: newFiles.length, accepted: [], rejected: [], duplicates: [], overCap: [], longPdfs: [] };
   const seen = new Set(targetArray.map(entry => intakeKey(entry.sourceFile || entry)));
   for (let i = 0; i < newFiles.length; i++) {
-    // A reset replaced the list being filled; reading the rest would only keep Build disabled for nothing.
     if (isStale()) break;
     const file = newFiles[i];
     if (targetArray.length >= MAX_FILES) {
@@ -991,8 +977,6 @@ async function ingestUploadedFiles(newFiles, targetArray, onProgress, isStale = 
   return result;
 }
 
-// Duplicate is a property of the current list, not of the moment a file arrived: the first staged copy of a
-// name+size+date is the original and later copies are flagged. Recomputed after every intake and removal.
 function markDuplicates(list) {
   const seen = new Set();
   list.forEach(entry => {
@@ -1058,14 +1042,10 @@ function getCheckpointStorage() {
   return null;
 }
 
-// The retry reads entry.localIndex and entry.abstract from every entry, so one bad entry breaks every retry.
 function isUsableCheckpointEntry(entry) {
   return Boolean(entry) && typeof entry === 'object' && Number.isInteger(entry.localIndex) && typeof entry.abstract === 'string';
 }
 
-// Older builds kept checkpoints in localStorage. Move each one that is still fresh into this tab's
-// sessionStorage so a retry after the upgrade reuses it, then remove the legacy copy. Expired, unreadable and malformed
-// ones are deleted. A fresh one that cannot be moved stays where it is.
 function migrateLegacyAbstractionCheckpoints() {
   const legacy = getStorage();
   const session = getCheckpointStorage();
@@ -1119,7 +1099,6 @@ function getFileFingerprint(file) {
 }
 
 const ABSTRACTION_CHECKPOINT_PREFIX = 'title-analyzer-abstraction:';
-// Checkpoints hold full document abstracts. They exist to resume a failed run soon after, so they expire.
 const ABSTRACTION_CHECKPOINT_TTL_MS = 24 * 60 * 60 * 1000;
 
 function getFileSignature(fileList, indexOffset, label) {
@@ -1226,12 +1205,10 @@ function applyRoute(route) {
   if (route.name === 'job') {
     loadJobView(route.jobId).catch(err => console.warn('Job view load failed', err));
   } else if (route.name === 'history') {
-    // A job opened from the job view polls only while its route is shown; this tab's own run keeps polling.
     if (activeJobPollState && activeJobPollState.scope !== 'run') stopJobPoller();
     renderRecentJobsView();
   } else {
     renderRecentJobsToolbar();
-    // Home stops a job view's route poller; the run this tab is driving keeps polling (its lifecycle owns it).
     if (!activeJobPollState || activeJobPollState.scope !== 'run') stopJobPolling();
     restoreDisplacedRunPoller();
   }
@@ -1289,7 +1266,6 @@ function renderJobHeader(job) {
   const el = document.getElementById('jobHeader');
   if (!el || !job) return;
   jobHeaderLatest = job;
-  // A poll re-render must not wipe a rename in progress; only Save, Cancel or Escape close the editor.
   if (jobNameEditor.jobId === job.id) return;
   if (jobNameEditor.jobId) jobNameEditor = { jobId: null };
   const info = statusInfo(job.status);
@@ -1336,7 +1312,6 @@ function renderJobHeader(job) {
 }
 
 let jobHeaderLatest = null;
-// The open rename editor. `token` identifies one opening of it; `saving` allows one Save in flight per editor.
 let jobNameEditor = { jobId: null };
 let jobNameEditorSeq = 0;
 
@@ -1399,8 +1374,6 @@ async function saveJobName(job, value) {
     showJobNameError('Enter a job name before saving.');
     return;
   }
-  // The editor this Save came from. Only that editor, still open on this job's route, may be closed or focused
-  // by the reply; a reply that lands after the reader moved on only updates the cached job.
   const editor = jobNameEditor.jobId === job.id ? jobNameEditor : null;
   if (editor && editor.saving) return;
   if (editor) editor.saving = true;
@@ -1416,8 +1389,6 @@ async function saveJobName(job, value) {
   if (editor) editor.saving = false;
   if (r.kind === 'ok') {
     updated = r.data.job;
-    // The home view's saved run pointer and job meta belong to the home run; a rename of any other job
-    // never replaces them.
     if (isHomeRunJob(updated.id)) {
       saveActiveJob(updated);
       renderJobMeta(updated);
@@ -1440,17 +1411,12 @@ async function saveJobName(job, value) {
     await applyJobToView(updated, () => isCurrentJobRoute(job.id));
     focusJobRenameControl();
   } else if (editor && jobNameEditor === editor) {
-    // The reader left this job's route with its editor open: the save is done, so the hidden editor closes
-    // without touching the page now shown.
     jobNameEditor = { jobId: null };
   } else if (isCurrentJobRoute(job.id) && !jobNameEditor.jobId) {
-    // Same job still shown with no editor open (it was canceled meanwhile): show the saved name, keep focus.
     renderJobHeader(updated);
   }
 }
 
-// True when this job is the one the home view runs or would resume. Renaming it refreshes that record;
-// renaming any other job never points the record somewhere else.
 function isHomeRunJob(jobId) {
   const homeId = (activeAnalysisRun && activeAnalysisRun.jobId) || activeJobId || loadSavedJobRecord()?.id || null;
   return Boolean(homeId) && homeId === jobId;
@@ -1494,7 +1460,6 @@ function resetHomeForNewJob() {
   clearProgressTimer();
   cancelAllAnalysisRuns();
   activeAnalysisRun = null;
-  // A build still waiting on POST /api/jobs has no run to cancel yet; the epoch bump tells it to stand down.
   buildEpoch += 1;
   buildStarting = false;
   highDpiRereadInFlight = false;
@@ -1600,7 +1565,6 @@ function renderJobProgressView(job) {
     lastJobProgressId = null;
     lastJobProgressPct = 0;
     if (wasShowingThisJob && rdMotionAllowed() && wrap.classList) {
-      // Processing -> results cross-fade: fade the progress card out, then drop it.
       const token = ++rdProgressLeave.token;
       rdProgressLeave = { jobId: job.id, at: Date.now(), token };
       wrap.classList.add('rd-leaving');
@@ -1639,7 +1603,6 @@ function renderJobProgressView(job) {
   if (listEl) listEl.innerHTML = '';
 }
 
-// Where a failed or canceled job stopped, from what it finished: uploads, then reading, then synthesis.
 function jobStoppedPhaseIndex(job) {
   const err = String(job.errorMessage || job.lastError || (typeof job.error === 'string' ? job.error : '')).toLowerCase();
   if (/synth|merge|opinion/.test(err)) return 2;
@@ -1658,7 +1621,6 @@ function jobStoppedPhaseIndex(job) {
 function renderJobStepper(job) {
   const el = document.getElementById('jobStepper');
   if (!el || !job) return;
-  // Finished jobs show results; an all-"Done" stepper adds nothing there.
   if (job.status === 'complete' || job.status === 'partial_failed') {
     el.style.display = 'none';
     return;
@@ -1666,7 +1628,6 @@ function renderJobStepper(job) {
   el.style.display = '';
   const phases = ['Upload', 'Abstract', 'Synthesize'];
   if (job.status === 'failed' || job.status === 'canceled') {
-    // A stopped job never shows "Next": phases are Done, Stopped here, or Not reached.
     const stopped = jobStoppedPhaseIndex(job);
     el.innerHTML = phases.map((p, i) => {
       const cls = i < stopped ? 'step-card done' : i === stopped ? 'step-card stopped' : 'step-card unreached';
@@ -1688,7 +1649,6 @@ function renderJobStepper(job) {
   }).join('');
 }
 
-// Known job-level error texts and codes, as sentences a landman can act on. Unknown text is never the headline.
 const JOB_ERROR_SENTENCES = [
   [/synthesis attempt limit|synthesis failed after \d+ attempts|final_merge_failed|merge.*attempt/i, 'Building the chain of title failed after several attempts.'],
   [/synthesis|final merge|merge failed/i, 'Building the chain of title failed.'],
@@ -1710,7 +1670,6 @@ function jobErrorSentence(raw) {
 function renderJobDetail(job) {
   const el = document.getElementById('jobDetail');
   if (!el || !job) return;
-  // The job row stores only a count; the names live on the saved result once it is loaded.
   const failed = failedDocumentList(job.failedDocuments).length
     ? failedDocumentList(job.failedDocuments)
     : failedDocumentList(rdLatestJob.jobId === job.id ? rdLatestJob.result?.failedDocuments : null);
@@ -1733,8 +1692,6 @@ function renderJobDetail(job) {
       </div>`;
     }
   }
-  // With the opinion on screen, its completeness block already states the failed count; only the file list
-  // (when the job has one) adds anything, so it folds into a disclosure instead of a second warning.
   const resultShown = (job.status === 'complete' || job.status === 'partial_failed') && rdJobIsShown(job.id);
   const failedItems = failed.map(d => `<li>${esc(d.originalFilename || d.name || d.id)}${d.lastError || d.errorMessage ? ` — ${esc(d.lastError || d.errorMessage)}` : ''}</li>`).join('');
   const failedLabel = `${failedCount} document${failedCount === 1 ? '' : 's'} failed to read.`;
@@ -1752,7 +1709,6 @@ function renderJobDetail(job) {
 
 let actionInFlight = false;
 
-// The last failed action for a job, shown inline under the action buttons (no alert()).
 let jobActionError = { jobId: null, text: '' };
 
 const JOB_ACTION_VERBS = {
@@ -1777,7 +1733,6 @@ async function runJobAction(job, endpointPath, opts = {}) {
       handleUnauthorized('action');
       return;
     }
-    // A reply that names another job is unreadable for this action, never applied to this job.
     if (r.kind === 'ok' && isJsonObject(r.data) && isJsonObject(r.data.job) && r.data.job.id !== job.id) {
       r.kind = 'invalid';
       r.data = null;
@@ -1788,7 +1743,6 @@ async function runJobAction(job, endpointPath, opts = {}) {
       return;
     }
     if (endpointPath === '/cancel') {
-      // Only the run the home view is driving resets home; any other job reloads to show its canceled state.
       const isHomeRun = Boolean(job.id) && (activeJobId === job.id || activeAnalysisRun?.jobId === job.id);
       if (isHomeRun) {
         handleJobCanceled();
@@ -1814,12 +1768,10 @@ async function runJobAction(job, endpointPath, opts = {}) {
 
 function renderJobActionError(jobId) {
   const el = document.getElementById('jobActionError');
-  // The element belongs to whichever job is on screen; another job's error must not land there.
   if (!el || !isCurrentJobRoute(jobId)) return;
   el.textContent = jobActionError.jobId === jobId ? jobActionError.text : '';
 }
 
-// The buttons last drawn into #jobActions, in display order (primary recovery first).
 let jobActionButtons = [];
 
 function renderJobActions(job) {
@@ -1837,7 +1789,6 @@ function renderJobActions(job) {
     });
   }
   if (job.status === 'partial_failed') {
-    // With an opinion already on screen, this rebuilds it; the label and confirm say so.
     const hasOpinion = rdJobIsShown(job.id);
     const n = failedDocs;
     const without = n ? `without the ${n} failed document${n === 1 ? '' : 's'}` : 'without the failed documents';
@@ -1861,7 +1812,6 @@ function renderJobActions(job) {
       onClick: () => runJobAction(job, '/synthesis/start'),
     });
   }
-  // The server keeps a complete job's opinion, so a re-read there would pay for an opinion it cannot save.
   if (isTerminal && job.status !== 'canceled' && job.status !== 'complete' && jobHasHighDpiCandidates(job)) {
     buttons.push({
       label: 'Re-read as high-DPI page images',
@@ -1892,9 +1842,6 @@ function renderJobActions(job) {
   });
 }
 
-// ---- Results dashboard (R1 executive layout) ----
-// parseTitleOpinion() is pure: markdown in, plain data out. renderResultsDashboard() escapes every
-// model-derived string. When the parse is not usable, callers fall back to the md() card.
 const RD_SECTION_RULES = [
   ['owners', /final ownership|ownership determination|^(current |mineral |record )?owner(ship|s)?( of record| schedule| table)?$/i],
   ['defects', /defect|curative/i],
@@ -1916,7 +1863,6 @@ function rdSectionKey(text) {
   return null;
 }
 
-// Known section names a standalone **bold** line may stand for. Anything else stays body text.
 const RD_BOLD_SECTION = /^(executive summary|summary|chain of title|run ?sheet|title defects?|title defects? (&|and) curative( requirements?)?|curative requirements?|defects (&|and) curative( requirements?)?|final ownership( determination)?|ownership determination|(opinion )?qualifications?( (&|and) limitations?)?|limitations?( (&|and) qualifications?)?)$/i;
 const RD_NONE_PHRASE = /^(none|n\/a|na|nil|null|—|–|-|--|none (identified|found|noted|listed)|no (title |known |material )?(defects?|issues?|curative)( (identified|found|noted|listed|required))?)\.?$/i;
 const RD_MAX_HEADING = 400;
@@ -1933,8 +1879,6 @@ function rdSplitRow(line) {
   return s.split('|').map(c => c.replace(/\u0000/g, '|').trim());
 }
 
-// Markdown heading without backtracking regexes: '#'..'####', a space, then text. Table rows
-// ('# | Date | ...') and the '# of owners' idiom are body text, not headings.
 function rdHashHeading(line) {
   if (line.charCodeAt(0) !== 35) return null;
   let level = 0;
@@ -1951,14 +1895,10 @@ function rdHashHeading(line) {
   return { level, text };
 }
 
-// A heading that names one of the opinion's own sections exactly ('1. Chain of Title (runsheet)').
 const rdIsSectionName = text => RD_BOLD_SECTION.test(String(text).replace(/^\d+[.)]\s*/, '').replace(/\s*\([^)]*\)$/, '').replace(/\s+/g, ' ').trim());
 
-// A deeper heading that is just the plain name of the defects or chain section ('### Defects',
-// '## Chain of Title Analysis') starts that section. Anything with more words stays body text.
 const RD_LOOSE_SECTION = /^(?:(?:title )?defects?(?: table| list| summary| analysis)?|curative(?: requirements?)?|chain of title(?: analysis| table| summary| detail)?|chain)$/i;
 const rdIsLooseSection = text => RD_LOOSE_SECTION.test(String(text).replace(/^\d+[.)]\s*/, '').replace(/\s+/g, ' ').trim());
-// Words that only label a section. A heading made of nothing else adds no text of its own.
 const RD_LABEL_WORDS = /\b(?:title|defects?|curative|requirements?|table|list|summary|analysis|and|of|chain|ownership|owners?|final|determination|qualifications?|opinion|executive)\b|[&:\s]/gi;
 const rdIsLabelOnly = text => !String(text).replace(RD_LABEL_WORDS, '');
 
@@ -1972,8 +1912,6 @@ function rdBoldHeading(line) {
 
 const rdNormHeader = cells => cells.map(c => String(c).replace(/[*_`]/g, '').trim().toLowerCase()).join('|');
 
-// Reads every pipe table in a section. A header row that repeats, or a new header followed by a
-// separator row, starts a new table instead of becoming a data row.
 function rdReadTable(lines) {
   const tables = [];
   const notes = [];
@@ -2001,7 +1939,6 @@ function rdReadTable(lines) {
   return { header: first ? first.header : null, rows: first ? first.rows : [], tables, notes };
 }
 
-// D-1, D1., D1:, **D01** -> D1. Anything else is returned trimmed.
 function rdNormId(text) {
   const t = String(text || '').replace(/[*_`]/g, '').trim();
   const m = t.match(/^([A-Za-z]{1,3})\s{0,3}[-–]?\s{0,3}0*(\d{1,3})[.:)]?$/);
@@ -2045,8 +1982,6 @@ function rdBullets(lines) {
   return items.filter(Boolean);
 }
 
-// Ownership decimals. Commas: '0,5' is a decimal comma only when that reading is a valid share
-// (<= 1) and the thousands reading is not; any other comma is unreadable rather than guessed.
 function rdParseNumber(text) {
   const s = String(text ?? '').replace(/\s/g, '');
   if (!s || s.length > 40) return null;
@@ -2077,23 +2012,18 @@ function rdTrimNum(n) {
   return String(Math.round(n * 1e8) / 1e8);
 }
 
-// The share one owner row claims. The decimal is the primary reading and the interest fraction the
-// fallback, but when both are readable they must agree to the decimal's own rounding. A negative
-// decimal or a disagreement makes the row unreadable (value null + issue) instead of picking a side.
 function rdOwnerShare(decimal, interest) {
   const dec = rdParseNumber(decimal);
   const frac = rdParseFraction(interest);
   if (dec != null && dec < 0) return { value: null, issue: 'negative' };
   if (dec != null && frac != null) {
     const places = Math.min(8, Math.max(1, ((String(decimal).replace(',', '.').match(/\.(\d+)/) || [])[1] || '').length));
-    // A one-place decimal sitting exactly halfway ('0.7' for 3/4) is not accepted as a rounding.
     const slack = places === 1 ? -1e-9 : 1e-9;
     if (Math.abs(dec - frac) > 0.5 * 10 ** -places + slack) return { value: null, issue: 'conflict' };
   }
   return { value: dec ?? frac, issue: '' };
 }
 
-// Small stable string hash (FNV-1a) for animation keys, so the seen-set stays small.
 function rdHash(text) {
   const s = String(text ?? '');
   let h = 0x811c9dc5;
@@ -2104,9 +2034,6 @@ function rdHash(text) {
   return (h >>> 0).toString(36);
 }
 
-// 'D1; unreleased 1937 mortgage' -> ids ['D1'], other 'unreleased 1937 mortgage'. A token is an id only
-// when it is a defect the opinion lists or follows the prompt's own D# numbering; 'Doc3', 'p3' and
-// 'V1' stay in the text. Whatever is not an id is kept, never dropped.
 function rdDefectIds(text, known = new Set()) {
   const t = String(text || '').trim();
   if (RD_EMPTY_CELL.test(t)) return { ids: [], other: '' };
@@ -2151,8 +2078,6 @@ function parseTitleOpinion(markdown) {
         current = null;
         continue;
       }
-      // A deeper heading that is not a section name ('### Missing records' under a section) belongs
-      // to the open section. It must neither close it nor switch to a section its words resemble.
       if (hashHeading && current && hashHeading.level > current.level && !rdIsSectionName(text) && !rdIsLooseSection(text)) {
         if (!(key === current.key && rdIsLabelOnly(text))) current.lines.push(`**${text}**`);
         continue;
@@ -2231,8 +2156,6 @@ function parseTitleOpinion(markdown) {
           curative: rdCell(row, c.curative),
           source: rdCell(row, c.source),
         };
-        // 'None' / 'No title defects identified' placeholder rows are not defects. Only a written
-        // placeholder says there are none; a row of empty cells says nothing.
         if (rdIsNoneCell(d.defect) && rdIsNoneCell(d.curative)) {
           if (d.defect || d.curative) out.defectNone = true;
           return;
@@ -2269,7 +2192,6 @@ function parseTitleOpinion(markdown) {
         const royalty = RD_EMPTY_CELL.test(royaltyRaw) ? '' : royaltyRaw;
         const subject = rdDefectIds(rdCell(row, c.subject), defectById);
         const { value, issue } = rdOwnerShare(decimal, interest);
-        // Royalty-only means no mineral interest at all, not an unreadable one.
         const royaltyOnly = Boolean(royalty) && (value === 0 || (value == null && RD_EMPTY_CELL.test(interest) && RD_EMPTY_CELL.test(decimal)));
         const unreconciled = /^(the\s+)?(unknown|heirs|estate of|unidentified)\b/i.test(name)
           || /unreconciled|unknown|undetermined|tbd/i.test(`${interest} ${decimal}`)
@@ -2287,11 +2209,6 @@ function parseTitleOpinion(markdown) {
   return out;
 }
 
-// The reconciled figure the executive summary states, read clause by clause so negation and
-// bounds are never mistaken for the figure itself. kinds: reconciled ('87.5% reconciled'),
-// open ('12.5% cannot be reconciled', '50% unreconciled'), bounded ('not 100%', 'less than 100%',
-// 'about 90%'). Only a lone, unqualified 'reconciled' figure becomes the stated percent; anything
-// else is carried as a quoted claim so the KPI can show the opinion's own words.
 const RD_PCT_LEAD = /\b(?:not|never|no longer|none of|far from|close to|essentially|virtually|practically|mostly|largely|partly|partially|short of|less than|fewer than|under|below|at most|no more than|up to|more than|over|above|at least|exceeds?|about|approximately|approx\.?|roughly|nearly|almost)\b|n['’]t\b/i;
 const RD_PCT_TRAIL = /\b(?:except(?:ing)?|excluding|exclusive of|other than|apart from|aside from|save for|but not|subject to|provided|unless|however|although|though|contingent|pending|until|with the exception)\b/i;
 const RD_PCT_HEDGE = /(?:\bnot(?:\s+(?:yet|fully|quite|completely|entirely|even))?|\bnever|\bno longer|n['’]t(?:\s+yet)?|\bless than|\bfewer than|\bunder|\bbelow|\bat most|\bno more than|\bup to|\bmore than|\bover|\babove|\bat least|\bexceeds?|\babout|\bapproximately|\bapprox\.?|\broughly|\bnearly|\balmost|\bshort of)\s+$/i;
@@ -2311,10 +2228,6 @@ function rdLastMatchStart(re, text) {
   return last;
 }
 
-// A hedge word qualifies the figure only inside its own clause: 'not 100%' does, 'Although not all
-// instruments were recorded, title is 100%' does not. A comma or conjunction between the hedge and
-// the figure ends its reach, unless only a short aside sits between ('not, however, 100%').
-// Only a bounded window before the figure is read, so a long sentence of figures stays linear.
 function rdPctHedged(text, index) {
   const before = text.slice(Math.max(0, index - RD_PCT_WINDOW), index);
   if (RD_PCT_HEDGE.test(before.slice(-30))) return true;
@@ -2358,8 +2271,6 @@ function rdSummaryClaim(items) {
   if (stated.length === 1) {
     const clash = open.find(c => c.pct != null && Math.abs(c.pct + stated[0] - 100) > 0.05) || bounded.find(c => c.pct === stated[0]);
     if (clash) return { state: 'conflict', pct: null, openPct: null, figures: [stated[0], clash.pct], quote: quote(clash) };
-    // An open claim with no figure ('Title cannot be reconciled') is never a clean stated figure.
-    // Beside 100% it contradicts it; beside a smaller figure it qualifies it ('the remainder cannot be...').
     const unquantified = open.find(c => c.pct == null);
     if (unquantified) {
       return { state: stated[0] === 100 ? 'conflict' : 'qualified', pct: null, openPct: null, figures: stated[0] === 100 ? [100] : [], quote: quote(unquantified) };
@@ -2384,7 +2295,6 @@ function rdOpinionStats(p) {
   else if (unreadable.some(o => o.issue)) reconciledWhy = `${rdPlural(unreadable.length, 'owner row')} with a negative share or an interest that disagrees with its decimal`;
   else if (unreadable.length) reconciledWhy = `${unreadable.length} decimal${unreadable.length === 1 ? '' : 's'} not numeric`;
   else if (total <= 0) reconciledWhy = 'No mineral decimals';
-  // Over-allocated shares have no honest percentage: dividing by the inflated total invents one.
   else if (total > 1 + 1e-6) reconciledWhy = `Shares total ${rdTrimNum(total)}, more than the whole`;
   else reconciledPct = Math.round((total - unrec) * 1000) / 10;
   const summaryClaim = rdSummaryClaim(p.summary);
@@ -2397,7 +2307,6 @@ function rdOpinionStats(p) {
     reconciledWhy,
     summaryPct,
     summaryClaim,
-    // Unnormalised reconciled share when the table is over-allocated (shown next to the warning).
     overReconciled: total > 1 + 1e-6 && !unreadable.length ? Math.round((total - unrec) * 1e8) / 1e8 : null,
     decimalTotal: Math.round(total * 1e8) / 1e8,
     sumState: !owners.length || unreadable.length ? 'unknown' : Math.abs(total - 1) <= 1e-6 ? 'whole' : total < 1 ? 'under' : 'over',
@@ -2407,8 +2316,6 @@ function rdOpinionStats(p) {
     royaltyOwners: owners.filter(o => o.royalty).length,
     divestedOwners: owners.filter(o => o.value === 0 && !o.royalty).length,
     defectCount: (p.defects || []).length,
-    // listed: table rows. prose: the section has text but no rows, so the count is unknown, not zero.
-    // none: the section says so in words. unknown: the section is present but empty, which says nothing.
     defectsState: !(p.sections || []).includes('defects') ? 'missing' : (p.defects || []).length ? 'listed' : (p.defectProse || []).length ? 'prose' : p.defectNone ? 'none' : 'unknown',
     severity: sev,
     chainCount: (p.chain || []).length,
@@ -2418,7 +2325,6 @@ function rdOpinionStats(p) {
   };
 }
 
-// Escape, then allow **bold** only.
 function rdInline(text) {
   return esc(text).replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>');
 }
@@ -2488,8 +2394,6 @@ const RD_DEFECTS_OPEN_MAX = 8;
 const RD_CHAIN_TOOLS_MIN = 12;
 const rdAnimatedKeys = new Set();
 let rdLastJobRender = { el: null, sig: '', jobId: null };
-// The job and result most recently handed to renderJobResults. A follow-up that finishes later redraws
-// from this, never from the result its click handler closed over.
 let rdLatestJob = { jobId: null, job: null, result: null };
 
 function rdShouldAnimate(key) {
@@ -2498,9 +2402,6 @@ function rdShouldAnimate(key) {
   return true;
 }
 
-// The Reconciled KPI. The opinion's own stated figure wins over the table math, and any
-// disagreement (or an over-allocated table) is shown as a warning instead of a clean number.
-// Never a green 100% while defects are open. sub/warn are escaped HTML.
 function rdReconciledKpi(p) {
   const st = p.stats;
   const stated = st.summaryPct;
@@ -2518,9 +2419,6 @@ function rdReconciledKpi(p) {
   const tone = pct => (pct === 100 && defects ? '' : 'teal');
   const overFacts = `shares total ${esc(rdTrimNum(st.decimalTotal))} of the whole${st.overReconciled != null ? `, ${esc(rdTrimNum(st.overReconciled))} reconciled` : ''}`;
   const overWarn = `Ownership table is over-allocated: ${overFacts}`;
-  // The opinion's own words contradict or qualify the figure ('not 100% reconciled', two different
-  // percentages): show them, never a clean number. An 'N% cannot be reconciled' that the table
-  // complements is consistent and falls through to the table figure.
   const complements = claim.state === 'qualified' && claim.openPct != null && computed != null && Math.abs(claim.openPct + computed - 100) <= 0.05;
   if ((claim.state === 'conflict' || claim.state === 'qualified') && !complements) {
     const said = claim.state === 'conflict'
@@ -2536,7 +2434,6 @@ function rdReconciledKpi(p) {
     else if (computed != null && Math.abs(computed - stated) > 0.05) warn = `Ownership table computes ${esc(rdFmtPct(computed))}; check before relying on either`;
     else if (computed == null) sub.push(`table not computed (${esc(st.reconciledWhy.toLowerCase())})`);
     else sub.push(...openParts(stated));
-    // The donut is drawn from the table, so it only repeats the stated figure when the table agrees.
     const verified = !warn && computed != null;
     return { state: warn ? 'mismatch' : 'stated', value: stated, text: '', tone: warn ? 'amber' : verified ? tone(stated) : '', sub, warn, center: verified ? stated : null, centerLabel: warn ? (over ? 'OVER 1/1' : 'CHECK TABLE') : 'RECONCILED' };
   }
@@ -2545,17 +2442,12 @@ function rdReconciledKpi(p) {
   return { state: 'unknown', value: null, text: '—', tone: '', sub: [esc(st.reconciledWhy)], warn: '', center: null, centerLabel: 'RECONCILED' };
 }
 
-// ' Vol. 9, Pg 9 ' -> ' vol 9 pg 9 ' (padded so includes() matches whole tokens only).
 function rdRefKey(text) {
   const t = String(text || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim()
     .split(' ').map(w => (/^(?:pages?|pgs?|pp)$/.test(w) ? 'p' : w === 'volume' ? 'vol' : w)).join(' ');
   return t ? ` ${t} ` : '';
 }
 
-// Chain row index a defect cites, or -1. 'Doc 2' is the upload order and the chain '#' is
-// chronological, so a bare number is never enough. Link only on an explicit pointer: the defect
-// gives one row's full recording reference, or the chain has its own source-doc column and the
-// defect's source doc matches exactly one row. Year and instrument wording is never a pointer.
 function rdChainIndex(chain) {
   return chain.map(r => {
     const nums = String(r.ref || '').match(/\d+/g) || [];
@@ -2580,7 +2472,6 @@ function rdMatchChainRow(d, index) {
   const byRef = only(r => r.ref && hay.includes(r.ref));
   const byDoc = d.sourceDoc ? only(r => r.doc === d.sourceDoc) : -1;
   if (byRef === -2) return -1;
-  // Two explicit pointers that name different rows are a disagreement, not a link.
   if (byRef >= 0) return byDoc >= 0 && byDoc !== byRef ? -1 : byRef;
   return Math.max(byDoc, -1);
 }
@@ -2593,10 +2484,8 @@ function renderResultsDashboard(p, rawMarkdown, opts = {}) {
   let cardIdx = 0;
   const enter = () => `rd-enter" style="--i:${cardIdx++}`;
 
-  // Hero
   const [lead, ...restSummary] = p.summary;
   const kpi = rdReconciledKpi(p);
-  // The headline figure takes the KPI's colour, so the two never disagree.
   const headline = lead
     ? rdInline(lead)
       .replace(kpi.value == null ? /(?!)/ : /\d{1,3}(?:\.\d+)?%\s*reconciled/i, m => `<span class="${/teal/.test(kpi.tone) ? 'ok' : 'warn'}">${m}</span>`)
@@ -2633,7 +2522,6 @@ function renderResultsDashboard(p, rawMarkdown, opts = {}) {
     ${kpis}
   </section>`;
 
-  // Ownership
   const donut = rdDonut(p, pid, kpi);
   let colorIdx = 0;
   const swatchFor = o => {
@@ -2661,7 +2549,6 @@ function renderResultsDashboard(p, rawMarkdown, opts = {}) {
     ? `<div class="legend"><span class="rd-swatch hatch"></span>Hatched = unreconciled${esc(legendWhy)}</div>`
     : st.sumState === 'under' ? '<div class="legend"><span class="rd-swatch" style="background:#cbd5e1"></span>Grey = unaccounted interest</div>' : '';
   const places = Math.max(0, ...p.owners.map(o => ((o.decimal.split('.')[1] || '').match(/^\d+/) || [''])[0].length));
-  // data-label lets the phone layout stack each owner as a small card with the share always in view.
   const ownerRows = p.owners.map(o => `<tr class="${o.value === 0 && !o.royalty ? 'muted-row' : ''}">
       <td data-label="Owner"><div class="rd-owner">${swatchFor(o)}<div><b>${rdInline(o.name || '—')}</b>${ownerNote(o)}</div></div></td>
       <td class="num rd-frac" data-label="Interest">${rdInline(o.interest || '—')}</td>
@@ -2682,11 +2569,9 @@ function renderResultsDashboard(p, rawMarkdown, opts = {}) {
     ${(p.notes.owners || []).length ? `<p class="rd-note">${p.notes.owners.map(rdInline).join('<br>')}</p>` : ''}
   </section>`;
 
-  // Defects
   let defectsCard = '';
   if (p.sections.includes('defects')) {
     const chainIndex = rdChainIndex(p.chain);
-    // Long defect lists start collapsed to their titles; eight or fewer start open.
     const defectsOpen = p.defects.length <= RD_DEFECTS_OPEN_MAX;
     const cards = p.defects.map(d => {
       const affected = p.owners.filter(o => o.subjectTo.some(id => id.toUpperCase() === d.id.toUpperCase()));
@@ -2717,7 +2602,6 @@ function renderResultsDashboard(p, rawMarkdown, opts = {}) {
     </section>`;
   }
 
-  // Chain
   let chainCard = '';
   if (p.sections.includes('chain')) {
     const rows = p.chain.map((r, idx) => `<tr id="${pid}-chain-${idx}" class="${r.flags.length ? 'flagged' : ''}">
@@ -2728,8 +2612,6 @@ function renderResultsDashboard(p, rawMarkdown, opts = {}) {
       <td class="bal rd-mono">${rdInline(r.balance || '—')}</td><td>${rdFlagChips(r.flags)}</td></tr>`).join('');
     const aside = [rdPlural(st.chainCount, 'instrument'), span, st.flaggedCount ? `${st.flaggedCount} flagged` : ''].filter(Boolean).join(' · ');
     const flaggedRows = p.chain.filter(r => r.flags.length).length;
-    // Long chains get a flagged-only filter and a text search. They only hide rows on screen; the PDF reads the
-    // full opinion text, so every row still exports.
     const tools = p.chain.length >= RD_CHAIN_TOOLS_MIN ? `<div class="rd-chain-tools" data-rd-chain-tools="${pid}">
         <div class="rd-seg-group" role="group" aria-label="Rows shown">
           <button type="button" class="rd-seg-btn" data-rd-chain-filter="all" aria-pressed="true">All</button>
@@ -2752,16 +2634,13 @@ function renderResultsDashboard(p, rawMarkdown, opts = {}) {
     </section>`;
   }
 
-  // Qualifications
   const qualsCard = p.qualifications.length ? `<section class="card ${enter()}" aria-labelledby="${pid}-q">
       <div class="rd-card-head"><h3 id="${pid}-q" tabindex="-1">Opinion qualifications</h3></div>
       <dl class="rd-quals">${p.qualifications.map(q => `<dt>${esc(q.label || 'Note')}</dt><dd>${rdInline(q.text)}</dd>`).join('')}</dl>
     </section>` : '';
 
-  // Full text stays in the DOM as the .analysis-card the PDF export reads.
   const raw = `<details class="rd-raw ${enter()}"${opts.rawOpen ? ' open' : ''}><summary>Full opinion text</summary><div class="analysis-card"><div class="ac">${md(String(rawMarkdown))}</div></div></details>`;
 
-  // Section jump bar: buttons, not #anchors, because the hash is the app's router.
   const jumps = [
     ['Summary', `${pid}-exec`, true],
     ['Ownership', `${pid}-own`, true],
@@ -2784,7 +2663,6 @@ function rdRawIsOpen(root) {
   }
 }
 
-// True while this job's results are the ones on screen (the reader has not moved to another job).
 function rdJobIsShown(jobId) {
   return rdLastJobRender.jobId === jobId && rdLastJobRender.el === document.getElementById('jobResults');
 }
@@ -2800,7 +2678,6 @@ function rdMotionAllowed() {
   }
 }
 
-// Counts KPI values up from 0. Final text is already in the markup and is restored at the end.
 function rdAnimateCounts(root) {
   if (!root || typeof root.querySelectorAll !== 'function' || !rdMotionAllowed()) return;
   const ease = p => 1 - Math.pow(1 - p, 3);
@@ -2823,7 +2700,6 @@ function rdAnimateCounts(root) {
   });
 }
 
-// Applies the chain filter (All / Flagged only) and search text to one dashboard's chain rows.
 function rdApplyChainFilter(tools) {
   const card = tools && typeof tools.closest === 'function' ? tools.closest('section') : null;
   if (!card) return;
@@ -2905,7 +2781,6 @@ function rdHandleClick(e) {
     const row = document.getElementById(go.getAttribute('data-rd-goto'));
     if (!row || typeof row.scrollIntoView !== 'function') return;
     if (row.hidden) {
-      // The cited row is filtered out; show every row again so the jump lands on it.
       const tools = row.closest('section') && row.closest('section').querySelector('[data-rd-chain-tools]');
       if (tools) {
         tools.querySelectorAll('[data-rd-chain-filter]').forEach(b => b.setAttribute('aria-pressed', String(b.getAttribute('data-rd-chain-filter') === 'all')));
@@ -2929,8 +2804,6 @@ function rdBarStatus(parsed) {
   return `Draft · ${n ? rdPlural(n, 'open defect') : 'no open defects'}`;
 }
 
-// Completeness notices are one list. The dashboard renders it and the PDF export prints the same list,
-// so a caveat the reader saw can never be missing from the file they download.
 function rdCompletenessNotices(job, result) {
   const notices = [];
   const seen = new Set();
@@ -3013,17 +2886,12 @@ function renderJobResults(job, result) {
   const failedDocs = Array.isArray(result.failedDocuments) ? result.failedDocuments : [];
   const synthesisDriver = result.synthesisDriver
     || (warnings.some(w => String(w) === 'synthesis_driver:browser') ? 'browser' : 'server');
-  // One consolidated completeness block (also printed by downloadPDF) instead of separate warning boxes.
   const noticeHtml = rdNoticeBlock(rdCompletenessNotices(job, result), rdDocumentsAnalyzedLine(job));
   const opinionText = String(result.finalTitleOpinion);
   rdLatestJob = { jobId: job.id, job, result };
-  // The poller applies a finished job twice (onUpdate + onTerminal). Re-writing identical markup
-  // would cut the entrance animation short, so keep the DOM when nothing visible changed. The key
-  // holds the full opinion text and every job field the render reads.
   const renderSig = JSON.stringify([job.id, opinionText, warnings, failedDocs.length, synthesisDriver, job.totalDocuments ?? null, job.completedDocuments ?? null, failedDocumentCount(job.failedDocuments)]);
   const sameJobShown = rdLastJobRender.el === el && rdLastJobRender.jobId === job.id && Boolean(el.innerHTML);
   const sameAsShown = sameJobShown && rdLastJobRender.sig === renderSig;
-  // Keep the reader's open/closed choice on 'Full opinion text' across re-renders of the same job.
   const rawOpen = sameJobShown && rdRawIsOpen(el);
   const parsed = parseTitleOpinion(opinionText);
   const animate = !sameAsShown && parsed.ok && rdShouldAnimate(`job:${job.id}:${rdHash(opinionText)}`);
@@ -3069,7 +2937,6 @@ function renderJobResults(job, result) {
     }
     if (btn) {
       btn.onclick = () => submit();
-      // The Ask button is shared across jobs; show this job's own in-flight state.
       const busy = jobFollowupsInFlight.has(job.id);
       btn.disabled = busy;
       btn.textContent = busy ? 'Asking…' : 'Ask';
@@ -3080,8 +2947,6 @@ function renderJobResults(job, result) {
   }
 }
 
-// Follow-ups waiting on an answer or that failed, per job: [{ id, question, state: 'pending'|'error', message }].
-// Answered pairs live in jobFollowupHistoryByJob; these never enter it, so a failure leaves no blank answer.
 const jobFollowupPendingByJob = new Map();
 let jobFollowupSeq = 0;
 const FOLLOWUP_EMPTY_MESSAGE = 'The answer came back empty. Try asking again.';
@@ -3108,7 +2973,6 @@ function announceJobFollowup(text) {
   if (el) el.textContent = text;
 }
 
-// Brings the new answer into view without moving focus (the reader may be typing the next question).
 function revealLatestFollowup(container) {
   if (!container) return;
   const cards = typeof container.querySelectorAll === 'function' ? container.querySelectorAll('.analysis-card') : [];
@@ -3125,7 +2989,6 @@ async function submitJobFollowup(job, result, questionOverride) {
   jobFollowupsInFlight.add(job.id);
   btn.disabled = true;
   btn.textContent = 'Asking…';
-  // The same question asked again replaces its failed card; it never stacks a duplicate.
   const waiting = (jobFollowupPendingByJob.get(job.id) || []).filter(p => p.question !== q);
   const entry = { id: ++jobFollowupSeq, question: q, state: 'pending', message: '' };
   waiting.push(entry);
@@ -3184,8 +3047,6 @@ async function submitJobFollowup(job, result, questionOverride) {
       btn.textContent = 'Ask';
     }
   }
-  // Stored either way; only redraw if this job is still the one on screen, so a late answer never paints
-  // job A over job B.
   if (!rdJobIsShown(job.id)) return;
   if (entry.state === 'pending') {
     if (input && input.value.trim() === q) input.value = '';
@@ -3205,8 +3066,6 @@ function isCurrentJobRoute(jobId) {
   return route.name === 'job' && route.jobId === jobId;
 }
 
-// The job view's result area: loading -> ready | unavailable(reason). `refreshFailed` marks a ready result whose
-// re-fetch failed; the result stays on screen under a banner. Header "Download PDF" reads this, not job status.
 let jobResultView = { jobId: null, state: 'idle', reason: '', refreshFailed: false };
 
 function setJobResultView(jobId, state, extra = {}) {
@@ -3248,7 +3107,6 @@ function clearJobViewBody() {
   renderJobConnStatus(null);
 }
 
-// The header for a job that could not be shown: not found (with Remove from Recent Jobs) or a load error with Retry.
 function renderJobLoadProblem(jobId, kind, message) {
   const headerEl = document.getElementById('jobHeader');
   clearJobViewBody();
@@ -3280,10 +3138,8 @@ async function loadJobView(jobId) {
     noteDisplacedRunPoller();
     stopJobPoller();
   }
-  // The placeholder replaces any open rename input, so the editor closes with it; otherwise the header never redraws.
   jobNameEditor = { jobId: null };
   if (headerEl) headerEl.innerHTML = '<div style="color:#64748b" role="status">Loading job…</div>';
-  // Another job's results and action buttons must not sit under this job's header while it loads.
   if (rdLastJobRender.jobId && rdLastJobRender.jobId !== jobId) renderJobResults({ id: jobId }, null);
   if (jobActionButtons.length) {
     jobActionButtons = [];
@@ -3302,7 +3158,6 @@ async function loadJobView(jobId) {
     return;
   }
   if (r.kind !== 'ok') {
-    // A transient failure must not drop Home's run poller for good; a missing job has nothing to resume.
     if (r.kind !== 'not_found') noteDisplacedRunPoller();
     stopJobPoller();
     renderJobLoadProblem(jobId, r.kind, r.kind === 'not_found' ? '' : apiFailureSentence(r, 'load this job'));
@@ -3313,12 +3168,9 @@ async function loadJobView(jobId) {
   await applyJobToView(job, stillCurrent);
   if (!stillCurrent()) return;
   if (!TERMINAL_STATUSES.has(job.status)) {
-    // Work this tab is driving keeps its poller across navigation (the leave guard covers it); any other job
-    // polls only while its route is on screen.
     const scope = activeAnalysisRun && activeAnalysisRun.jobId === jobId ? 'run' : 'route';
     if (scope !== 'run') noteDisplacedRunPoller();
     startJobPoller(jobId, jobUpdate => {
-      // onTerminal renders the final state; rendering it here too would fetch the result twice at once.
       if (TERMINAL_STATUSES.has(jobUpdate.status)) return;
       if (isCurrentJobRoute(jobId)) return applyJobToView(jobUpdate, () => isCurrentJobRoute(jobId));
     }, async terminalJob => {
@@ -3352,7 +3204,6 @@ const RESULT_UNAVAILABLE_REASONS = {
   invalid: 'The saved opinion came back empty or in a form this page could not read.',
 };
 
-// Fetches only the result. A failed re-fetch keeps the result already on screen for this job.
 async function loadJobResult(job, isCurrent = () => true) {
   if (!rdJobIsShown(job.id)) {
     setJobResultView(job.id, 'loading');
@@ -3376,8 +3227,6 @@ async function loadJobResult(job, isCurrent = () => true) {
     renderJobActions(job);
     return;
   }
-  // Any failed re-fetch of a result already on screen (404 included) keeps it under a banner; only a first load
-  // that finds nothing becomes "Result unavailable".
   if (rdJobIsShown(job.id)) {
     console.warn('Could not refresh the job result', r.kind, r.status);
     setJobResultView(job.id, 'ready', { refreshFailed: true, reason: r.kind === 'not_found' ? 'not_found' : '' });
@@ -3406,7 +3255,6 @@ function renderJobResultUnavailable(job, reason) {
 }
 const RECENT_JOBS_KEY = 'title-analyzer:recent-jobs:v1';
 const RECENT_JOBS_LIMIT = 20;
-// Per-row outcome of the last Recent Jobs refresh in this tab: 'updated' | 'not_found' | 'unknown'. Not stored.
 const recentJobsCheck = new Map();
 const COMPLETED_RECENT_JOB_STATUSES = new Set(['complete', 'partial_failed']);
 
@@ -3494,8 +3342,6 @@ function renderRecentJobsToolbar() {
   }
 }
 
-// Recent Jobs lists what this device last saw. Refresh asks the server for current status (at most 4 at a time)
-// and records only status and a checkedAt time; the per-row outcome lives in recentJobsCheck for this tab.
 let recentJobsRefresh = { running: false, summary: '' };
 const RECENT_JOBS_REFRESH_CONCURRENCY = 4;
 
@@ -3641,21 +3487,17 @@ function synthesisWorkflowSignature(status) {
   return `${status.complete || 0}|${status.failed || 0}|${status.processing || 0}|${status.retry_wait || 0}|${status.mergeInProgress ? 1 : 0}|${status.pending || 0}`;
 }
 
-// True while this poller is still the live one for its job: not stopped, not paused for the password, and
-// either this tab's own run or the job route on screen.
 function jobPollerOwnsWork(state) {
   if (!state || state.cancelled || state.pausedForAuth || jobPollerSuperseded(state)) return false;
   return state.scope === 'run' || isCurrentJobRoute(state.jobId);
 }
 
-// Another poller has replaced this one (a stopped poller is already marked cancelled).
 function jobPollerSuperseded(state) {
   return Boolean(activeJobPollState) && activeJobPollState !== state;
 }
 
 async function maybeKickStalledJobWorkflow(state, job) {
   if (!job || state.workflowKickInFlight) return;
-  // 'ready' is a finalized job whose abstraction start never landed (tab closed); the server runs it like the rest.
   const needsAbstraction = ['ready', 'abstracting', 'queued', 'planning'].includes(job.status);
   const needsSynthesis = job.status === 'synthesizing';
   if (!needsAbstraction && !needsSynthesis) {
@@ -3701,7 +3543,6 @@ async function maybeKickStalledJobWorkflow(state, job) {
       }
       shouldKick = state.workflowStallPolls >= WORKFLOW_STALL_THRESHOLD && pending > 0;
     }
-    // A poller that lost its route (or was stopped) while it waited never starts workflow work.
     if (!shouldKick || !jobPollerOwnsWork(state)) return;
     state.workflowStallPolls = 0;
     state.workflowKickInFlight = true;
@@ -3747,7 +3588,6 @@ function jobPollBackoff(state) {
   );
 }
 
-// One status line under the stepper: live (empty), reconnecting, or paused for the password.
 function renderJobConnStatus(state) {
   const el = document.getElementById('jobConnStatus');
   if (!el) return;
@@ -3763,7 +3603,6 @@ function renderJobConnStatus(state) {
   if (el.textContent !== text) el.textContent = text;
 }
 
-// A visibility change asks for an immediate tick; one already in flight schedules the next itself.
 async function runJobPollTick(state) {
   if (state.inFlight) return;
   state.inFlight = true;
@@ -3834,8 +3673,6 @@ async function pollJobOnce(state) {
   scheduleJobPoll(state, nextPollDelay(state));
 }
 
-// scope 'route': a job opened in the job view, polled only while its route is shown.
-// scope 'run': this tab's own run (home Build or resume); it survives navigation.
 function startJobPoller(jobId, onUpdate, onTerminal, scope = 'route') {
   stopJobPoller();
   activeJobPollState = {
@@ -3890,8 +3727,6 @@ function startJobPolling(jobId) {
   startJobPoller(jobId, job => renderPolledJobStatus(job), null, 'run');
 }
 
-// There is one poller slot, so opening another job in the job view replaces this tab's run poller. Remember
-// the run so Home can restart it; otherwise its progress freezes and nothing resumes it.
 function noteDisplacedRunPoller() {
   if (activeJobPollState && activeJobPollState.scope === 'run') displacedRunPollJobId = activeJobPollState.jobId;
 }
@@ -3938,7 +3773,6 @@ function getRequestedJobId() {
   }
 }
 
-// The saved record is { id, savedAt, driver }. driver 'browser' means the work only runs while this tab is open.
 function saveActiveJob(job, driver) {
   const storage = getStorage();
   if (!storage || !job?.id) return;
@@ -4014,7 +3848,6 @@ function dismissResumeNotice() {
   focusUploadZone('uploadZone');
 }
 
-// After a card or note the user dismissed disappears, focus lands on the drop zone instead of falling to <body>.
 function focusUploadZone(id) {
   const zone = document.getElementById(id);
   if (zone && typeof zone.focus === 'function') zone.focus();
@@ -4060,8 +3893,6 @@ function renderPolledJobStatus(job) {
   updateProgress(pct, `Job ${job.id}: ${jobPhaseLabel(job)}`, null);
 }
 
-// Job creation failures carry the HTTP status, and `unexpected` when the body was not the JSON job we need.
-// isStale reports a Home reset (or a newer build) since the caller started; a stale job is left unclaimed.
 async function createAnalysisJob(input, isStale = () => false) {
   const response = await fetch('/api/jobs', {
     method: 'POST',
@@ -4321,7 +4152,6 @@ async function readServerState(read, run) {
       return await read();
     } catch (err) {
       if (isAnalysisCanceled(run)) throw new Error('Job canceled.');
-      // Each 401 counts toward the server's five-strike password lockout, so it is never retried.
       if (Number(err?.status) === 401 || failures >= SERVER_READ_RETRY_DELAYS_MS.length) throw err;
       console.warn('Server job read failed; retrying', err);
       await sleep(SERVER_READ_RETRY_DELAYS_MS[failures]);
@@ -4329,9 +4159,6 @@ async function readServerState(read, run) {
   }
 }
 
-// Start endpoints are idempotent (they re-queue and tolerate status-transition conflicts), so a start that
-// failed ambiguously is retried with the same bounded backoff as reads. Definite answers are never retried:
-// 4xx, and 503 carrying the browser-fallback hint (server setup unavailable, nothing started).
 function isDefiniteStartAnswer(err) {
   if (err?.status === 503 && err.data?.fallback) return true;
   return typeof err?.status === 'number' && err.status < 500;
@@ -4472,8 +4299,6 @@ async function saveBrowserJobResult(jobId, result) {
   });
 }
 
-// The opinion is paid for and about to be shown. A failed save keeps it on screen with a notice rather than
-// failing the whole run.
 async function saveBrowserResultOrWarn(jobId, result) {
   try {
     await saveBrowserJobResult(jobId, result);
@@ -4560,7 +4385,6 @@ async function pollServerSynthesis(jobId, items, totalDocs, onProgress, run) {
       lastPreviewBytes = 0;
     }
     if (onProgress) onProgress(Math.min(99, pct), phaseLabel);
-    // The job status is the source of truth: a job that ended with no segment counts would otherwise poll for 25 minutes.
     const jobEnded = ['complete', 'partial_failed', 'failed'].includes(latest.job?.status) && !status.mergeInProgress;
     if (isServerSynthesisTerminal(status) || jobEnded) {
       return { ...latest, result: cachedResult || publicJobResultFromApi(latest) };
@@ -4762,8 +4586,6 @@ async function pollAnalysisJobOnce(jobId) {
 
 let resumeCheckedJobId = null;
 
-// On boot, a saved job becomes one of: a "finished" card, a "stopped" card (browser-driven work died with the
-// tab), live progress polling (durable server job), or nothing (confirmed missing: the stored id is cleared).
 async function resumeLastAnalysisJob() {
   const saved = loadSavedJobRecord();
   if (!saved || activeJobId === saved.id || resumeCheckedJobId === saved.id) return;
@@ -4787,7 +4609,6 @@ async function resumeLastAnalysisJob() {
     console.warn(`Could not resume durable job status (HTTP ${response.status}).`);
     return;
   }
-  // A run started in this tab while the check was in flight owns the page now; the old job must not take over.
   if (activeAnalysisRun || buildStarting || buildEpoch !== epoch) return;
   if (TERMINAL_STATUSES.has(job.status)) {
     renderResumeNotice('finished', job);
@@ -4807,8 +4628,6 @@ function handleFiles(newFiles) {
   return queueIntake(intakeLanes.home, newFiles);
 }
 
-// Each selection waits for the previous one, so files stage in selection order and Build stays off until
-// every queued selection has been read.
 function queueIntake(lane, newFiles) {
   const selection = Array.from(newFiles || []);
   if (!selection.length) return lane.chain;
@@ -4844,7 +4663,6 @@ function queueIntake(lane, newFiles) {
 }
 
 function announce(message) {
-  // Any newer message wins over a search result still waiting for typing to pause.
   if (queueView.announceTimer) cancelQueueViewAnnouncement();
   const el = document.getElementById('homeStatus');
   if (el) el.textContent = message;
@@ -4871,8 +4689,6 @@ function renderIntakeProgress(lane, n, total) {
   if (say && spoken) spoken.textContent = say;
 }
 
-// The visible counter ticks per file; screen readers hear only the start and each quarter, so 400 files do not
-// produce 400 announcements. The finish is announced by the intake summary in #homeStatus.
 function intakeProgressSpeech(lane) {
   const p = lane.progress;
   const step = p && p.total >= 8 ? Math.min(Math.floor((p.n / p.total) * 4), 4) : (p ? 0 : -1);
@@ -4968,15 +4784,12 @@ function refreshAddDocsState() {
   if (btn) btn.disabled = intakeLanes.additional.pending > 0 || !additionalFiles.length;
 }
 
-// Staged files are lost on reload. A run in progress from this tab pauses when the tab closes, whether the browser
-// does the work or a durable server job does: production runs with the worker loop off, so this tab drives it.
 function shouldWarnBeforeUnload() {
   if (activeAnalysisRun || buildStarting || highDpiRereadInFlight || hasLiveJobInThisTab()) return true;
   if (conversationHistory.length) return additionalFiles.length > 0 || intakeLanes.additional.pending > 0;
   return files.length > 0 || intakeLanes.home.pending > 0;
 }
 
-// Pollers start only for non-terminal jobs and stop themselves at complete, partial, failed or canceled.
 function hasLiveJobInThisTab() {
   const state = activeJobPollState;
   return Boolean(state && !state.cancelled && !TERMINAL_STATUSES.has(state.lastJob?.status));
@@ -5056,7 +4869,6 @@ function updateStageBar() {
   }
 }
 
-// Long names keep their tail (date, page range, extension) visible; CSS ellipsizes the head.
 function fileNameHtml(name) {
   const text = String(name || '');
   if (text.length <= 28) return `<span class="fn-start">${esc(text)}</span>`;
@@ -5105,7 +4917,6 @@ function showNeedsAttention() {
   if (filter && typeof filter.focus === 'function') filter.focus();
 }
 
-// Search results are spoken once typing pauses, so each keystroke does not queue its own announcement.
 const QUEUE_SEARCH_ANNOUNCE_DELAY_MS = 600;
 
 function announceQueueView(delayMs = 0) {
@@ -5130,7 +4941,6 @@ function cancelQueueViewAnnouncement() {
   queueView.announceTimer = null;
 }
 
-// Renders every staged file (selection order) that matches the search/type view, as one HTML string.
 function renderFileList() {
   const el = document.getElementById('fileList');
   const tools = document.getElementById('queueTools');
@@ -5233,7 +5043,6 @@ function showError(msg, actionHtml = '') {
     <div class="error-msg">
       <strong>${esc(title)}</strong><br>${esc(detail)}${actionHtml || ''}
     </div>`;
-  // #errorBox lives in the home view. A durable run moves the reader to its job view, so the notice goes there too.
   const route = parseRoute();
   if (route.name === 'job') {
     jobActionError = { jobId: route.jobId, text: [title, detail].filter(Boolean).join(' ') };
@@ -5242,7 +5051,6 @@ function showError(msg, actionHtml = '') {
 }
 function clearError() { document.getElementById('errorBox').innerHTML = ''; }
 
-// Moves the error into view next to the Build action. Browser-only APIs are guarded for the test VM.
 function focusErrorBox() {
   const box = document.getElementById('errorBox');
   if (!box) return;
@@ -6187,7 +5995,6 @@ async function rereadFlaggedPdfsAsHighDpi() {
     const tract = document.getElementById('tractDescription')?.value || '';
     const ctx = document.getElementById('contextNotes')?.value || '';
     updateProgress(88, 'Re-synthesizing chain of title after high-DPI re-read...', null);
-    // Passing the run lets Start New Job stop the billable synthesis calls.
     const synthesis = await hierarchicalSynthesis(documentAbstracts, tract, ctx, status => {
       updateProgress(92, status, null);
     }, run);
@@ -6222,7 +6029,6 @@ async function rereadFlaggedPdfsAsHighDpi() {
     };
     let savedResultOk = false;
     if (jobId) {
-      // The server validates counts against the job's own total, which can exceed this tab's file list.
       const jobTotalDocs = Number(currentJobData?.totalDocuments) || totalDocs;
       const reopened = await reopenJobForBrowserResult(jobId, currentJobData?.status, completedDocs, missingDocsCount, jobTotalDocs);
       savedResultOk = await saveBrowserResultOrWarn(jobId, exportResult);
@@ -6259,12 +6065,9 @@ async function rereadFlaggedPdfsAsHighDpi() {
   }
 }
 
-// A failed or partial_failed job cannot take a complete result directly, so a browser re-read moves it back to
-// synthesizing first. Counts are clamped so the PATCH passes validation (split PDFs can over-count failures).
 async function reopenJobForBrowserResult(jobId, status, completedDocs, failedCount, totalDocs) {
   if (status !== 'failed' && status !== 'partial_failed') return null;
   const completed = Math.min(completedDocs, Math.max(0, Number(totalDocs) || 0));
-  // Counts are written only after the result saves (applyReopenedCounts), so a failed save leaves them as they were.
   const patched = await safePatchAnalysisJob(jobId, {
     status: 'synthesizing',
     currentPhase: 'Re-synthesizing after high-DPI page read',
@@ -6279,7 +6082,6 @@ async function applyReopenedCounts(jobId, reopened) {
   await safePatchAnalysisJob(jobId, reopened.counts);
 }
 
-// Without this a failed save would leave the job in synthesizing with nothing running to finish it.
 async function restoreJobAfterFailedSave(jobId, reopened) {
   if (!reopened) return;
   await safePatchAnalysisJob(jobId, {
@@ -6539,8 +6341,6 @@ async function abstractBatch(batchFiles, globalStartIdx, allowSplit = true, run 
   }
 }
 
-// A line that starts with an optional Markdown heading or bold marker, then "DOCUMENT #n", then an optional
-// "(filename)", and then a colon or the end of the line.
 function batchHeaderPattern(docNum) {
   return `(?:^|(?<=\\n))[ \\t]*(?:#{1,6}[ \\t]*)?(?:\\*\\*|__)?DOCUMENT\\s*#${docNum}(?!\\d)`
     + `(?=[ \\t]*(?:\\([^)\\n]*\\))?[ \\t]*(?:\\*\\*|__)?[ \\t]*(?::|\\r?\\n|$))`;
@@ -6552,8 +6352,6 @@ function parseBatchResult(result, batchFiles, globalStartIdx) {
   const parsed = batchFiles.map((f, j) => {
     const docNum = globalStartIdx + j + 1;
     const nextDocNum = docNum + 1;
-    // Only a header on its own line opens or closes a section, with or without a colon or filename, e.g.
-    // "DOCUMENT #2 (deed2.pdf):" or "## **DOCUMENT #2**". "See Document #2 for the prior deed." in a body is text.
     const regex = new RegExp(`${batchHeaderPattern(docNum)}\\s*:?([\\s\\S]*?)(?=\\n${batchHeaderPattern(nextDocNum)}|$)`, 'i');
     const match = trimmed.match(regex);
     const pageRange = f.pageRange || [];
@@ -6588,8 +6386,6 @@ async function analyze() {
   return runStagedAnalysis(files.slice());
 }
 
-// `files` here is the frozen snapshot taken when Build was clicked, so later drops or removals cannot change
-// what this run submits; totalDocuments always equals the documents processed.
 async function runStagedAnalysis(files, runOptions = {}) {
   buildEpoch += 1;
   const epoch = buildEpoch;
@@ -6597,7 +6393,6 @@ async function runStagedAnalysis(files, runOptions = {}) {
   clearError();
   prepareHomeForAnalysisRun();
   renderResumeNotice(null);
-  // The new run supersedes the last-run record (as Dismiss does), so nothing can resume the old job mid-Build.
   clearSavedJob();
   buildStarting = true;
   refreshBuildState();
@@ -6751,7 +6546,6 @@ async function runStagedAnalysis(files, runOptions = {}) {
     let exportResult = null;
     if (usedServerAbstraction) {
       try {
-        // The server owns the job row during server synthesis; a status PATCH here would revert a finished job.
         const serverResult = await runServerSynthesis(job.id, files.length, items, (pct, label) => {
           updateProgress(pct, label, items);
         }, run);
@@ -6770,8 +6564,6 @@ async function runStagedAnalysis(files, runOptions = {}) {
     }
     if (isAnalysisCanceled(run)) return;
     if (!usedServerSynthesis) {
-      // Only browser synthesis owns the status. Server synthesis sets it itself, and a PATCH before it could reopen
-      // a job that another worker or tab already finished.
       await safePatchAnalysisJob(job.id, {
         status: 'synthesizing',
         completedDocuments: completedDocumentsForJob(documentAbstracts.length, files.length),
@@ -6823,7 +6615,6 @@ async function runStagedAnalysis(files, runOptions = {}) {
         exportContext: homeRunExportContext(job.id, files.length, completedDocumentsForJob(documentAbstracts.length, files.length), serverAbstractionFailedCount, exportResult),
       },
     ];
-    // The run has ended by the time this fires, so a reset cannot cancel it; the build epoch says if one happened.
     setTimeout(() => {
       if (isAnalysisCanceled(run) || isStale()) return;
       document.getElementById('progressSection').style.display = 'none';
@@ -6862,7 +6653,6 @@ function buildFollowupMessages(question, titleOpinionOverride = null, priorPairs
         { role: 'user', content: pair.question, kind: 'followup' },
         { role: 'assistant', content: pair.answer, kind: 'followup' },
       ])).filter(m => typeof m.content === 'string')
-    // Only follow-ups after the latest opinion: + Add Documents replaces the opinion the earlier ones were about.
     : conversationHistory
         .slice(Math.max(2, conversationHistory.findLastIndex(m => m.role === 'assistant' && m.kind === 'title-opinion') + 1), -1)
         .filter(m => m.kind === 'followup' && typeof m.content === 'string');
@@ -6895,9 +6685,7 @@ function buildFollowupMessages(question, titleOpinionOverride = null, priorPairs
 
 let followupTurnQueue = Promise.resolve();
 
-// Questions sent from this tab that have no answer yet. The same text is not sent twice while it waits.
 const followupPendingQuestions = new Set();
-// Failed in-tab follow-ups shown as cards with Ask again; keyed by the conversation they belong to.
 const followupFailuresByHistory = new WeakMap();
 
 function renderFollowupAskButton() {
@@ -6936,7 +6724,6 @@ async function runFollowupTurn(q, history) {
     const serverJobId = history
       .slice()
       .reverse()
-      // The latest opinion decides: a browser-synthesized one (no sourceJobId) must not fall back to an older job.
       .find(m => m.role === 'assistant' && m.kind === 'title-opinion')?.sourceJobId || null;
     let reply;
     if (serverJobId) {
@@ -6972,7 +6759,6 @@ async function runFollowupTurn(q, history) {
     if (conversationHistory !== history) return;
     delete question.pending;
     if (typeof reply !== 'string' || !reply.trim()) {
-      // An empty reply is a failed turn: drop the question from the conversation and show a retryable card.
       const at = history.indexOf(question);
       if (at !== -1) history.splice(at, 1);
       const failures = followupFailuresByHistory.get(history) || [];
@@ -6983,8 +6769,6 @@ async function runFollowupTurn(q, history) {
     }
   } catch (e) {
     if (conversationHistory !== history) return;
-    // A failed turn (server error, network, abort) keeps the question as an inline Ask again card, with the
-    // same words as the job view, instead of a page-level error that loses the question.
     console.warn('Follow-up failed', e);
     if (Number(e?.status) === 401) handleUnauthorized('followup');
     delete question.pending;
@@ -7003,7 +6787,6 @@ async function runFollowupTurn(q, history) {
   }
 }
 
-// The job view's failure sentence for the same outcomes (fetchApiJson kinds), built from a thrown request error.
 function homeFollowupFailureMessage(err) {
   const status = Number(err && err.status) || 0;
   if (status === 401) return 'The access password is needed again. Enter it, then ask again.';
@@ -7014,13 +6797,11 @@ function homeFollowupFailureMessage(err) {
 
 function renderResults() {
   const resultsEl = document.getElementById('results');
-  // The newest title opinion gets the dashboard; earlier ones and follow-up answers keep the markdown card.
   let latestOpinion = -1;
   conversationHistory.forEach((m, i) => {
     if (m.role === 'assistant' && (m.kind === 'title-opinion' || i === 1) && typeof m.content === 'string') latestOpinion = i;
   });
   let animateRoot = false;
-  // A follow-up re-renders the whole list; keep the reader's 'Full opinion text' open state.
   const rawOpen = rdRawIsOpen(resultsEl);
   resultsEl.innerHTML = conversationHistory.map((m, i) => {
     if (m.role === 'assistant') {
@@ -7061,8 +6842,6 @@ function renderResults() {
 
 function md(text) {
   let h = esc(String(text ?? '').replace(/\r\n?/g, '\n'));
-  // A table is a run of whole lines that start and end with a pipe. The last row may end the text without a
-  // newline, and the table is set apart by blank lines so the prose after it stays its own paragraph.
   h = h.replace(/(^|\n)((?:[ \t]*\|[^\n]*\|[ \t]*(?:\n|$))+)/g, (match, lead, block, offset) => {
     const rows = block.trim().split('\n');
     let bodyStart = 1;
@@ -7073,7 +6852,6 @@ function md(text) {
       const cells = r.split('|').map(c => c.trim()).filter((c,i,a) => !(i===0&&c==='') && !(i===a.length-1&&c===''));
       return '<tr>' + cells.map(c => `<td>${c}</td>`).join('') + '</tr>';
     }).join('');
-    // The nearest heading above names the table for screen readers.
     const headings = h.slice(0, offset).match(/^#{1,3} .+$/gm);
     const caption = headings ? headings[headings.length - 1].replace(/^#+ /, '').replace(/\*\*/g, '').trim() : 'Table';
     return `${lead}\n\n<table><caption class="rd-sr">${caption || 'Table'}</caption>${thead}${tbody}</table>\n\n`;
@@ -7327,8 +7105,6 @@ async function analyzeAdditional(additionalOptions = {}) {
 
   let allAbstracts;
   if (usedServerAbstraction && importedContinuation) {
-    // newAbstracts already holds every server abstract for this job, imported ones included. This re-read only
-    // refreshes it, so a failed read falls back to it instead of escaping the run.
     const latest = await readServerState(() => fetchServerAbstracts(job.id), run).catch(err => {
       console.warn('Could not re-read server abstracts; using the list read after abstraction', err);
       return null;
@@ -7362,7 +7138,6 @@ async function analyzeAdditional(additionalOptions = {}) {
     let exportResult = null;
     if (usedServerAbstraction && importedContinuation) {
       try {
-        // The server owns the job row during server synthesis; a status PATCH here would revert a finished job.
         const serverResult = await runServerSynthesis(job.id, totalAfter, items, (pct, label) => {
           updateProgress(pct, label, items);
         }, run);
@@ -7381,7 +7156,6 @@ async function analyzeAdditional(additionalOptions = {}) {
     }
     if (isAnalysisCanceled(run)) return;
     if (!usedServerSynthesis) {
-      // Only browser synthesis owns the status; see runStagedAnalysis.
       await safePatchAnalysisJob(job.id, {
         status: 'synthesizing',
         completedDocuments: completedTotalAfter,
@@ -7402,7 +7176,6 @@ async function analyzeAdditional(additionalOptions = {}) {
           currentPhase: status,
         });
       }, run);
-      // A canceled synthesis returns '' and must not be saved as this job's opinion.
       if (isAnalysisCanceled(run)) return;
       const browserResultStatus = serverAbstractionFailedCount ? 'partial_failed' : 'complete';
       exportResult = {
@@ -7442,7 +7215,6 @@ async function analyzeAdditional(additionalOptions = {}) {
       exportContext: homeRunExportContext(job.id, totalAfter, completedTotalAfter, serverAbstractionFailedCount, exportResult),
     });
 
-    // The run has ended by the time this fires, so a reset cannot cancel it; the build epoch says if one happened.
     setTimeout(() => {
       if (isAnalysisCanceled(run) || isStale()) return;
       document.getElementById('progressSection').style.display = 'none';
@@ -7481,7 +7253,6 @@ const JSPDF_INTEGRITY = 'sha384-qovJwSBbRDPP5cEjCp8S0UP66wrvnjaa60XMOGzTNanrThcr
 const PDF_UNAVAILABLE = 'PDF export could not load. Check your connection and try again.';
 let pendingPdfExport = null;
 
-// The export notice sits beside the button the reader pressed: the job view's bar or the in-tab results bar.
 function pdfNoticeEl(options = {}) {
   const jobRoot = document.getElementById('jobResults');
   return document.getElementById(options.rootElement && options.rootElement === jobRoot ? 'jobExportNotice' : 'exportNotice');
@@ -7502,8 +7273,6 @@ function clearPdfNotice(options) {
   if (el) el.innerHTML = '';
 }
 
-// One tracked jsPDF load at a time. A retry reuses a load in flight, removes failed tags first (including the
-// page's own pinned tag when it never loaded), and keeps the exact pinned src, integrity and crossorigin.
 let jsPdfLoad = null;
 
 function jsPdfReady() {
@@ -7546,7 +7315,6 @@ function loadJsPdfScript(done) {
   return true;
 }
 
-// Loads the same pinned jsPDF build again, then runs the export the reader asked for.
 function retryPdfExport() {
   const opts = pendingPdfExport || {};
   if (jsPdfReady()) return downloadPDF(opts);
@@ -7560,13 +7328,11 @@ function retryPdfExport() {
   if (el && jsPdfLoad) el.innerHTML = '<div class="info-msg export-notice" role="status">Loading the PDF tool…</div>';
 }
 
-// Characters jsPDF's built-in Helvetica can draw: Latin-1 plus the WinAnsi punctuation. Anything else would be
-// drawn as wrong glyphs, so it is replaced with ? and counted, and page one says how many (never silently).
+// jsPDF's standard Helvetica is WinAnsi-encoded; other code points render as wrong glyphs.
 const PDF_WINANSI_EXTRA = new Set('€‚ƒ„…†‡ˆ‰Š‹ŒŽ‘’“”•–—˜™š›œžŸ');
 function pdfSafeText(text, counter) {
   let s = String(text == null ? '' : text);
   try { s = s.normalize('NFC'); } catch {}
-  // The synthesis prompt asks for "Grantor → Grantee", so the arrow is in nearly every opinion; spell it out.
   s = s.replace(/\u2192/g, '->');
   let out = '';
   for (const ch of s) {
@@ -7585,7 +7351,6 @@ function pdfUnshownNotice(n) {
   return `${n} character${n === 1 ? '' : 's'} in this opinion could not be shown in this PDF and ${n === 1 ? 'appears' : 'appear'} as ?. Check owner names against the on-screen opinion or the source documents.`;
 }
 
-// The home view's export context: the job and result metadata saved with the newest title opinion of this tab's run.
 function homeExportContext() {
   for (let i = conversationHistory.length - 1; i >= 0; i--) {
     const m = conversationHistory[i];
@@ -7594,7 +7359,6 @@ function homeExportContext() {
   return null;
 }
 
-// The job/result fields rdCompletenessNotices reads, kept with a home opinion so its export carries the same caveats.
 function homeRunExportContext(jobId, totalDocuments, completedDocuments, failedDocuments, result) {
   return {
     job: { id: jobId, status: result?.status, totalDocuments, completedDocuments, failedDocuments },
@@ -7606,8 +7370,6 @@ function homeRunExportContext(jobId, totalDocuments, completedDocuments, failedD
   };
 }
 
-// Reads one opinion card into plain blocks. Every nonempty child is kept, including bare text nodes and tags
-// this exporter has no special style for, so nothing the reader saw is dropped.
 function pdfReadCard(acDiv) {
   const blocks = [];
   const nodes = acDiv && acDiv.childNodes ? Array.from(acDiv.childNodes) : [];
@@ -7623,7 +7385,6 @@ function pdfReadCard(acDiv) {
     if (tag === 'h3') blocks.push({ kind: 'h3', text: text.trim().toUpperCase() });
     else if (tag === 'h2') blocks.push({ kind: 'h2', text: text.trim() });
     else if (tag === 'p' && typeof node.innerHTML === 'string') {
-      // Strip tags, then decode the entities esc() wrote, so the PDF says '&' not '&amp;'.
       blocks.push({ kind: 'p', text: rdDecodeEntities(node.innerHTML.replace(/<br\s*\/?>/gi, ' ').replace(/<[^>]+>/g, '')).trim() });
     } else if (tag === 'ul' || tag === 'ol') {
       const items = Array.from(node.querySelectorAll('li')).map(li => String(li.textContent || li.innerText || '').trim()).filter(Boolean);
@@ -7641,8 +7402,6 @@ function pdfReadCard(acDiv) {
   return blocks;
 }
 
-// On Home a follow-up answer card follows the .q-card holding its question; name the card after it so the
-// export keeps the question instead of calling every later card an updated analysis.
 function pdfCardLabel(card, root) {
   let top = card;
   while (top?.parentElement && top.parentElement !== root) top = top.parentElement;
@@ -7659,7 +7418,6 @@ function downloadPDF(options = {}) {
     return false;
   }
   const { jsPDF } = window.jspdf;
-  // The home button passes no root: it exports the home results only, never cards of a job view visited since.
   const homeRoot = document.getElementById('results');
   const rootElement = options.rootElement || homeRoot;
   const analysisCards = rootElement && typeof rootElement.querySelectorAll === 'function'
@@ -7670,8 +7428,6 @@ function downloadPDF(options = {}) {
   }
   clearPdfNotice(options);
   pendingPdfExport = null;
-  // Exports carry the same completeness notices the page shows (one list, rdCompletenessNotices): the job view
-  // from the job on screen, the home view from the metadata kept with its own run's opinion.
   const jobRoot = document.getElementById('jobResults');
   const exportCtx = rootElement === jobRoot && rdLatestJob.jobId
     ? rdLatestJob
@@ -7681,12 +7437,9 @@ function downloadPDF(options = {}) {
     .map(n => ({ ...n, text: pdfSafeText(n.text, unshown) }));
   const docsLine = exportCtx ? rdDocumentsAnalyzedLine(exportCtx.job) : '';
 
-  // Read every card into plain data first (hidden or filtered rows included), so the page-one notices can say
-  // how many characters had to be replaced before any of the opinion is drawn.
   const closedRawOpinions = Array.from(rootElement.querySelectorAll('details.rd-raw:not([open])'));
   closedRawOpinions.forEach(d => { d.open = true; });
   let cards;
-  // Restore in finally so an error never leaves the collapsed card expanded.
   try {
     cards = analysisCards.map(card => {
       const acDiv = card.querySelector('.ac');
@@ -7749,8 +7502,6 @@ function downloadPDF(options = {}) {
   doc.text('AI-ASSISTED ANALYSIS — NOT A LEGAL OPINION. Verify all facts against source documents before any action.', margin + 3, y + 6.5);
   y += 16;
 
-  // Completeness notices: amber box on page one, right after the disclaimer. A list taller than the rest of the
-  // page continues in another box on the next page instead of running off the bottom.
   if (notices.length) {
     doc.setFontSize(8.5);
     doc.setFont('helvetica', 'normal');
@@ -7761,7 +7512,6 @@ function downloadPDF(options = {}) {
       for (const line of doc.splitTextToSize(`• ${n.text}`, inner)) rows.push({ line, h: lh });
       rows[rows.length - 1].h += 1;
     }
-    // Completeness caveats keep their heading; a box holding only the replaced-characters note says just that.
     const onlyUnshown = notices.every(n => n.kind === 'unshown_characters');
     let first = true;
     while (rows.length) {
@@ -7819,7 +7569,6 @@ function downloadPDF(options = {}) {
     y += fontSize * 0.15;
   }
 
-  // splitTextToSize, plus a character break for any line still wider than the cell (one unbroken token).
   function wrapCell(text, width) {
     const out = [];
     doc.splitTextToSize(text, width).forEach(line => {
@@ -7833,7 +7582,6 @@ function downloadPDF(options = {}) {
     return out;
   }
 
-  // Tables: every wrapped line of every cell, row height from the tallest cell, header repeated after a break.
   function drawTable(sourceRows) {
     const rows = sourceRows.map(r => ({ header: r.header, cells: r.cells.slice() }));
     if (!rows.length) return;
@@ -7850,8 +7598,6 @@ function downloadPDF(options = {}) {
       return typeof doc.getTextWidth === 'function' ? doc.getTextWidth(text) : String(text).length * fs * 0.19;
     };
     const sum = list => list.reduce((a, b) => a + b, 0);
-    // Reference and number columns (every cell short and holding a digit: recording refs, dates, fractions,
-    // decimals) keep their natural width so they never break; prose columns share the rest by content.
     const numeric = Array.from({ length: cols }, (_, i) => body.length > 0
       && body.every(r => !r.cells[i] || /\d/.test(r.cells[i])));
     const tiny = Array.from({ length: cols }, (_, i) => rows.every(r => r.cells[i].length <= 4));
@@ -7878,9 +7624,6 @@ function downloadPDF(options = {}) {
       if (widths) { layout = { fs, widths, orient }; break; }
     }
     if (!layout) {
-      // Even landscape cannot hold the longest words: shrink proportionally; splitTextToSize still keeps every character.
-      // Weights are each column's natural width capped at the page, so they stay finite; cells then wrap
-      // inside their share, breaking an unbreakable token by character.
       const capped = Array(cols).fill(9);
       rows.forEach(r => r.cells.forEach((c, i) => { capped[i] = Math.max(capped[i], Math.min(landscapeW, measure(c, 7, r.header) + pad * 2)); }));
       layout = { fs: 7, widths: capped.map(w => w * landscapeW / sum(capped)), orient: 'landscape' };
@@ -7936,7 +7679,6 @@ function downloadPDF(options = {}) {
       const lines = split(r);
       const total = Math.max(...lines.map(l => l.length));
       const h = rowHeight(lines);
-      // Keep a row on one page when it fits on a fresh page; split only rows taller than a page.
       if (y + h > bottom() && h <= bottom() - 20 - headH) freshPage();
       let from = 0;
       while (from < total) {
@@ -7950,7 +7692,6 @@ function downloadPDF(options = {}) {
     y += 3;
   }
 
-  // Draw from the blocks read above. A landscape table page is for that table only; the text continues in portrait.
   cards.forEach((blocks, cardIdx) => {
     if (!blocks) return;
     if (cardIdx > 0) {
@@ -7967,7 +7708,6 @@ function downloadPDF(options = {}) {
       setLabelStyle();
       const labelLines = doc.splitTextToSize(cardLabels[cardIdx], contentW());
       if (y + labelLines.length * 4 > pageH() - margin) {
-        // startPage draws its banner in white bold and does not restore the style.
         startPage('portrait');
         setLabelStyle();
       }
@@ -7977,7 +7717,6 @@ function downloadPDF(options = {}) {
     blocks.forEach(b => {
       if (b.kind !== 'table' && orientation !== 'portrait') startPage('portrait');
       if (b.kind === 'h3') {
-        // Keep a section heading with what follows: never draw its band at the foot of a page.
         if (y + 26 > pageH() - margin) startPage('portrait');
         y += 3;
         doc.setFillColor(240, 227, 200);

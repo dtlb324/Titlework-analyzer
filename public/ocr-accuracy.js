@@ -31,7 +31,7 @@ function containsField(haystack, needle) {
   try {
     return new RegExp(lead + escaped + trail, 'u').test(haystack);
   } catch {
-    return false; // a needle too long to compile cannot be a real field value
+    return false;
   }
 }
 
@@ -140,19 +140,13 @@ const FULL_MONTH_NAMES = [
   'july', 'august', 'september', 'october', 'november', 'december',
 ];
 const MONTH_PATTERN = 'jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sept?(?:ember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?';
-// Read failures: these markers abstain wherever they appear in the value.
 const HARD_ABSTAIN_MARKER = /\b(illegible|not visible|verify manually|unreadable|not legible|cannot be determined)\b/i;
-// Strong soft words abstain anywhere in the value. "unknown" is handled after party-name phrases are masked.
 const STRONG_SOFT_ABSTAIN = /\b(?:unclear|unknown|not stated|not shown|not given|omitted|missing)\b/i;
-// A stated year with a missing day or month is a statement; these words describe what is absent.
 const ABSENCE_ONLY_SOFT_ABSTAIN = /\b(?:not stated|not shown|not given|omitted|missing)\b/i;
 const STATED_YEAR = /\b(?:1[7-9]|20|21)\d{2}\b/;
 const DATE_FIELDS = new Set(['DATE EXECUTED', 'DATE RECORDED']);
-// "blank" is also an ordinary word (a blank tract), so it abstains only as the status of a short value.
 const BLANK_LEADING = /^[\s\[(\-—–:]*blank\b/i;
 const BLANK_TRAILING = /(?:^|[-—–:,(\[])\s*(?:[\p{L}]+\s+){0,4}blank[\s)\].]*$/iu;
-// "Unknown Heirs of ..." is a party name. Heirs-type nouns qualify when naming text follows;
-// owner/party-type nouns only in the "Unknown Owners of <Name>" form.
 const UNKNOWN_HEIR_NOUN = '(?:heirs?|devisees?|successors?|assigns?|claimants?|creditors?|beneficiaries|legatees?|lienholders?)';
 const UNKNOWN_OWNER_NOUN = '(?:owners?|part(?:y|ies)|persons?|interests?|spouses?|trustees?|lessees?|lessors?)';
 const UNKNOWN_PARTY_PHRASE = new RegExp(`\\bunknown\\s+(${UNKNOWN_HEIR_NOUN}|${UNKNOWN_OWNER_NOUN})\\b`, 'gi');
@@ -166,12 +160,9 @@ const NONE_VALUE = /^(?:none|none stated|none noted|none specified)\.?$/i;
 const PLACEHOLDER_ONLY_VALUE = /^(?:\s*\[[^\]]+\]\s*|[-—–_?.]+)$/;
 const UNCERTAIN_RECORDED_DATE = /\b(illegible|not visible|verify manually|unclear|unreadable|unknown|not legible)\b/i;
 
-// DOC TYPE classes are decided by the earliest instrument noun ("Deed of Release" is a deed),
-// and any conveying word makes the instrument conveying whatever its head noun is.
 const BILATERAL_NOUNS = /\b(deed|lease|assignment|conveyance|bill of sale|grant)\b/gi;
 const NON_LAND_NOUNS = /\b(release|affidavit|notice|order|decree|certificate|plat|termination|revocation|ratification|power of attorney|judgment|will|probate|death|memorandum)\b/gi;
 const CONVEYING_WORD = /\b(?:convey\w*|sale|transfer\w*|quitclaim\w*|assign\w*|grant\w*|warranty)\b/i;
-// Instruments that do not convey a fraction: leases and security or unit instruments.
 const NO_FRACTION_INSTRUMENT = /\b(?:lease|mortgage|deed of trust|lien|declaration of pool\w*|pooling|pooled unit|unit declaration|farm-?out|memorandum)\b/i;
 const FRACTION_CONVEYING_NOUN = /\b(?:assignment|deed|conveyance|bill of sale)\b/i;
 
@@ -190,7 +181,6 @@ function hasNamingText(tail) {
   return words.some(word => !NAMING_STOPWORDS.has(word.toLowerCase()));
 }
 
-// Mask party-name phrases ("Unknown Heirs of Silas Brooks") so only real abstentions are left.
 function maskUnknownParties(value) {
   return value.replace(UNKNOWN_PARTY_PHRASE, (phrase, noun, offset) => {
     const tail = value.slice(offset + phrase.length);
@@ -226,7 +216,6 @@ function isNonLandDocType(docType) {
   return !isBilateralDocType(docType) && firstIndex(NON_LAND_NOUNS, docType) < Infinity;
 }
 
-// A none/not-applicable fraction is a statement for leases, security and unit instruments and non-land instruments.
 function acceptsNoFraction(docType) {
   if (isNonLandDocType(docType)) return true;
   const withoutTrustDeed = docType.replace(/\bdeed of trust\b/gi, ' ');
@@ -235,7 +224,6 @@ function acceptsNoFraction(docType) {
     && !CONVEYING_WORD.test(withoutTrustDeed);
 }
 
-// An explicit "Not applicable" is a statement, not a read failure, when the instrument has no such field.
 function acceptsNotApplicable(field, docType) {
   if (field === 'GRANTEE') return !isBilateralDocType(docType);
   if (field === 'GRANTOR' || field === 'LEGAL DESC') return isNonLandDocType(docType);
@@ -438,8 +426,6 @@ function dateMatchesDocumentText(rawDate, haystack, documentText) {
   return false;
 }
 
-// Party names in an abstract carry role tags and capacity phrases the document may word differently.
-// Only bounded forms are dropped; anything that names another party stays and is checked against the text.
 const MAX_DECORATED_LENGTH = 2000;
 const SIMPLE_ROLE = '(?:an?\\s+(?:single|married|unmarried|widowed|divorced|legally separated)?\\s*(?:man|woman|widow|widower|person|individual|minor)|(?:his|her)\\s+(?:wife|husband)|husband\\s+and\\s+wife|wife\\s+and\\s+husband|wife|husband|spouses?|affiant|principal|testator|testatrix|decedent|deceased|(?:successor\\s+)?trustee|executor|executrix|administrator|administratrix)';
 const CAPACITY_NOUN = '(?:(?:successor|independent|substitute|special|co)[\\s-]+)*(?:trustee|executor|executrix|administrator|administratrix|guardian|attorney-in-fact|agent|personal\\s+representative)';
@@ -461,8 +447,6 @@ const ET_ABBREVIATION = /,?\s+et\s+(?:ux|al|vir)\.?/gi;
 const LEADING_SPOUSE = /^(?:and\s+)?(?:(?:his|her)\s+)?(?:wife|husband)\s*,?\s+/i;
 const PARTY_SEPARATOR = /\s+and\s+|\s*&\s*/i;
 
-// Returns the bare name plus what the document must also contain: named entities (a trust, an estate,
-// an unexplained parenthetical) and, separately, aliases where either spelling is enough.
 function stripPartyDecorations(raw) {
   let value = String(raw || '').replace(/\s+/g, ' ').trim();
   const requires = [];
@@ -507,7 +491,6 @@ function partyNamePresent(part, haystack) {
   return nameInText(part, haystack) || decoratedPresent(stripPartyDecorations(part), haystack);
 }
 
-// Every party named in the abstract must appear in the document text.
 function allPartiesPresent(raw, haystack) {
   const segments = String(raw)
     .split(/[;\n]+/)
@@ -524,7 +507,6 @@ function allPartiesPresent(raw, haystack) {
     return fragments.every((fragment, i) => {
       let name = fragment.name;
       if (tokens[i].length === 1) {
-        // A lone first name takes the surname of the adjacent full name (next first, else previous).
         const neighbor = [tokens[i + 1], tokens[i - 1]].find(t => t && t.length > 1);
         if (neighbor) name = `${name} ${neighbor.at(-1)}`;
       }
@@ -813,7 +795,6 @@ export function validateAbstractQuality(text, options = {}) {
       ? { status: 'scored', matched: analysis.matched, scored: analysis.scored, percent: analysis.percent }
       : { status: analysis.status, reason: analysis.reason };
     if (isPartialText) {
-      // Hybrid PDFs omit scanned/stamped pages from extractedText, so missing recording stamp fields alone are expected.
       if (
         analysis.status === 'scored'
         && (analysis.unmatchedNonStampFields.length >= 2 || analysis.unmatchedIdentityFields.length >= 3)

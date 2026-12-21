@@ -31,7 +31,7 @@ export async function prepareDocument(file, deps = {}) {
   const head = new Uint8Array(await file.slice(0, 1024).arrayBuffer());
   const starts = signature => signature.every((value, index) => head[index] === value);
   const ascii = (offset, value) => [...value].every((char, index) => head[offset + index] === char.charCodeAt(0));
-  // PDF readers tolerate leading bytes before the header, and intake accepts %PDF- anywhere in the first 1 KB.
+  // Acrobat accepts the %PDF- header anywhere in the first 1024 bytes.
   const valid = file.type === 'application/pdf' ? new TextDecoder('latin1').decode(head).includes('%PDF-')
     : file.type === 'image/png' ? starts([137, 80, 78, 71, 13, 10, 26, 10])
     : file.type === 'image/jpeg' ? starts([255, 216, 255])
