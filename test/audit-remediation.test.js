@@ -121,7 +121,6 @@ test('Security: /api/ocr-compare enforces rate limits and masks internal errors'
   const server = createServer();
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   try {
-    // Exhaust JOB_RATE_LIMIT_MAX_REQUESTS from the same socket via fast mutateSharedRateLimit
     for (let i = 0; i < JOB_RATE_LIMIT_MAX_REQUESTS; i++) {
       await mutateSharedRateLimit({ scope: 'jobs', ip: '127.0.0.1', windowMs: 60_000, update: e => { e.count += 1; return false; } });
     }
@@ -326,7 +325,6 @@ test('Perf: shared rate limiter Postgres backend persists strikes and counts ato
     assert.equal(over1, false);
     assert.equal(ddlQueries.length, 1, 'Expected lazy DDL to create rate_limits once on missing table');
 
-    // Clear in-memory readCache and use a fresh sql wrapper (simulating a cold container) to verify 0 DDL queries
     const coldQueries = [];
     const coldSql = Object.assign(
       (strings, ...values) => {
@@ -350,9 +348,7 @@ test('Perf: shared rate limiter Postgres backend persists strikes and counts ato
     assert.equal(over2, true, 'Expected second request after cache clear to read count=1 -> 2 > 1 from Postgres');
     assert.equal(coldQueries.length, 0, 'Expected cold instance to perform 0 DDL queries when rate_limits exists');
 
-    // Simulate instance A locking out an IP while instance B has a fresh cache (failedAuth = 0)
     const lockoutIp = '198.51.100.77';
-    // Prime instance B cache and ensure the Postgres row exists with failed_auth = 0
     const initialCheck = await mutateSharedRateLimit({
       scope: 'jobs',
       ip: lockoutIp,
@@ -363,13 +359,11 @@ test('Perf: shared rate limiter Postgres backend persists strikes and counts ato
       },
     });
     assert.equal(initialCheck, 'ok');
-    // Simulate another instance persisting 5 failed auth strikes directly in Postgres
     await sql`
       UPDATE rate_limits
       SET failed_auth = 5, window_start = ${Date.now()}
       WHERE scope = 'jobs'
     `;
-    // Instance B still has a fresh cache (failedAuth = 0) and receives a bad password attempt
     const strikeOutcome = await mutateSharedRateLimit({
       scope: 'jobs',
       ip: lockoutIp,
@@ -449,7 +443,6 @@ test('Perf + Quality: importContinuationAbstracts deduplicates concurrently and 
       status: 'completed',
       attemptCount: 1,
     });
-    // Saving all abstracts rolls source job status to 'synthesizing' automatically.
     await store.updateJob(source.id, { status: 'complete' });
 
     const target = await store.createJob({ subjectTract: 'Tgt', contextNotes: '', totalDocuments: 2 });
@@ -471,7 +464,6 @@ test('Perf + Quality: importContinuationAbstracts deduplicates concurrently and 
     const targetAbstracts = await store.listDocumentAbstracts(target.id);
     assert.equal(targetAbstracts.length, 2);
 
-    // Terminal target job must reject import and insert zero rows
     const canceledTarget = await store.createJob({ subjectTract: 'Canceled', contextNotes: '', totalDocuments: 1 });
     await store.cancelJob(canceledTarget.id, 'User canceled');
     await assert.rejects(
@@ -555,7 +547,6 @@ test('Perf: buildSynthesisChunks O(N) byte chunking matches exact request byte b
     requestEnvelopeSafeBytes: 120_000,
     maxTokens: 4000,
   });
-  // Verify with tight byte ceiling that forces multi-chunk splits
   const baseBytes = estimateRequestBytes('claude-sonnet-5-5', 4000, SYNTHESIS_PROMPT, [
     { role: 'user', content: buildAbstractInput([], 'Tract A', 'Ctx', preamble) },
   ]);

@@ -1,7 +1,3 @@
-// 21 clean, correct abstracts in ABSTRACTION_PROMPT format, each with matching embedded text.
-// Every name, number and place is fictional. None may be flagged by the quality checks.
-// See abstract-quality-corpus.js for the extra clean variants and the defective set.
-
 export const originalCleanCases = [
   {
     name: '01 warranty deed (March 3rd, 1952; verbatim names)',

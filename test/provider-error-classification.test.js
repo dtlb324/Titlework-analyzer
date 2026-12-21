@@ -1,5 +1,3 @@
-// One provider-status table. A second copy is how synthesis kept retrying a
-// permanent 400 after abstraction stopped (commit 5b60484).
 import assert from 'node:assert/strict';
 import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';

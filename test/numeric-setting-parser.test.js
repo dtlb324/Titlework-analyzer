@@ -1,5 +1,3 @@
-// Blank numeric settings are unset. Number('') is 0, so a copied clamp
-// sticks them at the minimum. Read them with parseSetting or clampInt.
 import assert from 'node:assert/strict';
 import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -74,7 +72,6 @@ test('a blank or negative Gemini file minimum keeps the default PDF planning est
   assert.equal(bytes(''), unset);
   assert.equal(bytes('   '), unset);
   assert.equal(bytes('0'), unset);
-  // Number('-5') is truthy, so the old `|| 1_500_000` fallback passed -5 through and planned every PDF as a whole file.
   assert.equal(bytes('-5'), unset);
   assert.notEqual(bytes('100'), unset);
 });

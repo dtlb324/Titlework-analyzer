@@ -14,7 +14,6 @@ function test(name, fn) {
   tests.push({ name, fn });
 }
 
-// Records the text and values of every query that runs inside sql.transaction.
 function recordTransactions(sql) {
   const recorded = [];
   const original = sql.transaction;
@@ -29,8 +28,6 @@ function recordTransactions(sql) {
 const lockIds = recorded => recorded.flat()
   .filter(query => /pg_advisory_xact_lock/.test(query.text))
   .map(query => query.values[0]);
-
-// ---- Item 3: schema upgrade race -----------------------------------------------------------
 
 test('schema: two cold starts on one database run the DDL once', async () => {
   const { sql, db } = createPgliteSql();
@@ -53,7 +50,6 @@ test('schema: two cold starts on one database run the DDL once', async () => {
   assert.equal(runs, 1);
   const version = (await db.query(`SELECT version FROM schema_meta WHERE key = 'title_analyzer'`)).rows[0].version;
   assert.ok(version >= 2);
-  // A later cold start sees the current version and runs no DDL.
   const before = (await db.query(`SELECT count(*)::int AS n FROM ddl_log`)).rows[0].n;
   await createSchemaEnsurer(sql)();
   assert.equal((await db.query(`SELECT count(*)::int AS n FROM ddl_log`)).rows[0].n, before);
@@ -81,8 +77,6 @@ test('rate limiter creates rate_limits under the schema migration lock', async (
   assert.equal((await db.query(`SELECT to_regclass('rate_limits')::text AS t`)).rows[0].t, 'rate_limits');
 });
 
-// ---- Item 4: rate-limit cache keeps pending deltas -----------------------------------------
-
 test('rate limit cache: a full cache never drops an unflushed count', async () => {
   const realNow = Date.now;
   let now = 1_800_000_000_000;
@@ -97,8 +91,8 @@ test('rate limit cache: a full cache never drops an unflushed count', async () =
     const request = (ip, update) => mutateSharedRateLimit({ scope: 'jobs', ip, windowMs: 60_000, update });
     const submit = () => request('operator', e => ++e.count);
     assert.equal(await submit(), 1);
-    assert.equal(await submit(), 2); // held as a pending delta in the cache
-    for (let i = 0; i < 10_000; i++) await request(`observer-${i}`, e => e.count); // fill the cache to its cap
+    assert.equal(await submit(), 2);
+    for (let i = 0; i < 10_000; i++) await request(`observer-${i}`, e => e.count);
     now += 1001;
     assert.equal(await submit(), 3);
     assert.deepEqual([...records.values()].map(r => r.data.count), [3]);
@@ -124,16 +118,14 @@ test('rate limit cache: a flood of pending IPs stays bounded and the evicted del
     const request = ip => mutateSharedRateLimit({ scope: 'jobs', ip, windowMs: 60_000, update: e => ++e.count });
     const flood = 10_300;
     for (let i = 0; i < flood; i++) {
-      await request(`flood-${i}`); // flushed
-      await request(`flood-${i}`); // pending delta
+      await request(`flood-${i}`);
+      await request(`flood-${i}`);
     }
-    // The oldest pending deltas were persisted before they were dropped, so no count is lost.
     assert.equal(storedCount('flood-0'), 2);
     assert.equal(storedCount('flood-299'), 2);
     const stats = rateLimit.rateLimitCacheStats();
     assert.ok(stats.pending <= 5_000, `pending entries grew to ${stats.pending}`);
     assert.ok(stats.read + stats.pending <= 10_000, `cache grew to ${stats.read + stats.pending}`);
-    // Whatever is still pending is not in the backend yet, and nothing is in both places.
     let held = 0;
     for (let i = 0; i < flood; i++) if (storedCount(`flood-${i}`) === 1) held++;
     assert.equal(held, stats.pending);
@@ -143,8 +135,6 @@ test('rate limit cache: a flood of pending IPs stays bounded and the evicted del
     resetSharedRateLimits();
   }
 });
-
-// ---- Item 1: saved abstraction progress survives the upgrade -------------------------------
 
 function listableStorage(entries = {}) {
   const map = new Map(Object.entries(entries));
@@ -257,8 +247,6 @@ test('checkpoints: the retry message says saved progress is kept for this tab', 
   }
 });
 
-// ---- Item 2: session caches never drop state the user can still act on ---------------------
-
 const OPINION_RESULT = { finalTitleOpinion: 'Opinion', warnings: [], failedDocuments: [] };
 
 test('session caches: answered follow-ups for four jobs opened in this tab are all still shown', async () => {
@@ -328,9 +316,6 @@ test('session caches: sessionAbstractsByJob is unbounded, so a failed job keeps 
   }
 });
 
-// ---------------------------------------------------------------------------------------------
-// Round 4: static server and rate-limit follow-ups
-
 async function withStaticServer(run) {
   const { createServer } = await import('../server.js');
   const { once } = await import('node:events');
@@ -390,8 +375,6 @@ test('static files: gzip is skipped for gzip;q=0 and *;q=0 and sent for a plain 
   });
 });
 
-// Opens a request that is still being written when the server answers. Resolves with the status and
-// timing, or the transport error code, and never waits longer than 3 s.
 function sendUnfinished({ port, agent, headers, firstChunk }) {
   return new Promise(resolve => {
     const start = performance.now();
@@ -411,7 +394,6 @@ test('node http adapter: a declared oversize Content-Length gets 413 with Connec
   await withStaticServer(async ({ send, Agent, port }) => {
     const agent = new Agent({ keepAlive: true, maxSockets: 1 });
     try {
-      // 3 MB declared, 1 KB sent, request left open: only an answer that skips the body can arrive.
       const first = await sendUnfinished({ port, agent, headers: { 'content-length': 3 * 1024 * 1024 }, firstChunk: Buffer.alloc(1024, 0x20) });
       assert.equal(first.status, 413, JSON.stringify(first));
       assert.equal(first.connection, 'close');
@@ -428,7 +410,6 @@ test('node http adapter: a chunked body that crosses the limit is rejected at on
   await withStaticServer(async ({ send, Agent, port }) => {
     const agent = new Agent({ keepAlive: true, maxSockets: 1 });
     try {
-      // No Content-Length: 3 MB streamed against a 2 MB limit, request left open.
       const first = await sendUnfinished({ port, agent, headers: {}, firstChunk: Buffer.alloc(3 * 1024 * 1024, 0x20) });
       assert.ok(first.status === 413 || ['EPIPE', 'ECONNRESET'].includes(first.error), JSON.stringify(first));
       assert.ok(first.ms < 1000, `took ${first.ms} ms`);
@@ -459,7 +440,6 @@ test('rate limit cache: concurrent admissions never push pending past the cap', 
     const stats = rateLimit.rateLimitCacheStats();
     assert.ok(stats.pending <= 5_000, `pending grew to ${stats.pending}`);
     assert.ok(stats.read + stats.pending <= 10_000);
-    // Nothing is lost: each key is either persisted at 2 or still held as a pending delta.
     const persistedAtTwo = [...records.values()].filter(r => r.data.count === 2).length;
     assert.equal(persistedAtTwo + stats.pending, 4_999 + 20);
   } finally {
@@ -468,8 +448,6 @@ test('rate limit cache: concurrent admissions never push pending past the cap', 
     resetSharedRateLimits();
   }
 });
-
-// ---------------------------------------------------------------------------------------------
 
 let passed = 0;
 let failed = 0;

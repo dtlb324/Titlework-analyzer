@@ -1,4 +1,3 @@
-// Regression tests for the medium/low findings in the 0e894d0 bug audit (BUG-17 to BUG-48).
 import assert from 'node:assert/strict';
 import { classifyAbstractionError, extractRetryAfterMs } from '../api/_lib/abstraction.js';
 import { uploadGeminiFile } from '../api/_lib/gemini-files.js';
@@ -233,7 +232,6 @@ test('Review D8: the upload route normalizes the media type with the chunk filen
   try {
     await withEnv({ APP_PASSWORD: '', GCS_BUCKET: 'test-bucket', NODE_ENV: undefined, K_SERVICE: undefined }, async () => {
       resetJobRateLimits();
-      // application/x-pdf for deed.pdf was stored as application/pdf, so it gets past the type checks to the job check.
       const aliased = await call('application/x-pdf');
       assert.equal(aliased.statusCode, 409, JSON.stringify(aliased.body));
       const missing = await call(null);

@@ -14,8 +14,6 @@ function geminiOrSonnetReply(geminiText) {
   return body => (body.model.startsWith('gemini') ? geminiText : '## FINAL OWNERSHIP DETERMINATION\nBob.');
 }
 
-// Finding 1: label misattribution in browser abstraction batches.
-
 test('finding 1: a batch answer missing a DOCUMENT label fails loudly instead of giving the file another document\'s facts', async () => {
   const server = makeJobServer({
     hooks: browserOnlyStorage,
@@ -81,8 +79,6 @@ test('finding 1 control: every label present maps each abstract to its own file,
   assert.deepEqual(parsed.map(p => p.abstract), Array.from({ length: 12 }, (_, i) => `body ${i + 1}`));
   assert.deepEqual(parsed.map(p => p.filename), files.map(f => f.name));
 });
-
-// Finding 2: cancel and supersession must be owned by the run that started the work.
 
 function cancelDuringFirstAbstractionPoll(getApp) {
   let canceled = false;
@@ -170,8 +166,6 @@ test('finding 2: a superseded run cannot publish its opinion into the run that r
   assert.deepEqual([...app.run('documentAbstracts.map(d => d.filename)')], ['b.png']);
 });
 
-// Finding 2: a canceled or replaced run must stop for good (no more billable calls, no saved result).
-
 const cancelOnFirst = (app, predicate, afterCancel) => {
   let done = false;
   return async (server, options) => {
@@ -256,8 +250,6 @@ test('finding 2 control: an uncanceled run still synthesizes and saves once', as
   assert.equal(server.state.resultSaves.length, 1);
 });
 
-// Truncated model output: a max_tokens reply is not a finished answer.
-
 function truncatingAnalyze(truncate) {
   const calls = [];
   const synthesisInputs = [];
@@ -338,8 +330,6 @@ test('truncation control: an end_turn browser synthesis is saved complete', asyn
   assert.equal(server.state.resultSaves.length, 1);
   assert.equal(server.state.resultSaves[0].status, 'complete');
 });
-
-// Finding 3: a failed status read is not proof that durable work stopped.
 
 const serverOpinion = app => [...app.run("conversationHistory.map(m => m.kind + ':' + m.content + ':' + m.sourceJobId)")];
 const failOnce = (path, readNumber = 2) => {
@@ -506,8 +496,6 @@ test('finding 3 control: storage unavailable before durable work keeps explicit 
   assert.match(errorText(app), /Continuing with browser-only analysis/);
 });
 
-// Finding 10: reopening Add More Documents must not multiply selected files.
-
 async function selectOneAdditionalFileAfterOpening(openCount, via) {
   const jobPosts = [];
   const fetchImpl = async (url, options = {}) => {
@@ -545,8 +533,6 @@ for (const openCount of [1, 2, 3]) {
     });
   }
 }
-
-// Finding 11: the job-view follow-up must not send twice while a request is in flight.
 
 function openJobFollowup(followupResponses) {
   const questions = [];
@@ -629,8 +615,6 @@ test('finding 11 control: a failed follow-up releases the lock so the question c
   assert.deepEqual([...history()], ['Q1=>A1']);
 });
 
-// Finding 12: home follow-ups asked back to back must keep question and answer pairs together.
-
 function openHomeFollowup({ failQuestions = [] } = {}) {
   const requests = [];
   let releaseSlow;
@@ -689,7 +673,6 @@ test('finding 12: a failed first follow-up removes only its own question and lea
   await Promise.all([first, second]);
 
   assert.deepEqual(turns(), ['user:Q2 fast', 'assistant:ANSWER-TO-Q2']);
-  // Round 2 (R06): the failed question is kept as an inline Ask again card after the conversation, not lost.
   assert.deepEqual(rendered(), ['Q2', 'ANSWER-TO-Q2', 'Q1']);
   const html = app.getEl('results').innerHTML;
   assert.equal((html.match(/data-followup-retry=/g) || []).length, 1);
@@ -847,7 +830,6 @@ test('priority 7: home re-read checks the durable status before processing flagg
   assert.equal(app.getEl('highDpiRereadBar').innerHTML, '');
   await app.ctx.rereadFlaggedPdfsAsHighDpi();
   assert.equal(server.analyze.length, callsBeforeReread);
-  // An older card can lack the cached status. A direct click still checks the durable job.
   app.run("delete conversationHistory[1].exportContext.job.status");
   await app.ctx.rereadFlaggedPdfsAsHighDpi();
   assert.deepEqual(rasterizedNames, []);
@@ -963,20 +945,17 @@ test('priority 6/7: secondary-field ILLEGIBLE markers, CSVs, and opinion prose d
   await app.run('analyze()');
   await tick(30);
 
-  // Only 1 Gemini abstraction + 1 Sonnet synthesis; no Sonnet escalation call.
   assert.equal(server.analyze.length, 2);
   assert.equal(server.analyze[0].model.startsWith('gemini'), true);
   assert.equal(server.analyze[1].model, 'claude-sonnet-5-5');
   assert.equal(parseBlocks(server.analyze[1]), null);
   assert.equal(app.getEl('highDpiRereadBar').innerHTML, '');
 
-  // Key-field ILLEGIBLE still triggers both escalation and high-DPI candidate detection.
   const keyFieldAbstract = secondaryOnlyAbstract.replace('GRANTOR: Ada Owner', 'GRANTOR: ILLEGIBLE - VERIFY MANUALLY');
   assert.equal(app.ctx.shouldEscalateAbstractText(secondaryOnlyAbstract), false);
   assert.equal(app.ctx.shouldEscalateAbstractText(keyFieldAbstract), true);
   assert.equal(app.ctx.shouldEscalateAbstractText(keyFieldAbstract, { isCsv: true }), false);
 
-  // jobHasHighDpiCandidates must not match prose like "No illegible fields" and must honor clean cached abstracts.
   app.ctx.__testPdf = makePdfFile('clean-job.pdf');
   app.ctx.__testCleanAbstract = secondaryOnlyAbstract;
   app.run(`
@@ -989,7 +968,6 @@ test('priority 6/7: secondary-field ILLEGIBLE markers, CSVs, and opinion prose d
   app.run(`rdLatestJob.result = { finalTitleOpinion: '| #1 | Deed | Vol 1 Pg 2 | ILLEGIBLE |' };`);
   assert.equal(app.ctx.jobHasHighDpiCandidates({ id: 'job_prose', status: 'completed' }), true);
 
-  // Cached clean abstracts take precedence over opinion text.
   app.run(`sessionAbstractsByJob.set('job_prose', [{ filename: 'clean-job.pdf', abstract: __testCleanAbstract }]);`);
   assert.equal(app.ctx.jobHasHighDpiCandidates({ id: 'job_prose', status: 'completed' }), false);
 });

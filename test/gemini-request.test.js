@@ -231,7 +231,6 @@ test('buildGeminiGenerateContentBody never sends thinkingBudget to Gemini 4', ()
       const both = build(id, { thinkingBudget: 1024, thinkingLevel: 'low' });
       assert(JSON.stringify(both.generationConfig.thinkingConfig) === '{"thinkingLevel":"low"}', `${id} level wins and budget is dropped`);
     }
-    // Non-Gemini-4 bodies keep their exact shape.
     assert(JSON.stringify(build('gemini-3.5-flash', { thinkingBudget: 1024 }).generationConfig) === '{"maxOutputTokens":100,"thinkingConfig":{"thinkingBudget":1024}}', 'gemini-3 fallback budget unchanged');
     assert(JSON.stringify(build('gemini-3.5-flash', { thinkingLevel: 'low', thinkingBudget: 1024 }).generationConfig.thinkingConfig) === '{"thinkingLevel":"low"}', 'gemini-3 level unchanged');
     assert(JSON.stringify(build('gemini-2.5-flash', { thinkingBudget: -1 }).generationConfig.thinkingConfig) === '{"thinkingBudget":-1}', '2.5 dynamic budget unchanged');

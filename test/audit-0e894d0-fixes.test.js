@@ -1,4 +1,3 @@
-// Regression tests for the critical and high findings of the 2026-12-04 audit (commit 0e894d0).
 import assert from 'node:assert/strict';
 import * as pdfLib from 'pdf-lib';
 import { enrichVisualDeliveryForModel, processChunkAbstraction } from '../api/_lib/abstraction.js';
@@ -95,8 +94,6 @@ async function quietly(fn) {
   }
 }
 
-// ---- BUG-01 -----------------------------------------------------------------------------------
-
 test('BUG-01: server synthesis progress never PATCHes the job back to synthesizing', async () => {
   let lateSynthesizingPatches = 0;
   const server = makeJobServer({
@@ -121,8 +118,6 @@ test('BUG-01: server synthesis progress never PATCHes the job back to synthesizi
   }
 });
 
-// ---- BUG-02 -----------------------------------------------------------------------------------
-
 test('BUG-02: runWithConcurrency runs min(limit, items) workers at once', async () => {
   for (const [count, limit] of [[2, 4], [4, 4], [8, 8], [10, 3]]) {
     let active = 0;
@@ -137,17 +132,13 @@ test('BUG-02: runWithConcurrency runs min(limit, items) workers at once', async 
   }
 });
 
-// ---- BUG-03 -----------------------------------------------------------------------------------
-
 test('BUG-03: a single-pass opinion fails closed after a billed call when the repair or recombine errors', async () => {
   const opinionInvalid = { text: 'not an opinion', stopReason: 'end_turn' };
   const scenarios = {
-    // The billed opinion fails validation, then its repair call hits a retryable overload.
     repairOverloaded: kind => {
       if (kind === 'repair') throw Object.assign(new Error('overloaded'), { status: 529 });
       return opinionInvalid;
     },
-    // The billed opinion timed out and split; the recombine hits a retryable rate limit.
     timeoutSplitRecombineLimited: kind => {
       if (kind === 'original') throw Object.assign(new Error('upstream timeout'), { status: 504 });
       if (kind === 'recombine') throw Object.assign(new Error('rate limit'), { status: 429 });
@@ -173,8 +164,6 @@ test('BUG-03: a single-pass opinion fails closed after a billed call when the re
   });
 });
 
-// ---- BUG-05 -----------------------------------------------------------------------------------
-
 test('BUG-05: retrying failed chunks clears a finished merge so the next merge can start', async () => {
   const { jobId } = await jobWithChunks(['completed', 'failed'], 'partial_failed');
   await pg.db.query("UPDATE analysis_jobs SET synthesis_plan_id = 'plan_1', synthesis_merge_started = true WHERE id = $1", [jobId]);
@@ -196,8 +185,6 @@ test('BUG-05 control: clearing a result leaves the merge flag of a merge that st
   assert.equal(rows[0].synthesis_merge_started, true);
 });
 
-// ---- BUG-06 -----------------------------------------------------------------------------------
-
 test('BUG-06: failed chunks cannot be retried while the job is synthesizing', async () => {
   const { jobId, chunkIds } = await jobWithChunks(['completed', 'failed'], 'synthesizing');
   await assert.rejects(retryFailedAbstractionChunks(jobId, { store }), { statusCode: 409 });
@@ -207,8 +194,6 @@ test('BUG-06: failed chunks cannot be retried while the job is synthesizing', as
   assert.equal(job.status, 'synthesizing');
   assert.equal((await store.getChunk(jobId, chunkIds[1])).abstractionStatus, 'failed');
 });
-
-// ---- BUG-07 -----------------------------------------------------------------------------------
 
 function cleanBatchAbstract(grantor, recordingRef = 'Vol 1, Page 2') {
   return [
@@ -274,7 +259,7 @@ test('BUG-07: an error after the paid batch call never re-fires the Sonnet escal
       return { text: cleanBatchAbstract('Bob Two'), model: 'claude-sonnet-5-5', usage: {} };
     }
     if (request.responseSchema?.type === 'array') {
-      failClaim = true; // the next claim, in the post-batch fallback, hits a transient database error
+      failClaim = true;
       return {
         text: JSON.stringify([{ docIndex: 1, abstract: cleanBatchAbstract('Alice One') }, { docIndex: 2, abstract: flagged }]),
         model: 'gemini-3.1-flash-lite', usage: {},
@@ -290,14 +275,11 @@ test('BUG-07: an error after the paid batch call never re-fires the Sonnet escal
         modelClient,
       });
     } catch {
-      // The transient claim error may surface; what matters is that nothing paid ran twice.
     }
   });
   assert.equal(rows.get('chk_0').abstractionStatus, 'completed');
   assert.equal(escalations, 1);
 });
-
-// ---- BUG-08 -----------------------------------------------------------------------------------
 
 test('BUG-08: a 200 response whose JSON body fails to read is an error, not empty text', async () => {
   const timeoutError = () => Object.assign(new Error('The operation was aborted due to timeout'), { name: 'TimeoutError' });
@@ -314,10 +296,7 @@ test('BUG-08: a 200 response whose JSON body fails to read is an error, not empt
   }));
 });
 
-// ---- BUG-09 -----------------------------------------------------------------------------------
-
 test('BUG-09: an aborted Files API upload is not turned into an inline model call', async () => {
-  // Above the Files API threshold, small enough to fit inline: the case where the abort used to be swallowed.
   const controller = new AbortController();
   const chunk = { id: 'chk_img', jobId: 'job_img', mediaType: 'image/png', originalFilename: 'plat.png' };
   const abortingFetch = async () => {
@@ -360,8 +339,6 @@ test('BUG-09: a shutdown abort does not split a healthy PDF', async () => {
   assert.deepEqual(writes, ['retry_wait']);
 });
 
-// ---- BUG-10 -----------------------------------------------------------------------------------
-
 test('BUG-10: blank or whitespace numeric settings fall back to the default instead of the minimum', () => {
   for (const raw of ['', '   ', null]) {
     assert.equal(clampInt(raw, 300_000, 5_000, 600_000), 300_000, JSON.stringify(raw));
@@ -370,8 +347,6 @@ test('BUG-10: blank or whitespace numeric settings fall back to the default inst
   assert.equal(clampInt('0', 300_000, 5_000, 600_000), 5_000);
   assert.equal(clampInt(' 42000 ', 300_000, 5_000, 600_000), 42_000);
 });
-
-// ---- BUG-11 -----------------------------------------------------------------------------------
 
 function routeRequest(method, url, body) {
   return {
@@ -406,8 +381,6 @@ test('BUG-11: chunk metadata and continuation imports are closed once uploads ar
   }
 });
 
-// ---- BUG-12 -----------------------------------------------------------------------------------
-
 test('BUG-12: a next-document header with a filename ends the previous abstract', () => {
   const app = loadIndex({ fetchImpl: async () => jsonResponse(404, {}) });
   try {
@@ -421,8 +394,6 @@ test('BUG-12: a next-document header with a filename ends the previous abstract'
     disposeAll();
   }
 });
-
-// ---- BUG-13, BUG-14, BUG-15, BUG-16 (job view and follow-ups) --------------------------------
 
 function jobViewServer(jobs) {
   const calls = [];

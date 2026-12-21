@@ -35,7 +35,6 @@ test('consumeAnthropicMessageStream accumulates text deltas', async () => {
     'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hello "}}',
     'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"world"}}',
     'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}',
-    // Successful Anthropic streams require the protocol terminal event, not just EOF.
     'event: message_stop\ndata: {"type":"message_stop"}',
   ];
   const deltas = [];
@@ -248,7 +247,6 @@ test('consumeAnthropicMessageStream releases a normally exhausted reader without
   assertStrict.equal(result.text, 'Synthetic text');
   assertStrict.equal(result.stopReason, 'end_turn');
   assertStrict.deepEqual(result.usage, { output_tokens: 3 });
-  // Superseded pin: breaking at message_stop and cancelling any remaining body protects finished opinions from late transport errors or hangs.
   assertStrict.deepEqual(stats, { cancellations: 1, releases: 1 });
   assertStrict.equal(body.locked, false);
 });

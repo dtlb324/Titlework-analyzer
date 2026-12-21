@@ -479,7 +479,6 @@ test('cancel leaves a complete job and its opinion alone', async () => {
 
 test('retry resets give exhausted chunks a fresh attempt budget', () => {
   const source = readFileSync(join(root, 'api/_lib/jobs.js'), 'utf8');
-  // Both retry entry points share one reset.
   for (const method of ['async retryFailedChunks(', 'async resetChunkAbstraction(']) {
     const start = source.indexOf(method);
     assert(start >= 0, `Expected ${method} in jobs.js`);

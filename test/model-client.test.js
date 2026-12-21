@@ -72,10 +72,6 @@ test('OpenRouter stream frames preserve results and callback order with or witho
   const previousNow = Date.now;
   Date.now = () => 12345;
   try {
-    // Superseded pin (finding 5): the first ending used to be `[]`, i.e. a clean EOF with no [DONE], which
-    // resolved as a successful completion. Old intent: parsing is identical with or without a trailing
-    // newline. New intent: unchanged for every protocol-complete ending; EOF without [DONE] is now a
-    // rejection (covered in openrouter-stream.test.js), so that ending is no longer a success fixture.
     for (const ending of [['data: [DONE]'], ['data: [DONE]', 'data: {"choices":[{"delta":{"content":"ignored"}}]}']]) {
       const runs = [];
       for (const newline of ['', '\n']) {

@@ -1,7 +1,3 @@
-// Provider/orchestration bug-hunt regressions (findings 4, 5, 6, 7, 8, 18).
-// Production code runs for real (processSynthesisJob, processSynthesisBatch, model-client, OpenRouter
-// stream parser). Only external side effects are replaced: the job store and global fetch / model client.
-// Set TITLEWORK_TEST_FILTER=<substring> to run a subset while iterating.
 import assertStrict from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -53,7 +49,6 @@ function makeStore({ docCount = 1, failedChunks = [], listFailedChunks } = {}) {
       return { planId, segments: segments.map(s => ({ ...s })) };
     },
     async listSynthesisSegments() { return segments.map(s => ({ ...s })); },
-    // Like the real store, readiness and claims do not look at job cancellation.
     async listReadySynthesisSegments(_jobId, _plan, limit) {
       return segments.filter(s => s.status === 'pending' || s.status === 'retry_wait').slice(0, limit).map(s => ({ ...s }));
     },
@@ -70,7 +65,6 @@ function makeStore({ docCount = 1, failedChunks = [], listFailedChunks } = {}) {
       if (!s || s.status !== 'processing' || s.workerId !== workerId) return null;
       return { ...s };
     },
-    // Test-only: simulate another worker reclaiming the row after this worker's lease expired.
     reassignSegment(id, workerId) { Object.assign(find(id), { workerId }); },
     async completeSynthesisSegment(_jobId, id, payload) {
       const s = find(id);
@@ -151,8 +145,6 @@ async function withEnvironment(overrides, fn) {
 const openRouterEnv = { MODEL_PROVIDER: 'openrouter', OPENROUTER_API_KEY: 'fixture-not-a-real-key' };
 const settle = () => new Promise(resolve => setImmediate(resolve));
 
-// Finding 4: a streamed final merge through OpenRouter used to call onDelta(delta) without the accumulated
-// text and without awaiting it. The preview callback then threw and crashed the process on valid output.
 test('finding 4: OpenRouter streamed final merge completes and publishes the preview', async () => {
   await withEnvironment(openRouterEnv, async ({ unhandled }) => {
     const requests = [];
@@ -176,8 +168,6 @@ test('finding 4: OpenRouter streamed final merge completes and publishes the pre
   });
 });
 
-// Finding 5: an OpenRouter stream that ends in an SSE error frame, or in a clean EOF without the protocol
-// terminator, used to be saved as a complete opinion cut off before its last qualification.
 test('finding 5: incomplete OpenRouter single-pass streams are never saved as a complete opinion', async () => {
   for (const mode of ['normal', 'eof', 'error']) {
     await withEnvironment(openRouterEnv, async ({ unhandled }) => {
@@ -227,7 +217,6 @@ test('finding 5: an incomplete OpenRouter final merge without the preview callba
   }
 });
 
-// Finding 6: a response that stopped at the token limit is not a finished opinion, whichever path produced it.
 function anthropicJson(text, stopReason) {
   return Response.json({ model: 'claude-sonnet-5-5', content: [{ type: 'text', text }], stop_reason: stopReason, usage: { input_tokens: 100, output_tokens: 8000 } });
 }
@@ -294,8 +283,6 @@ test('finding 6: truncation-driven splitting is capped at one level, so a docume
       const store = makeStore({ docCount });
       const out = await processSynthesisJob('job_probe', { store, config: { maxAttempts: 1 }, workerId: 'probe', budgetMs: 5000 });
       assertStrict.equal(out.result.status, 'failed', `${docCount} documents`);
-      // Per planned segment: one full call, then one half that also truncates. The half does not split again and the
-      // segment fails closed, so spend grows with the number of segments and not with recursion depth.
       const segmentCount = (await store.listSynthesisSegments()).length;
       assertStrict.equal(calls, 2 * segmentCount, `${docCount} documents in ${segmentCount} segment(s): every call truncated`);
     });
@@ -313,7 +300,6 @@ test('finding 6: a truncated final merge fails closed and its streamed preview i
     };
     const store = makeStore({ docCount: 2 });
     const out = await processSynthesisJob('job_probe', { store, modelClient, config: { chunkSize: 1, maxAttempts: 1 }, streamFinalOpinion: true, workerId: 'probe', budgetMs: 5000 });
-    // 2 segments, truncated merge, existing split into 2 partials, truncated re-merge. Nothing is retried beyond that.
     assertStrict.deepEqual(systems, ['partial', 'partial', 'final', 'partial', 'partial', 'final']);
     assertStrict.equal(out.result.status, 'failed');
     assertStrict.equal(out.result.finalTitleOpinion, '');
@@ -339,8 +325,6 @@ test('finding 6: a repair retry that stops at max_tokens is not accepted as the 
   });
 });
 
-// Finding 7: a storage error while listing failed documents used to be read as "no failed documents",
-// so the missing-source warning was dropped and the result was saved as complete.
 const lookupFailure = () => { throw new Error('temporary DB read failure'); };
 const failedChunk = { id: 'c_failed', documentId: 'd_failed', chunkOrder: 9, originalFilename: 'failed.pdf', abstractionErrorType: 'provider_error', abstractionErrorMessage: 'boom' };
 
@@ -409,8 +393,6 @@ test('finding 7: a readable failed-document list still produces a partial_failed
   });
 });
 
-// Finding 8: processSynthesisBatch used to inject the abstraction retry budget (ABSTRACTION_MAX_ATTEMPTS,
-// default 5) as the synthesis budget, overriding SYNTHESIS_MAX_ATTEMPTS (default 3).
 async function failingSegmentCalls(run) {
   let calls = 0;
   const modelClient = async () => {
@@ -451,8 +433,6 @@ test('finding 8: SYNTHESIS_MAX_ATTEMPTS caps queued synthesis even when ABSTRACT
   assertStrict.deepEqual(JSON.parse(child.stdout.trim().split('\n').at(-1)), { queued: 1, direct: 1 });
 });
 
-// Finding 18: with batch limit above concurrency, segments queued behind the concurrency limit used to start
-// after the job was canceled, because cancellation was only read once per batch.
 async function runQueuedSegments({ cancelDuringCall }) {
   const store = makeStore({ docCount: 4 });
   let calls = 0;
@@ -496,8 +476,6 @@ test('finding 18: without a cancel every queued segment runs and the merge saves
   });
 });
 
-// Finding 6 (Gemini): partial segment synthesis runs on Gemini, which reports a token-limit stop as 'MAX_TOKENS'.
-// Normalized once in the model client, that stop must fail the segment like the Anthropic/OpenRouter ones do.
 test('finding 6: a Gemini partial segment cut off at MAX_TOKENS is not saved as a completed segment', async () => {
   await withEnvironment({ GEMINI_API_KEY: 'fixture-not-a-real-key' }, async () => {
     const geminiCalls = [];
@@ -531,7 +509,6 @@ test('finding 6: a Gemini finish that is not a token limit keeps its raw reason'
   });
 });
 
-// A truncated recombine after a truncation split used to fail the segment and discard both finished halves.
 function callKind(request) {
   const text = JSON.stringify(request.messages);
   if (/Merge these partial chain-of-title syntheses/.test(text)) return 'recombine';
@@ -557,7 +534,6 @@ test('recombine recovery: a multi-segment plan keeps the finished halves when th
     const modelClient = async request => {
       const kind = callKind(request);
       calls.push({ kind, text: JSON.stringify(request.messages) });
-      // Only the first segment (deed0, deed1) truncates; only a split segment ever recombines.
       const truncated = kind === 'recombine' || (kind === 'original' && JSON.stringify(request.messages).includes('deed0.pdf'));
       const text = kind === 'final' ? OPINION : (kind === 'half' ? `${SEGMENT} HALF_${calls.filter(c => c.kind === 'half').length}` : SEGMENT);
       return { text, model: 'gemini-3.1-flash-lite', usage: { input_tokens: 1, output_tokens: OUTPUT[kind] }, stopReason: truncated ? 'max_tokens' : 'end_turn' };
@@ -566,7 +542,6 @@ test('recombine recovery: a multi-segment plan keeps the finished halves when th
     const out = await processSynthesisJob('job_probe', { store, modelClient, config: { chunkSize: 2, maxAttempts: 1 }, workerId: 'probe', budgetMs: 5000 });
     const segments = store.segmentsSnapshot();
     assertStrict.equal(segments.length, 2, JSON.stringify(segments.map(s => s.documentIds)));
-    // Segments run in parallel, so the second segment's one call can land anywhere before the final merge.
     const isSecondSegment = c => c.kind === 'original' && c.text.includes('deed2.pdf');
     assertStrict.deepEqual(calls.filter(c => !isSecondSegment(c)).map(c => c.kind), ['original', 'half', 'half', 'recombine', 'final']);
     assertStrict.equal(calls.filter(isSecondSegment).length, 1);
@@ -577,7 +552,6 @@ test('recombine recovery: a multi-segment plan keeps the finished halves when th
     assertStrict.deepEqual(kept.warnings, ['segment_split', 'segment_split_halves_kept']);
     assertStrict.ok(kept.summaryText.includes('HALF_1') && kept.summaryText.includes('HALF_2'), kept.summaryText);
     assertStrict.ok(kept.summaryText.indexOf('HALF_1') < kept.summaryText.indexOf('HALF_2'), 'halves stay in document order');
-    // Every billed call: the truncated original, both halves and the truncated recombine.
     assertStrict.equal(kept.outputTokens, 1 + 2 + 2 + 8);
     assertStrict.equal(kept.inputTokens, 4);
     assertStrict.ok(calls.at(-1).text.includes('HALF_1') && calls.at(-1).text.includes('HALF_2'), 'the final merge reads both halves');
@@ -585,8 +559,6 @@ test('recombine recovery: a multi-segment plan keeps the finished halves when th
   });
 });
 
-// A request-size split does not increment truncation depth, so a half that then stops at max_tokens splits again.
-// That nested recombine used to run with no recovery and fail the segment, discarding the paid single-document halves.
 test('recombine recovery: a nested recombine after a payload split keeps the paid halves', async () => {
   await withEnvironment({}, async () => {
     const calls = [];
@@ -609,7 +581,6 @@ test('recombine recovery: a nested recombine after a payload split keeps the pai
     };
     const store = makeStore({ docCount: 8 });
     const out = await processSynthesisJob('job_probe', { store, modelClient, config: { chunkSize: 4, maxAttempts: 1 }, workerId: 'probe', budgetMs: 5000 });
-    // Segments run in parallel, so the second segment's one call can land anywhere before the final merge.
     assertStrict.deepEqual(calls.map(call => call.label).filter(label => label !== 'original:4-7'), [
       'original:0-3', 'half:0-1', 'half:2-3', 'half:2', 'half:3', 'recombine', 'recombine', 'final',
     ]);
@@ -635,8 +606,6 @@ test('recombine recovery: a nested recombine after a payload split keeps the pai
   });
 });
 
-// Same eight-document plan. The outer original truncates, so depth becomes 1 and the halves are not split again.
-// Only the outer recombine truncates. keep_halves still completes that segment.
 test('recombine recovery: an outer truncation split on the same plan still keeps the halves', async () => {
   await withEnvironment({}, async () => {
     const calls = [];
@@ -656,7 +625,6 @@ test('recombine recovery: an outer truncation split on the same plan still keeps
     };
     const store = makeStore({ docCount: 8 });
     const out = await processSynthesisJob('job_probe', { store, modelClient, config: { chunkSize: 4, maxAttempts: 1 }, workerId: 'probe', budgetMs: 5000 });
-    // Segments run in parallel, so the second segment's one call can land anywhere before the final merge.
     assertStrict.deepEqual(calls.filter(label => label !== 'original:4-7'), ['original:0-3', 'half:0-1', 'half:2-3', 'recombine', 'final']);
     assertStrict.equal(calls.filter(label => label === 'original:4-7').length, 1);
     const [first, second] = store.segmentsSnapshot();
@@ -717,7 +685,6 @@ test('recombine recovery: a recombine that fails for any other reason does not k
     assertStrict.equal(first.errorType, 'invalid_request');
     assertStrict.equal(first.summaryText, null, 'a non-truncation recombine failure saves no halves');
     assertStrict.equal(kinds.filter(k => k === 'recombine').length, 1, 'the failed recombine is not retried');
-    // Both segments start in parallel; the first segment's split then runs half, half, recombine.
     assertStrict.deepEqual(kinds.filter(k => k !== 'original').slice(0, 3), ['half', 'half', 'recombine']);
     assertStrict.equal(kinds[0], 'original');
   });
@@ -800,7 +767,6 @@ test('recombine recovery: a single-pass recombine that truncates is retried once
     assertStrict.equal(out.result.finalTitleOpinion, OPINION);
     const [segment] = store.segmentsSnapshot();
     assertStrict.deepEqual(segment.warnings, ['segment_split', 'segment_split_recombine_retry']);
-    // Every billed call: the truncated original, both halves, the truncated recombine and the retry.
     assertStrict.equal(segment.outputTokens, 1 + 2 + 2 + 8 + 32);
     assertStrict.equal(segment.inputTokens, 5);
     assertStrict.equal(out.result.outputTokens, 1 + 2 + 2 + 8 + 32, 'the single-pass result reports the same total');
@@ -823,7 +789,6 @@ test('recombine recovery: a single-pass result lists the segment recovery warnin
   });
 });
 
-// Four documents make each half multi-document. The outer recombine still gets exactly one larger retry.
 test('recombine recovery: a four-document single-pass recombine that truncates is retried once', async () => {
   await withEnvironment({}, async () => {
     const calls = [];
@@ -846,7 +811,6 @@ test('recombine recovery: a four-document single-pass recombine that truncates i
   });
 });
 
-// A request-size split leaves depth at 0, so one half splits again. That nested recombine has no recovery.
 test('recombine recovery: a single-pass nested recombine that truncates fails without a larger retry', async () => {
   await withEnvironment({}, async () => {
     const calls = [];
@@ -868,7 +832,6 @@ test('recombine recovery: a single-pass nested recombine that truncates fails wi
     assertStrict.equal(segment.summaryText, null);
     assertStrict.equal(calls.filter(call => call.maxTokens === 16000).length, 0);
     assertStrict.deepEqual(calls.map(call => call.label), ['original:0-3', 'half:0-1', 'half:2-3', 'half:2', 'half:3', 'recombine']);
-    // Halves of a single-pass opinion, and their nested recombines, run on the partial synthesis config.
     const partial = getPartialSynthesisConfig({ maxAttempts: 1, maxTokens: 8000 });
     assertStrict.deepEqual(
       [...new Set(calls.slice(1).map(call => `${call.model}/${call.maxTokens}`))],
@@ -946,7 +909,6 @@ test('segment lease: a lost lease stops the chain before the larger retry is pai
     const modelClient = async request => {
       const kind = callKind(request);
       kinds.push(kind);
-      // While the first recombine is in flight, the lease expires and another worker reclaims the segment.
       if (kind === 'recombine') store.reassignSegment('seg_0', 'other_worker');
       const truncated = kind === 'original' || kind === 'recombine';
       return { text: kind === 'half' ? SEGMENT : OPINION, model: 'claude-sonnet-5-5', usage: {}, stopReason: truncated ? 'max_tokens' : 'end_turn' };
@@ -1016,7 +978,6 @@ test('segment lease: the repair call renews the lease and stops when it is lost'
     let store;
     const modelClient = async () => {
       calls += 1;
-      // The first answer fails validation, and the lease is taken while it is in flight.
       store.reassignSegment('seg_0', 'other_worker');
       return { text: 'I cannot help with that.', model: 'claude-sonnet-5-5', usage: {}, stopReason: 'end_turn' };
     };
@@ -1053,7 +1014,6 @@ test('segment lease: a lease lost before a half call stops the split', async () 
 });
 
 if (process.argv.includes('--child-env-attempts')) {
-  // Child mode for the environment-variable test above: module constants are read at import time.
   console.log = () => {};
   const result = { queued: await failingSegmentCalls(queued()), direct: await failingSegmentCalls(direct()) };
   process.stdout.write(`${JSON.stringify(result)}\n`);

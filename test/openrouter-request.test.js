@@ -288,9 +288,6 @@ test('invokeOpenRouterModel throws key error when API key is missing', async () 
 });
 
 
-// Finding 6: OpenRouter reports a token-limit stop as 'length'. It must be reported as 'max_tokens'
-// (the shared vocabulary) so a truncated opinion is not mistaken for a finished one. 'stop' is unchanged
-// (see 'normalizeOpenRouterResponse extracts text and usage').
 test('normalizeOpenRouterResponse reports a length finish as max_tokens and keeps the text and usage', () => {
   const result = normalizeOpenRouterResponse({
     model: 'anthropic/claude-sonnet-5.5',

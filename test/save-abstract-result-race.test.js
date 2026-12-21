@@ -18,8 +18,6 @@ const ABSTRACT = 'DOCUMENT #1: mineral deed, grantor to grantee.';
 
 const pg = createPgliteSql();
 
-// When armed, runs the merge after saveDocumentAbstract has read the old abstract and
-// before its write statement executes.
 let beforeAbstractWrite = null;
 
 function withMergeRace(baseSql) {
@@ -140,8 +138,6 @@ test('a merge that commits before the abstract write keeps the paid opinion and 
           [ids.jobId],
         );
       }
-      // saveJobResult clears the preview as part of finishing. Put the paid
-      // plan and preview back so an unguarded reset would be visible.
       await restorePaidPlan(ids.jobId);
     };
     const saved = await store.saveDocumentAbstract(abstractRecord(ids));

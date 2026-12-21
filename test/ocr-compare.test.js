@@ -417,9 +417,7 @@ test('accepts 60 rendered pages and rejects 61 without calling providers', async
   }, { ocrCompareModelClient: async call => { calls.push(call); return { text: 'GRANTOR: Test' }; } });
 });
 
-// Direct handler call with a stub model client: no network, no provider keys.
-// Each call gets its own client address so the failed-password lockout never carries between calls.
-let labClient = 0;
+let isolatedLockoutClient = 0;
 async function callLab(method, { env = {}, headers = {}, body } = {}) {
   const saved = { ...process.env };
   const calls = [];
@@ -428,7 +426,7 @@ async function callLab(method, { env = {}, headers = {}, body } = {}) {
     if (value === undefined) delete process.env[key]; else process.env[key] = value;
   }
   try {
-    await createOcrCompareHandler({ modelClient: async call => { calls.push(call); return { text: 'GRANTOR: Local Owner', usage: { input_tokens: 1, output_tokens: 1 }, stopReason: 'STOP', model: call.model }; } })({ method, headers, socket: { remoteAddress: `203.0.113.${++labClient % 250}` }, body }, res);
+    await createOcrCompareHandler({ modelClient: async call => { calls.push(call); return { text: 'GRANTOR: Local Owner', usage: { input_tokens: 1, output_tokens: 1 }, stopReason: 'STOP', model: call.model }; } })({ method, headers, socket: { remoteAddress: `203.0.113.${++isolatedLockoutClient % 250}` }, body }, res);
   } finally {
     for (const key of Object.keys(process.env)) if (!(key in saved)) delete process.env[key];
     Object.assign(process.env, saved);
@@ -768,9 +766,8 @@ test('Gemini 4 Hydrogen rejects minimal and max before any provider call, and He
     assert.equal(calls, 0);
     assert.equal((await request(base, { method: 'POST', body: JSON.stringify({ ...document, efforts: ['low', 'xhigh', 'medium'] }) })).status, 200);
     assert.equal(calls, 3);
-    // Helium supports xhigh, unlike legacy Gemini 3 baselines.
-    const baselineXhigh = await request(base, { method: 'POST', body: JSON.stringify({ ...document, efforts: ['xhigh', 'high', 'medium'] }) });
-    assert.equal(baselineXhigh.status, 200);
+    const heliumXhigh = await request(base, { method: 'POST', body: JSON.stringify({ ...document, efforts: ['xhigh', 'high', 'medium'] }) });
+    assert.equal(heliumXhigh.status, 200);
     assert.equal(calls, 6);
   }, { ocrCompareModelClient: async () => { calls++; return { text: 'GRANTOR: Test' }; } });
 });

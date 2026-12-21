@@ -1517,7 +1517,6 @@ test('processChunkAbstraction stops before the escalation call when its lease wa
     blobLoader: async chunk => ({ bytes: Buffer.from(chunk.id), mediaType: chunk.mediaType }),
     modelClient: async request => {
       models.push(request.model);
-      // Another worker takes the chunk while the first call is in flight.
       store.chunks.set('chk_lease_lost', {
         ...store.chunks.get('chk_lease_lost'),
         abstractionWorkerId: 'wkr_thief',
@@ -1904,7 +1903,6 @@ test('Priority 6: computePdfSplitRanges and splitPdfChunk add 1-page overlap for
 
   const { PDFDocument } = await import('pdf-lib');
 
-  // Verify actual split PDF page counts on a 4-page PDF and grouping order in groupAbstractsByDocument.
   const pdf4 = await PDFDocument.create();
   for (let i = 0; i < 4; i++) pdf4.addPage([200, 200]);
   const bytes4 = Buffer.from(await pdf4.save());
@@ -1957,7 +1955,6 @@ test('Priority 6: computePdfSplitRanges and splitPdfChunk add 1-page overlap for
   nodeAssert.equal(grouped.length, 1);
   assert(grouped[0].abstract.indexOf('**Pages 1-2:**') < grouped[0].abstract.indexOf('**Pages 2-4:**'), 'Expected overlapping split chunks ordered cleanly by pageStart');
 
-  // Verify 2-page PDF splits into 1-page children which then fail rather than recursing infinitely.
   const pdf2 = await PDFDocument.create();
   pdf2.addPage([200, 200]);
   pdf2.addPage([200, 200]);
@@ -2493,7 +2490,6 @@ test('lease (solo): lease stolen before the escalation => no Sonnet call, stale,
     modelClient: async req => {
       calls.push(req.model);
       if (!req.escalation) {
-        // Worker B reclaims the chunk while the slow Tier-1 call runs.
         store.chunks.set('chk_solo_lost', { ...store.chunks.get('chk_solo_lost'), abstractionWorkerId: 'wkr_B' });
         return { text: FLAGGED_TIER1, model: 'gemini-3.1-flash-lite', usage: {} };
       }
@@ -2865,7 +2861,6 @@ test('Bundle B: solo Gemini non-CSV abstraction sends SOLO_ABSTRACT_RESPONSE_SCH
     else process.env.ABSTRACTION_ESCALATION_ENABLED = prevEsc;
   }
 
-  // Also check clean solo JSON formats cleanly to canonical 18-line abstract without escalating.
   const store2 = createMemoryPhase3Store([makeChunk({ id: 'chk_solo_fmt', sizeBytes: visualPdfBytes.byteLength })]);
   await processChunkAbstraction(store2.chunks.get('chk_solo_fmt'), {
     store: store2,
@@ -2903,7 +2898,6 @@ test('Bundle B: solo Gemini non-CSV abstraction sends SOLO_ABSTRACT_RESPONSE_SCH
   assert(savedFmt.includes('AFTER-ACQUIRED TITLE: no'), 'Expected AFTER-ACQUIRED TITLE label');
   assert(savedFmt.includes('FRACTION CONVEYED: an undivided 1/2 mineral interest'), 'Expected FRACTION CONVEYED label');
 
-  // CSV solo chunks must NOT attach SOLO_ABSTRACT_RESPONSE_SCHEMA.
   const csvStore = createMemoryPhase3Store([makeChunk({ id: 'chk_csv_no_schema', mediaType: 'text/csv', originalFilename: 'owners.csv', sizeBytes: 40 })]);
   const csvReqs = [];
   await processChunkAbstraction(csvStore.chunks.get('chk_csv_no_schema'), {
@@ -2918,7 +2912,6 @@ test('Bundle B: solo Gemini non-CSV abstraction sends SOLO_ABSTRACT_RESPONSE_SCH
   });
   assert(!('responseSchema' in csvReqs[0]), 'CSV solo chunk must omit SOLO_ABSTRACT_RESPONSE_SCHEMA');
 
-  // OpenRouter-routed solo Gemini chunks must NOT attach SOLO_ABSTRACT_RESPONSE_SCHEMA.
   const prevProvider = process.env.MODEL_PROVIDER;
   process.env.MODEL_PROVIDER = 'openrouter';
   try {

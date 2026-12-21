@@ -1,5 +1,3 @@
-// Results dashboard: parseTitleOpinion() tolerance, KPI math, fallback and escaping.
-// Runs the real inline script from public/index.html in the VM harness.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -274,8 +272,6 @@ test('in-tab renderResults uses the dashboard for the newest opinion and markdow
   ]; renderResults();`);
   assert.match(run.getEl('results').innerHTML, /Verify before relying on this/);
 });
-
-// ---- Regression tests for the @buggy findings (F1, F6, F7, F7b, F10, F12, F12b, PDF, details state).
 
 const RH = '| Owner | Reconciled Interest | Royalty/NPRI | Subject To |\n|---|---|---|---|';
 const DH = '| # | Defect | Curative Needed | Source Doc |\n|---|---|---|---|';
