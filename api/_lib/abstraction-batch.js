@@ -1,4 +1,3 @@
-
 import { clampInt } from './config-utils.js';
 import { callLeaseMs, chunkLeaseLostError, isChunkLeaseLostError, renewChunkLeases } from './abstraction-lease.js';
 import {
@@ -198,8 +197,6 @@ export async function processMultiChunkAbstraction(chunks, options = {}) {
   const escalationMaxTokens = options.escalationMaxTokens ?? resolveEscalationMaxTokens();
   const escalationEnabled = isAbstractionEscalationEnabled({ model, escalationModel, options });
 
-  // Chunks this worker claimed and has not finished. Their leases only live as long as the last renewal, so
-  // renew them before every billable call. A 'lost' answer is final: never pay for that chunk again.
   const held = new Map(ready.map(entry => [entry.chunk.id, entry.chunk]));
   const lostIds = new Set();
   const renewState = new Map();
@@ -234,7 +231,6 @@ export async function processMultiChunkAbstraction(chunks, options = {}) {
     await renewHeld();
     if (lostIds.has(chunk.id)) throw chunkLeaseLostError(chunk.id);
     if (renewState.get(chunk.id) === 'unavailable') {
-      // No renewal available on this store: fall back to the status/worker check.
       let latestChunk = chunk;
       try {
         if (store.getChunk) latestChunk = await store.getChunk(chunk.jobId, chunk.id);
@@ -294,7 +290,6 @@ export async function processMultiChunkAbstraction(chunks, options = {}) {
     visualResults.push(release([await runSoloPreparedItem(item, soloOptions, { workerId, leaseMs, maxAttempts, globalStart })])[0]);
   }
 
-  // Slow solos above may have outlived a text chunk's lease: drop those, no model call for them.
   await renewHeld();
   const lostText = textItems.filter(item => lostIds.has(item.chunk.id));
   const lostTextResults = lostText.map(item => stale(item.chunk));
@@ -312,8 +307,6 @@ export async function processMultiChunkAbstraction(chunks, options = {}) {
     return [...finished, ...visualResults, soloText, ...lostTextResults];
   }
 
-  // The catch below handles only a failed batch call. Errors from the payload split, persistence, escalation or
-  // fallbacks propagate, so a saved chunk is never redone and a billed escalation never fires again.
   let inBatchCall = false;
   try {
     const messages = buildAbstractMessagesForChunks(textItems, globalStart);
@@ -321,7 +314,6 @@ export async function processMultiChunkAbstraction(chunks, options = {}) {
     if (payloadBytes > REQUEST_ENVELOPE_SAFE_BYTES) {
       if (textItems.length > 2) {
         const mid = Math.ceil(textItems.length / 2);
-        // The right half stays in `held` (renewed through the guard) while the left half runs.
         for (const item of textItems.slice(0, mid)) held.delete(item.chunk.id);
         const leftResults = await processMultiChunkAbstraction(
           textItems.slice(0, mid).map(item => item.chunk),
@@ -357,7 +349,6 @@ export async function processMultiChunkAbstraction(chunks, options = {}) {
       responseSchema: BATCH_ABSTRACT_RESPONSE_SCHEMA,
       options: {
         ...options,
-        // Last check before the paid batch call: if a member was taken, do not pay for a batch that cannot be saved.
         modelCallGuard: async () => {
           await renewHeld();
           const lost = textItems.find(item => lostIds.has(item.chunk.id));
@@ -503,7 +494,6 @@ export async function processMultiChunkAbstraction(chunks, options = {}) {
     return [...finished, ...visualResults, ...lostTextResults, ...release(batchResults)];
   } catch (err) {
     if (!inBatchCall) throw err;
-    // Nothing was paid when the guard fired. Members taken by another worker are stale; the rest retry as singles.
     const lostNow = isChunkLeaseLostError(err);
     const results = [];
     const rest = [];
@@ -513,7 +503,6 @@ export async function processMultiChunkAbstraction(chunks, options = {}) {
     }
     if (rest.length) {
       const errorType = classifyAbstractionError(err);
-      // A missing or rejected key fails every call the same way, so fanning out to singles only repeats it.
       if (!lostNow && (errorType === 'rate_limit' || errorType === 'upstream_timeout' || errorType === 'auth_error')) {
         const retryAfterMs = extractRetryAfterMs(err);
         const failure = {

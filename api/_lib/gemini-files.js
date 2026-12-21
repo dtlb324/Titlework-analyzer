@@ -1,4 +1,3 @@
-
 import { clampInt, createTimeoutSignal } from './config-utils.js';
 
 const DEFAULT_GEMINI_BASE_URL = 'https://generativelanguage.googleapis.com';
@@ -54,9 +53,6 @@ function apiBaseUrl() {
   return String(process.env.GEMINI_API_BASE_URL || `${DEFAULT_GEMINI_BASE_URL}/v1beta`).replace(/\/$/, '');
 }
 
-/**
- * Upload bytes to Gemini Files API (multipart). Returns { uri, name, mimeType }.
- */
 export async function uploadGeminiFile(bytes, mimeType, displayName, options = {}) {
   const key = geminiApiKey();
   if (!key) {
@@ -112,7 +108,6 @@ export async function uploadGeminiFile(bytes, mimeType, displayName, options = {
     const message = extractGeminiErrorMessage(data?.error, `Gemini file upload failed (HTTP ${response.status}).`);
     const error = new Error(message);
     error.status = response.status;
-    // Read by the abstraction and synthesis retry backoff (seconds or an HTTP date).
     error.retryAfter = response.headers?.get?.('retry-after') ?? null;
     throw error;
   }
@@ -174,13 +169,9 @@ async function waitForGeminiFileActive(fileName, options = {}) {
     }
     await sleep(config.pollIntervalMs);
   }
-  // classifyAbstractionError matches /timeout/, which is what routes an oversized PDF to a split.
   throw new Error('Gemini file processing timeout: file did not become ACTIVE.');
 }
 
-/**
- * Best-effort delete of an uploaded Gemini file (48h TTL makes this optional).
- */
 export async function deleteGeminiFile(fileName, options = {}) {
   const key = geminiApiKey();
   if (!key || typeof fileName !== 'string' || !/^files\/[A-Za-z0-9_-]+$/.test(fileName)) return;

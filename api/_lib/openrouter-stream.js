@@ -1,18 +1,7 @@
-
 import { normalizeOpenRouterFinishReason, openRouterErrorText } from './openrouter-request.js';
 
-// Compared after normalization: OpenRouter's 'length' is 'max_tokens' here.
 const VALID_FINISH_REASONS = new Set(['stop', 'max_tokens', 'tool_calls', 'content_filter', 'function_call']);
 
-/**
- * Consume an OpenAI-format SSE stream from OpenRouter.
- *
- * Reads `data:` lines, accumulates `choices[].delta.content`, handles `[DONE]` termination.
- * Returns the same shape as `consumeAnthropicMessageStream`:
- *   { text, model, usage, stopReason, firstDeltaAt }
- *
- * The `response.body` is a ReadableStream of Uint8Array chunks.
- */
 export async function consumeOpenRouterMessageStream(body, options = {}) {
   let text = '';
   let usage = { input_tokens: null, output_tokens: null };
@@ -116,8 +105,6 @@ export async function consumeOpenRouterMessageStream(body, options = {}) {
         buffer = buffer.slice(lineIndex + 1);
         await processLine(line);
       }
-      // A valid [DONE] ends the generation. Waiting for EOF would let a late transport error discard
-      // finished text, and a body that never closes would hang until the timeout and get billed again.
       if (doneSeen) break;
     }
 

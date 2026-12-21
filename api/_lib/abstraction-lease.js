@@ -15,9 +15,6 @@ export function isChunkLeaseLostError(err) {
   return err?.code === LEASE_LOST_CODE;
 }
 
-// Best effort on infrastructure errors: a DB blip must not abort or re-bill work that is already paid for, and
-// the owner-checked save still rejects a stale write. Only a definitive "not yours any more" answer is 'lost'.
-// Store errors can carry connection strings, so the warning logs the error class and code, never the message.
 export async function renewChunkLease(store, chunk, { workerId, leaseMs }) {
   if (typeof store?.renewChunkAbstractionLease !== 'function') return 'unavailable';
   let renewed;

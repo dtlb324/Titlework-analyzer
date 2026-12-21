@@ -77,7 +77,6 @@ export default async function handler(req, res) {
     if (!job || !chunk) {
       return res.status(404).json({ error: 'Upload chunk not found.', requestId });
     }
-    // Normalized the way chunk creation stored it (validateCreateChunkInput), including the filename fallback.
     const mediaType = normalizeMediaType(rawMediaType, chunk.originalFilename);
     if (!ALLOWED_CONTENT_TYPES.includes(mediaType)) {
       return res.status(400).json({ error: 'Unsupported upload content type.', requestId });
@@ -85,7 +84,6 @@ export default async function handler(req, res) {
     if (['complete', 'partial_failed', 'failed', 'canceled'].includes(job.status)) {
       return res.status(409).json({ error: 'Cannot sign uploads for a terminal job.', requestId });
     }
-    // After finalize, abstraction reads the object; a new upload URL would let it be overwritten mid-run.
     if (!['created', 'uploading'].includes(job.status)) {
       return res.status(409).json({ error: 'Uploads for this job are already finalized.', requestId });
     }

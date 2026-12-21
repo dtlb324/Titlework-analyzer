@@ -107,7 +107,6 @@ export async function startWorker() {
   const controller = new AbortController();
   const port = listenPort();
   const healthServer = createWorkerHealthServer({ signal: controller.signal });
-  // A bind failure (EADDRINUSE, EACCES) is an 'error' event, not a callback; reject so the caller logs it.
   await new Promise((resolve, reject) => {
     healthServer.once('error', reject);
     healthServer.listen(port, '0.0.0.0', () => {

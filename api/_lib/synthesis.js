@@ -1,4 +1,3 @@
-
 import { createHash } from 'crypto';
 import { computeRetryBackoff, extractRetryAfterMs } from './abstraction.js';
 import { HELIUM_ID } from './gemini-request.js';
@@ -515,8 +514,6 @@ export function planSynthesisSegments(abstracts, tract, contextNotes, configOver
   const preamble = `Below are ${abstracts.length} document abstracts. Synthesize into a complete title opinion.`;
   const baseConfig = getSynthesisConfig(configOverrides);
   const forceMultiSegment = shouldForceMultiSegmentPlanning(abstracts.length);
-  // Uses forceChunkSize = baseConfig.chunkSize: jobs with abstracts.length <= chunkSize stay single-pass
-  // (one Sonnet call), while jobs with abstracts.length > chunkSize split into multi-segment partial synthesis.
   const chunkLists = buildSynthesisChunks(
     abstracts,
     tract,
@@ -654,7 +651,6 @@ function buildSegmentMessages(abstracts, tract, ctx, preamble, options = {}) {
   return [{ role: 'user', content: buildAbstractInput(abstracts, tract, ctx, preamble) }];
 }
 
-// Both stop reasons mean the text ended before the model finished, so neither is a usable answer.
 function isTruncatedStopReason(stopReason) {
   return stopReason === 'max_tokens' || stopReason === 'model_context_window_exceeded';
 }
@@ -672,8 +668,6 @@ async function callSynthesisModel({
   config,
   options,
 }) {
-  // A segment or final-merge worker re-asserts its lease before each billable call, so an expired or
-  // reclaimed lease stops the chain here instead of paying for a result that can no longer be saved.
   const leaseGuard = options.leaseGuard || options.segmentLeaseGuard;
   if (leaseGuard) await leaseGuard();
   const messages = buildSegmentMessages(abstracts, tract, contextNotes, preamble, {
@@ -705,8 +699,6 @@ async function callSynthesisModel({
       stream: shouldStream,
       onDelta: previewWriter ? (delta, fullText) => previewWriter.onDelta(delta, fullText) : undefined,
     });
-    // A response cut off at the token limit is never a finished result. Throwing here, before the preview is
-    // marked complete, keeps every caller (single pass, repair, split merge, final merge) from accepting it.
     if (isTruncatedStopReason(response.stopReason)) {
       const err = new Error(`Model output was truncated (${response.stopReason}).`);
       err.code = 'output_truncated';
@@ -781,14 +773,11 @@ async function synthesizeWithBinarySplit({
   const left = abstracts.slice(0, mid);
   const right = abstracts.slice(mid);
   const splitPreamble = `${preamble}\n\nThis subset was split automatically because the original synthesis hit ${reason}. Produce a faithful partial chain-of-title segment.`;
-  // retry_larger stays on the outermost recombine. Forwarding it would bill another final-merge-sized call at every nested level.
   const halfRecovery = recombineRecovery?.mode === 'keep_halves' ? recombineRecovery : null;
   const halfConfig = (systemPrompt === SYNTHESIS_PROMPT && options.partialConfig)
     ? options.partialConfig
     : config;
   const halfOptions = { ...options, enableFinalStream: false, cacheMergeSegments: false };
-  // The truncated or timed-out final-opinion call that started this split was billed. A retryable error from here
-  // on would re-run that call on the next attempt, so it fails closed instead.
   const failClosed = systemPrompt === SYNTHESIS_PROMPT && (reason === 'max_tokens' || reason === 'timeout');
   const closeIfPaid = err => {
     if (!failClosed || ['output_truncated', 'lease_lost'].includes(classifySynthesisError(err))) return err;
@@ -826,12 +815,9 @@ async function synthesizeWithBinarySplit({
   try {
     merged = await callSynthesisModel(recombineRequest);
   } catch (err) {
-    // A context-window stop is not a short output budget: a larger retry would bill the merge again for nothing.
     if (classifySynthesisError(err) !== 'output_truncated' || !recombineRecovery || isContextWindowStop(err)) throw closeIfPaid(err);
     truncatedUsage = err.usage || {};
     if (recombineRecovery.mode === 'keep_halves') {
-      // Each half must stand on its own; otherwise its documents would vanish behind a complete-looking segment.
-      // The halves are kept whole: the final merge budget check, not a cut here, handles a large segment.
       if (![leftResult, rightResult].every(half => validateSegmentSummary(half.text).ok)) throw err;
       const label = docs => `${docs[0].filename} to ${docs[docs.length - 1].filename}`;
       const stitched = [[left, leftResult], [right, rightResult]]
@@ -850,7 +836,6 @@ async function synthesizeWithBinarySplit({
       try {
         merged = await callSynthesisModel({ ...recombineRequest, config: { ...config, maxTokens: recombineRecovery.maxTokens } });
       } catch (retryErr) {
-        // Fail closed on any retry failure: a retryable class here would re-run and re-bill the whole split.
         if (['output_truncated', 'lease_lost'].includes(classifySynthesisError(retryErr))) throw retryErr;
         const failed = new Error(`Recombine retry failed: ${sanitizeErrorMessage(retryErr)}`);
         failed.code = 'recombine_retry_failed';
@@ -861,7 +846,6 @@ async function synthesizeWithBinarySplit({
       throw err;
     }
   }
-  // priorUsage is the billed, truncated call that triggered this split.
   const parts = [priorUsage, merged.usage, leftResult.usage, rightResult.usage, truncatedUsage];
   return {
     ...merged,
@@ -876,10 +860,6 @@ async function synthesizeWithBinarySplit({
   };
 }
 
-// A truncation-driven split may happen once per segment. Each level of recursion would otherwise add calls in
-// proportion to the document count, and a half that is still too long fails closed instead of fanning out.
-// A truncation split costs the original call, two halves and the recombine; a single-pass segment adds at most one
-// larger recombine retry. Request-size and timeout splits recurse further, and the validation repair call is extra.
 const MAX_TRUNCATION_SPLIT_DEPTH = 1;
 
 export function finalMergeMaxTokens() {
@@ -900,7 +880,6 @@ async function tryRecursiveSegment(abstracts, tract, contextNotes, preamble, sys
     return result;
   } catch (err) {
     const type = classifySynthesisError(err);
-    // Splitting after a context-window stop would add a second billable merge call (AGENTS.md: no automatic re-fire).
     if (abstracts.length > 1 && type === 'output_truncated' && !isContextWindowStop(err) && truncationDepth < MAX_TRUNCATION_SPLIT_DEPTH) {
       logSynthesisMetrics({
         event: 'synthesis_max_tokens_split',
@@ -937,7 +916,6 @@ async function tryRecursiveSegment(abstracts, tract, contextNotes, preamble, sys
         recombineRecovery,
       });
     }
-    // A final-opinion call that timed out and cannot split was sent and may be billed; a retry would issue it again.
     if (type === 'upstream_timeout' && systemPrompt === SYNTHESIS_PROMPT) err.paidOpinionTimeout = true;
     throw err;
   }
@@ -969,8 +947,6 @@ export async function processSynthesisSegment(jobId, segment, abstracts, options
     if (!updated) return { status: 'stale', segmentId: segment.id };
     return { status: 'failed', segmentId: segment.id, failure };
   }
-  // Each renewal must outlive the call it precedes: one call may take the full upstream timeout, and a
-  // truncation chain is up to five sequential calls, far longer than a single claim lease.
   const callLeaseMs = Math.max(leaseMs, activeConfig.upstreamTimeoutMs + 60_000);
   const baseSegmentOptions = isSinglePass
     ? { ...options, partialConfig: getPartialSynthesisConfig(options.config || {}) }
@@ -983,7 +959,6 @@ export async function processSynthesisSegment(jobId, segment, abstracts, options
         try {
           renewed = await store.renewSynthesisSegmentLease(jobId, segment.id, { workerId, leaseMs: callLeaseMs });
         } catch (err) {
-          // Best effort: failing here would split or re-bill already-paid calls over a DB blip, and the final completeSynthesisSegment worker check still rejects a stale write.
           logSynthesisMetrics({ event: 'synthesis_segment_lease_renew_failed', jobId, segmentId: segment.id, errorMessage: sanitizeErrorMessage(err) });
           return;
         }
@@ -1050,8 +1025,6 @@ export async function processSynthesisSegment(jobId, segment, abstracts, options
     let attemptsUsed = attempt;
     let repairAttempted = false;
     try {
-      // A truncated recombine keeps the two finished halves on a multi-segment plan, where the final merge reads them.
-      // A single-pass recombine is the final opinion itself, so it gets one retry with the final-merge output limit.
       const recombineRecovery = isSinglePass
         ? { mode: 'retry_larger', maxTokens: finalMergeMaxTokens() }
         : { mode: 'keep_halves' };
@@ -1100,8 +1073,6 @@ export async function processSynthesisSegment(jobId, segment, abstracts, options
           latencyMs: Date.now() - startedAt,
           workerId,
         };
-        // A single-pass segment is the billed final opinion: after a split or a repair it fails closed. With repair
-        // disabled, a retry would be the paid second call, so it fails closed too.
         const paidRetryBlocked = isSinglePass && (result.splitApplied || repairAttempted || !SYNTHESIS_REPAIR_ENABLED);
         if (attemptsUsed < config.maxAttempts && !paidRetryBlocked && store.markSynthesisSegmentRetryWait) {
           const retryAtMs = Date.now() + computeRetryBackoff(attemptsUsed, 0);
@@ -1130,12 +1101,9 @@ export async function processSynthesisSegment(jobId, segment, abstracts, options
       if (!updated) return { status: 'stale', segmentId: segment.id };
       return { status: 'complete', segmentId: segment.id };
     } catch (err) {
-      // Another worker owns the row now; leave it untouched rather than failing or re-queuing their claim.
       if (classifySynthesisError(err) === 'lease_lost') return { status: 'stale', segmentId: segment.id };
       lastError = err;
       const errorType = classifySynthesisError(err);
-      // A repair runs only after a billed single-pass opinion, and a timed-out unsplittable opinion was itself sent;
-      // retrying either would bill that opinion again.
       const paidRetryBlocked = isSinglePass && (repairAttempted || err?.paidOpinionTimeout === true);
       const isRetryable = !paidRetryBlocked && ['rate_limit', 'upstream_timeout', 'provider_error'].includes(errorType);
       const failure = {
@@ -1264,7 +1232,6 @@ async function mergeSegmentsIntoOpinion({
       segmentCount: workingSummaries.length,
       mergeInputBytes: fit.bytes,
     });
-    // The uncompacted segments already fit the final request, so a failed or invalid compaction falls back to them.
     let compacted = null;
     let skipReason = null;
     try {
@@ -1533,8 +1500,6 @@ async function runOrRecoverMerge(mergeArgs) {
     logSynthesisMetrics({ event: 'synthesis_merge_recovered', jobId, payloadBytes: recovered.payloadBytes });
     return recovered;
   }
-  // A worker can lose both the preview and result writes after the provider has billed it.
-  // Record the attempt before issuing the request so a later worker requires explicit restart.
   if (store?.beginPaidMerge && !await store.beginPaidMerge(jobId, mergeArgs.options.planId, mergeArgs.options.mergeWorkerId)) {
     throw new Error('Merge already attempted or ownership changed. No complete preview is available to recover.');
   }
@@ -1573,15 +1538,12 @@ export async function processSynthesisJob(jobId, options = {}) {
     );
     if (!ready.length) break;
     const segmentResults = await runWithConcurrency(ready, config.concurrency, async segment => {
-      // Segments queued behind the concurrency limit start after the outer loop's abort check.
       if (options.signal?.aborted) {
         return { status: 'skipped', segmentId: segment.id, reason: 'aborted' };
       }
       if (Date.now() >= deadline) {
         return { status: 'skipped', segmentId: segment.id, reason: 'deadline' };
       }
-      // Re-read at every admission: segments queued behind the concurrency limit start long after the
-      // batch snapshot above was taken, and cancellation is not part of the segment claim.
       const admissionJob = await store.getJob(jobId);
       if (!admissionJob || admissionJob.status === 'canceled') {
         return { status: 'skipped', segmentId: segment.id, reason: 'canceled' };
@@ -1680,10 +1642,8 @@ export async function processSynthesisJob(jobId, options = {}) {
     };
   }
   const mergeGateJob = await store.getJob(jobId);
-  // A shutting-down worker does not start a billable merge it cannot finish before it is killed.
   const mergeCanceled = mergeGateJob?.status === 'canceled' || Boolean(options.signal?.aborted);
   if (!mergeCanceled && !existingResult && completedSegments.length === refreshedSegments.length && refreshedSegments.length > 0) {
-    // Resolve the exclusion set before claiming the merge or paying for it. A lookup error propagates.
     await failedDocumentsForMerge();
     const mergeClaim = await claimFinalWriter();
     if (!mergeClaim) {
@@ -1767,8 +1727,6 @@ export async function processSynthesisJob(jobId, options = {}) {
         result = await store.saveJobResult(jobId, resultPayload);
         mergeRanInThisBatch = Boolean(result);
       } catch (err) {
-        // A paid, valid opinion sits in a complete preview. Writing a failed result would clear it, so a
-        // persistence error propagates and the next pass saves the preview without another model call.
         if (recoverablePreview) throw err;
         if (classifySynthesisError(err) === 'lease_lost') {
           mergeClaimBlocked = true;
@@ -1953,7 +1911,6 @@ export async function processSynthesisJob(jobId, options = {}) {
   };
 }
 
-// Not knowing which documents failed is not the same as no document failing: lookup errors propagate.
 async function collectFailedDocuments(store, jobId) {
   const chunks = store.listFailedChunks
     ? await store.listFailedChunks(jobId)
@@ -2055,8 +2012,6 @@ export function buildFollowupMessages({
     const messages = build(subset, safeOpinion, abstractBlock);
     if (fits(messages)) return { messages, truncationWarning };
   }
-  // Reserve room for the prompt and question, but never the whole envelope: at the 100 KB minimum a fixed
-  // 100 KB reserve left nothing and dropped the opinion outright.
   const envelopeReserve = Math.min(100_000, Math.floor(config.requestEnvelopeSafeBytes / 2));
   let keepBytes = Math.min(utf8ByteLength(safeOpinion), Math.max(0, config.requestEnvelopeSafeBytes - envelopeReserve));
   while (keepBytes > 0) {
@@ -2094,7 +2049,6 @@ export async function answerFollowupQuestion(jobId, question, options = {}) {
     throw err;
   }
   const config = getSynthesisConfig(options.config || {});
-  // Questions asked about an earlier opinion (before a retry or rebuild) are not context for this one.
   const opinionSince = Date.parse(result.generatedAt || '');
   const priorMessages = (store.listFollowupMessages && config.followupHistoryTurns > 0
     ? await store.listFollowupMessages(jobId, 50)

@@ -1,4 +1,3 @@
-
 import { createTimeoutSignal } from './config-utils.js';
 import { deleteGeminiFiles } from './gemini-files.js';
 
@@ -113,7 +112,6 @@ export function resolveGeminiThinkingConfig(model, overrides = {}) {
     return config;
   }
 
-  // Gemini 2.0 and earlier have no thinking mode and reject a thinkingConfig.
   if (!supportsThinkingBudget(model)) return null;
   const budget = explicitThinkingBudget(overrides.thinkingBudget ?? process.env.GEMINI_THINKING_BUDGET);
   if (budget !== null) return { thinkingBudget: budget };
@@ -126,7 +124,6 @@ function supportsThinkingBudget(model) {
   return !/^gemini-(?:1\.|2\.0)/i.test(String(model || '').trim());
 }
 
-// null, undefined, and blank strings mean "not set"; Number() would turn each into 0.
 function explicitThinkingBudget(raw) {
   if (raw == null || String(raw).trim() === '') return null;
   const value = Number(raw);
@@ -201,7 +198,6 @@ export function buildGeminiGenerateContentBody({
   if (systemText.trim()) {
     body.systemInstruction = { parts: [{ text: systemText }] };
   }
-  // Even a prebuilt legacy config must not leak a budget or select a higher provider default.
   const resolvedThinking = isGeminiHeliumModel(model)
     ? resolveGeminiThinkingConfig(model, {
       thinkingLevel: thinkingConfig?.thinkingLevel ?? thinkingLevel,
@@ -313,7 +309,6 @@ export async function invokeGeminiGenerateContent(request, options = {}) {
       signal: timeout?.signal,
     });
     const data = await response.json().catch(err => {
-      // A 200 whose body cannot be read is a failed call, not an empty reply.
       if (response.ok) throw err;
       return {};
     });
@@ -321,7 +316,6 @@ export async function invokeGeminiGenerateContent(request, options = {}) {
       const message = extractGeminiErrorMessage(data?.error, `Gemini request failed (HTTP ${response.status}).`);
       const error = new Error(message);
       error.status = response.status;
-      // Read by the abstraction and synthesis retry backoff (seconds or an HTTP date).
       error.retryAfter = response.headers?.get?.('retry-after') ?? null;
       throw error;
     }

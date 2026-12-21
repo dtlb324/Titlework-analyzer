@@ -39,8 +39,6 @@ export const CHUNK_UPLOAD_STATUSES = new Set(['pending', 'uploading', 'uploaded'
 export const CHUNK_ABSTRACTION_STATUSES = new Set(['pending', 'processing', 'completed', 'failed', 'split_superseded', 'retry_wait']);
 export const SYNTHESIS_SEGMENT_STATUSES = new Set(['pending', 'processing', 'complete', 'failed', 'retry_wait']);
 export const JOB_RESULT_STATUSES = new Set(['complete', 'partial_failed', 'failed']);
-// Paid synthesis work runs only where every result it can produce is a valid next status, so a merge is never
-// billed and then refused by saveJobResult.
 export const SYNTHESIS_WORK_STATUSES = Object.keys(VALID_TRANSITIONS)
   .filter(status => [...JOB_RESULT_STATUSES].every(next => VALID_TRANSITIONS[status].has(next)));
 export const ABSTRACTION_RUNNABLE_STATUSES = ['ready', 'queued', 'planning', 'abstracting'];
@@ -165,7 +163,6 @@ export function deriveSynthesisProgress({
   return { hasResult, mergeInProgress, mergeLeaseHeld: Boolean(mergeLeaseHeld) };
 }
 
-// Iterative, so a deeply nested body cannot overflow the call stack.
 export function hasRawPayloadFields(value) {
   const stack = [value];
   while (stack.length) {
@@ -192,7 +189,6 @@ function truncateText(value, maxLength) {
 
 function toInteger(value, fallback = null) {
   if (value === undefined || value === null || value === '') return fallback;
-  // Number() turns true, false, [] and blank strings into 0 or 1; only numbers and numeric strings count.
   if (typeof value !== 'number' && !(typeof value === 'string' && value.trim())) return NaN;
   const parsed = Number(value);
   if (!Number.isInteger(parsed)) return NaN;
@@ -207,8 +203,6 @@ function isAllowedMediaType(value) {
   return value === 'application/pdf' || value === 'text/csv' || ALLOWED_IMAGE_MEDIA_TYPES.has(value || '');
 }
 
-// Matches the browser's inferNormalizedMediaType: a reported type the app does not accept (application/x-pdf,
-// application/vnd.ms-excel for a .csv) falls back to the filename extension.
 export function normalizeMediaType(value, filename = '') {
   const raw = typeof value === 'string' ? value.trim().toLowerCase() : '';
   const provided = raw === 'image/jpg' ? 'image/jpeg' : raw;
@@ -292,8 +286,6 @@ export function validatePatchJobInput(input, existingJob) {
     }
   }
 
-  // Only a patch that writes a count is checked: the server rollup clamps each stored count on its own, so the
-  // stored pair can already exceed the total and must not block an unrelated status or metadata patch.
   const completedDocuments = patch.completedDocuments ?? existingJob.completedDocuments;
   const failedDocuments = patch.failedDocuments ?? existingJob.failedDocuments;
   const writesCounts = patch.completedDocuments !== undefined || patch.failedDocuments !== undefined;
@@ -454,7 +446,6 @@ export function validateCreateChunkInput(input) {
     return { valid: false, reason: 'mediaType must be application/pdf, text/csv, image/jpeg, image/png, image/gif, or image/webp.' };
   }
   const sizeBytes = toInteger(input.sizeBytes);
-  // A chunk is uploaded through a signed URL, which requireBoundUploadSize refuses for an empty object.
   if (!Number.isInteger(sizeBytes) || sizeBytes <= 0 || sizeBytes > MAX_INT4) {
     return { valid: false, reason: 'sizeBytes must be a positive integer; empty files cannot be uploaded.' };
   }

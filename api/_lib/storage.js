@@ -167,7 +167,6 @@ export function validateChunkFinalizationStorage(chunk) {
 
 export function validateObjectRef({ jobId, chunkId, objectKey, objectUrl }, config = getStorageConfig()) {
   const expectedPrefix = `jobs/${jobId}/chunks/${chunkId}/`;
-  // Same key rules resolveReadableObject applies at abstraction time, so a key that passes here can be read later.
   if (typeof objectKey !== 'string' || !objectKey.startsWith(expectedPrefix) || !isSafeObjectKey(objectKey)) {
     return { valid: false, reason: 'objectKey must match the job and chunk upload prefix.' };
   }
@@ -184,7 +183,6 @@ export function validateObjectRef({ jobId, chunkId, objectKey, objectUrl }, conf
   return { valid: true };
 }
 
-// One client per process keeps its OAuth token cache and HTTP connection pool across calls.
 let storageClientPromise = null;
 
 function getStorageClient() {
@@ -266,9 +264,6 @@ function blobCacheKey(chunk) {
   return chunk?.blobUrl || chunk?.objectUrl || `${chunk?.jobId || ''}:${chunk?.blobKey || chunk?.objectKey || chunk?.id || ''}`;
 }
 
-/**
- * Dedupe GCS downloads within a single worker batch (multi-chunk batches, concurrent singles).
- */
 export function createBlobReadCache(options = {}) {
   const pending = new Map();
   const load = async chunk => {
