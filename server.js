@@ -34,8 +34,7 @@ const VENDOR_FILES = new Map([
     resolveVendorAssetPath(`/vendor/pdfjs/${name}`, ['pdfjs-dist', 'build', name]),
   ]),
 ]);
-// Scanned PDFs may need JBIG2/JPEG2000 decoders. Expose only known browser
-// assets, never a general node_modules directory or user-controlled file path.
+// pdf.js fetches these decoders, color profiles and fonts at runtime for scanned PDFs.
 const PDFJS_ASSETS = {
   wasm: ['jbig2.wasm', 'jbig2_nowasm_fallback.js', 'openjpeg.wasm', 'openjpeg_nowasm_fallback.js', 'qcms_bg.wasm'],
   iccs: ['CGATS001Compat-v2-micro.icc'],
@@ -134,7 +133,6 @@ function streamFile(req, res, filePath) {
   stream.pipe(res);
 }
 
-// gzip is allowed when Accept-Encoding gives it q>0, or gives * q>0 and does not name gzip with q=0.
 function acceptsGzip(header) {
   let gzipQ = null;
   let starQ = null;
@@ -153,8 +151,7 @@ function normalizeEtag(value) {
   return String(value || '').trim().replace(/^W\//, '');
 }
 
-// Content hash per file. The cache key includes ctime, which a write always moves (utimes cannot
-// restore it), so a file rewritten with the same size and mtime is hashed again.
+// ctime is in the stamp because utimes can restore mtime but never ctime.
 const contentHashes = new Map();
 
 function contentHash(filePath, fileStat) {
@@ -258,7 +255,6 @@ export function createServer({ ocrCompareModelClient } = {}) {
       }
       return await serveStatic(req, res, url);
     } catch (err) {
-      // A late throw after the response started cannot be answered; writing again would throw inside this catch.
       if (res.headersSent) {
         res.destroy();
         return;
@@ -286,7 +282,6 @@ export async function startServer() {
   server.requestTimeout = 1_800_000;
   server.keepAliveTimeout = 65_000;
   server.headersTimeout = 66_000;
-  // A bind failure (EADDRINUSE, EACCES) is an 'error' event, not a callback; reject so the caller logs it.
   await new Promise((resolve, reject) => {
     server.once('error', reject);
     server.listen(port, '0.0.0.0', () => {

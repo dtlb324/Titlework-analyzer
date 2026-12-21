@@ -27,8 +27,6 @@ function discardRequestBody(req) {
   if (typeof req.resume === 'function') req.resume();
 }
 
-// A body over the limit is answered 413 with Connection: close, and none of the rest is read. A client
-// that is still writing may see a transport error. That is accepted: it costs the server nothing.
 function bodyTooLarge() {
   const error = new Error('Request body too large.');
   error.statusCode = 413;

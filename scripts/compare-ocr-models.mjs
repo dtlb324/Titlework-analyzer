@@ -92,8 +92,6 @@ function scoreField(modelRaw, gtValue, isDegraded, fieldKey) {
     return isExplicitlyAbstained(modelRaw) ? 'correct_illegible' : 'fabricated';
   }
   if (gtValue === undefined || gtValue === null) return 'no_gt';
-  // Punctuation-only values normalise to '', and every string includes '', so they would score as partial.
-  // Check the ground truth first so a field counts the same for every model, whatever it answered.
   const gn = normalise(fieldKey, gtValue);
   if (!gn) return 'no_gt';
   if (!modelRaw || isAbstained(modelRaw)) return 'missed';
@@ -119,7 +117,6 @@ function mediaTypeForExt(ext) {
 
 function safeName(s) { return String(s).replace(/[^a-z0-9._-]+/gi, '_'); }
 
-// Accepts markdown the models add (**GRANTOR:**, "- GRANTOR:") and values that wrap onto following lines.
 function parseFields(text) {
   const fields = {};
   let current = null;

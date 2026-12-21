@@ -135,8 +135,8 @@ function listenerPids(port) {
           pids.push(Number(entry));
           break;
         }
-      } catch {
-        // The fd can disappear while we read it.
+      } catch (err) {
+        if (err.code !== 'ENOENT') throw err;
       }
     }
   }

@@ -1,7 +1,3 @@
-// The only provider-status table. Abstraction and synthesis both retry from these
-// labels. A second copy is how synthesis kept retrying a permanent 400 after the
-// fix landed in only one of them: put new HTTP classes here.
-
 const PAYLOAD_TOO_LARGE = /too large|request payload|payload size|request entity|prompt is too long|maximum context length|exceeds the maximum number of tokens/i;
 
 export function classifyProviderError(err) {

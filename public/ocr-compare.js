@@ -31,7 +31,6 @@ export function createCompareUI(deps = {}) {
   const canCompare = entry => entry.pages?.length > 0 && !['preparing', 'error', 'running'].includes(entry.status);
   let modelSlots = [];
   let metadataState = { status: 'idle', generation: 0, error: '' };
-  // False only after the server confirms (GET without a password) that it runs locally with no APP_PASSWORD.
   let passwordRequired = true;
   const updateControls = () => {
     el.compare.disabled = busy || preparing;
@@ -259,8 +258,6 @@ export function createCompareUI(deps = {}) {
       throw error;
     }
   };
-  // While a comparison runs, its metadata request is in flight; bumping the generation (autofill, or the blur and
-  // change that disabling the focused input fires) would make it return null and end the run silently.
   el.password.addEventListener('input', () => { if (!busy) invalidateMetadata(); });
   el.password.addEventListener('change', async () => {
     if (busy) return;
@@ -424,8 +421,6 @@ export function createCompareUI(deps = {}) {
     delay(() => urls.revokeObjectURL(url), 1000);
   });
 
-  // Local mode: ask the server for its settings without a password. Only an explicit passwordRequired:false
-  // hides the password field. A 401, any other failure, or an unexpected body keeps the password flow.
   const probeLocalAccess = async () => {
     const initialStatus = el.status.textContent;
     const current = metadataState.generation + 1;

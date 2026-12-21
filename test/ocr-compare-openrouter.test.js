@@ -5,16 +5,14 @@ import { buildOpenRouterRequestBody, invokeOpenRouterModel } from '../api/_lib/o
 
 const PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aM1kAAAAASUVORK5CYII=';
 const upload = { filename: 'deed.png', pages: [{ mediaType: 'image/png', data: PNG }] };
-// Keep the explicit legacy baseline in compatibility tests; the default is tested separately below.
-const LAB_ENV = { ABSTRACT_MODEL: 'gemini-3.1-flash-lite', APP_PASSWORD: 'ocr-test-password', OCR_COMPARE_ENABLED: 'true', OCR_COMPARE_PROVIDER: 'openrouter', OPENROUTER_API_KEY: 'synthetic-openrouter-key', NODE_ENV: 'test' };
+const LEGACY_ABSTRACT_MODEL_ENV = { ABSTRACT_MODEL: 'gemini-3.1-flash-lite', APP_PASSWORD: 'ocr-test-password', OCR_COMPARE_ENABLED: 'true', OCR_COMPARE_PROVIDER: 'openrouter', OPENROUTER_API_KEY: 'synthetic-openrouter-key', NODE_ENV: 'test' };
 const UNSET = ['GEMINI_API_KEY', 'GOOGLE_API_KEY', 'ANTHROPIC_API_KEY', 'MODEL_PROVIDER', 'GEMINI_THINKING_LEVEL', 'GEMINI_THINKING_BUDGET', 'GEMINI_INCLUDE_THOUGHTS', 'ABSTRACT_MODEL', 'OCR_COMPARE_MAX_TOKENS', 'K_SERVICE'];
 
-// Runs fn with a fresh environment and a stub fetch; nothing here can reach a real provider.
 async function withLab(env, fetchStub, fn) {
   const saved = { ...process.env };
   const nativeFetch = globalThis.fetch;
   for (const key of UNSET) delete process.env[key];
-  for (const [key, value] of Object.entries({ ...LAB_ENV, ...env })) {
+  for (const [key, value] of Object.entries({ ...LEGACY_ABSTRACT_MODEL_ENV, ...env })) {
     if (value === undefined) delete process.env[key]; else process.env[key] = value;
   }
   globalThis.fetch = fetchStub;
@@ -34,7 +32,6 @@ async function call(method, body) {
 
 const completion = (model, usage, text = 'GRANTOR: Router Fixture') => new Response(JSON.stringify({ id: 'gen-1', model, choices: [{ message: { role: 'assistant', content: text }, finish_reason: 'stop' }], usage }), { status: 200 });
 
-// One answer per OpenRouter slug, so a column sent to the wrong slug shows up in the report.
 const ANSWERS = {
   'google/gemini-3.1-flash-lite': () => completion('google/gemini-3.1-flash-lite-20260301', { prompt_tokens: 1000, completion_tokens: 700, completion_tokens_details: { reasoning_tokens: 200 }, cost: 0.00123 }),
   'google/gemini-4-hydrogen': () => completion('google/gemini-4-hydrogen-20261101', { prompt_tokens: 1000, completion_tokens: 700, completion_tokens_details: { reasoning_tokens: 200 } }),
@@ -96,7 +93,6 @@ test('OCR_COMPARE_PROVIDER=openrouter sends all three columns to OpenRouter with
         if (expected === undefined) assert.ok(!('reasoning' in body), 'default effort sends no reasoning field');
         else assert.deepEqual(body.reasoning, { effort: expected });
       }
-      // Same images and prompt for every column; the rendered page is an image_url data URL.
       assert.deepEqual(current.messages, hydrogen.messages);
       assert.deepEqual(current.messages, haiku.messages);
       assert.equal(current.messages[0].role, 'system');
@@ -151,16 +147,14 @@ test('OpenRouter usage is normalized per family so thinking is never billed twic
   const calls = [];
   await withLab({}, recordingFetch(calls), async () => {
     const [current, hydrogen, haiku] = (await call('POST', upload)).body.models;
-    // Gemini: completion 700 includes 200 reasoning -> output 500 + thinking 200, as the direct Gemini report shows them.
+    // OpenRouter's Gemini completion_tokens include reasoning_tokens.
     assert.deepEqual(current.usage, { input_tokens: 1000, output_tokens: 500, thinking_tokens: 200 });
     assert.deepEqual(hydrogen.usage, { input_tokens: 1000, output_tokens: 500, thinking_tokens: 200 });
-    // Claude: output_tokens stays inclusive (as Anthropic reports it); thinking_tokens is display only.
+    // Anthropic's output_tokens already include thinking.
     assert.deepEqual(haiku.usage, { input_tokens: 2000, output_tokens: 300, thinking_tokens: 100 });
-    // usage.cost present -> used as is.
     assert.equal(current.costUsd, 0.00123);
     assert.equal(haiku.costUsd, 0.0005);
     assert.match(current.costRates.source, /^OpenRouter reported cost/);
-    // No usage.cost -> computed from list rates with thinking counted once.
     assert.equal(hydrogen.costUsd, (1000 * 1.5 + (500 + 200) * 7.5) / 1_000_000);
     assert.deepEqual({ input: hydrogen.costRates.input, output: hydrogen.costRates.output }, { input: 1.5, output: 7.5 });
     assert.match(hydrogen.costRates.source, /^computed from list rates, https:\/\/openrouter\.ai\//);
@@ -188,7 +182,6 @@ test('OpenRouter mode checks OPENROUTER_API_KEY, not the Gemini key, before any 
     assert.doesNotMatch(res.body.error, /GEMINI/);
     assert.equal(calls.length, 0);
   });
-  // Only the OpenRouter key set: no Gemini or Anthropic key is needed.
   await withLab({}, recordingFetch([]), async () => assert.equal((await call('POST', upload)).code, 200));
 });
 
@@ -245,7 +238,6 @@ test('direct mode (unset or "direct") is unchanged: Gemini and Anthropic URLs an
       if (String(url) === 'https://api.anthropic.com/v1/messages') return new Response(JSON.stringify({ model: body.model, content: [{ type: 'text', text: 'GRANTOR: Direct' }], stop_reason: 'end_turn', usage: { input_tokens: 10, output_tokens: 5 } }));
       throw new Error(`Unexpected network target blocked: ${url}`);
     };
-    // 8000 keeps Haiku non-streaming (the stub answers plain JSON).
     await withLab({ OCR_COMPARE_PROVIDER: provider, OCR_COMPARE_MAX_TOKENS: '8000', OPENROUTER_API_KEY: undefined, GEMINI_API_KEY: 'synthetic-gemini-key', ANTHROPIC_API_KEY: 'synthetic-anthropic-key' }, stub, async () => {
       const metadata = await call('GET');
       assert.ok(metadata.body.models.every(m => !('provider' in m)));
@@ -304,18 +296,15 @@ test('BYOK: usage.cost 0 is not shown as the cost; the upstream cost is used, el
   const upstream = await hydrogenOf(usageOnly({ ...tokens, cost: 0, is_byok: true, cost_details: { upstream_inference_cost: 0.0042 } }));
   assert.equal(upstream.costUsd, 0.0042);
   assert.match(upstream.costRates.source, /^OpenRouter BYOK upstream cost \(usage\.cost_details\.upstream_inference_cost\)/);
-  // Missing, negative, non-finite or non-number upstream cost: compute from list rates, never the 0.
   for (const cost_details of [undefined, {}, { upstream_inference_cost: null }, { upstream_inference_cost: -1 }, { upstream_inference_cost: '0.5' }, { upstream_inference_cost: 1e999 }]) {
     const model = await hydrogenOf(usageOnly({ ...tokens, cost: 0, is_byok: true, cost_details }));
     assert.equal(model.costUsd, listRate, JSON.stringify(cost_details));
     assert.match(model.costRates.source, /^computed from list rates/);
   }
-  // Without is_byok a finite usage.cost, including 0, is used as reported; invalid values are computed.
   const free = await hydrogenOf(usageOnly({ ...tokens, cost: 0 }));
   assert.equal(free.costUsd, 0);
   assert.match(free.costRates.source, /^OpenRouter reported cost/);
   for (const cost of [-1, '0.5', null, 1e999]) assert.equal((await hydrogenOf(usageOnly({ ...tokens, cost }))).costUsd, listRate, String(cost));
-  // is_byok false behaves like absent; a truthy non-true value is not BYOK.
   assert.equal((await hydrogenOf(usageOnly({ ...tokens, cost: 0.003, is_byok: false, cost_details: { upstream_inference_cost: 9 } }))).costUsd, 0.003);
 });
 
@@ -334,14 +323,12 @@ test('the literal OPENROUTER_API_KEY is redacted from column errors, whatever it
       assert.match(res.body.models[0].error, /\[REDACTED\]/, name);
     });
   }
-  // A thrown fetch error that echoes the Authorization header, and a key sitting across the 1000-char cut.
   for (const message of [`boom Bearer ${key}`, 'x'.repeat(990) + key]) {
     await withLab({ OPENROUTER_API_KEY: key }, async () => { throw new Error(message); }, async () => {
       const res = await call('POST', upload);
       assert.ok(!JSON.stringify(res.body).includes(key.slice(0, 8)), message.slice(0, 20));
     });
   }
-  // Short values (< 8 chars) are not treated as secrets: redacting them would mangle ordinary text.
   await withLab({ OPENROUTER_API_KEY: 'abc' }, async () => new Response(JSON.stringify({ error: { message: 'abc is a fine word' } }), { status: 401 }), async () => {
     assert.equal((await call('POST', upload)).body.models[0].error, 'abc is a fine word');
   });
@@ -535,7 +522,6 @@ test('the override does not depend on the Gemini baseline settings (GEMINI_THINK
 test('Mistral columns: completion_tokens already include reasoning, the reported cost wins, else list rates', async () => {
   await withLab({ OCR_COMPARE_OPENROUTER_MODELS: MISTRAL_SLUGS }, recordingFetch([], MISTRAL_ANSWERS), async () => {
     const [large, small32, small4] = (await call('POST', upload)).body.models;
-    // Not Gemini: output stays inclusive (700), thinking is display only.
     assert.deepEqual(large.usage, { input_tokens: 1000, output_tokens: 700, thinking_tokens: 200 });
     assert.equal(large.costUsd, 0.0016);
     assert.match(large.costRates.source, /^OpenRouter reported cost/);

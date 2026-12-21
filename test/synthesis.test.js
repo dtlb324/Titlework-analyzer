@@ -1,4 +1,6 @@
 import { readFileSync } from 'fs';
+import { throws } from 'node:assert/strict';
+import { checkPaidMergeGuard } from '../.cursor/skills/verify-synthesis-merge-cancel/verify.mjs';
 import { fileURLToPath } from 'url';
 import { dirname, join } from 'path';
 import jobsRouteHandler from '../api/jobs/[...path].js';
@@ -1339,7 +1341,6 @@ test('Synthesis retryable errors schedule durable retry_wait instead of terminal
     calls += 1;
     const err = new Error('rate limit');
     err.status = 429;
-    // Longer than this pass can run: a retry that comes due mid-pass is listed again and called a second time.
     err.retryAfterMs = 60_000;
     throw err;
   };
@@ -1587,6 +1588,18 @@ test('Synthesize with warnings does not clobber an existing partial_failed opini
   const after = await store.getJobResult('job_test_1');
   assert(job.status === 'partial_failed', `Expected existing synthesized job to stay partial_failed, got ${job.status}`);
   assert(after?.finalTitleOpinion.includes('Existing opinion'), 'Expected existing opinion to remain');
+});
+
+test('paid merge verifier rejects missing ownership, skipped authorization and ignored refusal', () => {
+  const synthesis = readFileSync(join(root, 'api/_lib/synthesis.js'), 'utf8');
+  const jobs = readFileSync(join(root, 'api/_lib/jobs.js'), 'utf8');
+  checkPaidMergeGuard(synthesis, jobs);
+  const unowned = jobs.replace(/(async beginPaidMerge[^]*?)AND synthesis_merge_worker_id = \$\{workerId\}/, '$1');
+  throws(() => checkPaidMergeGuard(synthesis, unowned), /merge ownership/);
+  const skipped = synthesis.replace('await store.beginPaidMerge(', 'await store.skipGuard(');
+  throws(() => checkPaidMergeGuard(skipped, jobs), /before billing/);
+  const ignored = synthesis.replace('throw new Error(\'Merge already attempted', 'new Error(\'Merge already attempted');
+  throws(() => checkPaidMergeGuard(ignored, jobs), /before billing/);
 });
 
 test('canceled jobs skip the final merge and save no result', async () => {
@@ -2414,7 +2427,6 @@ test('priority 8: production synthesis caps default to 8000 / 5000 and 50- vs 60
     process.env.BULK_SYNTHESIS_CHUNK_SIZE = '50';
     process.env.SYNTHESIS_STREAM_ENABLED = 'false';
 
-    // Representative 50-document job fits one 50-doc segment with production 8000 single-pass cap
     const singleLogs = [];
     const singleRequests = [];
     console.log = (...args) => { singleLogs.push(args.map(a => (typeof a === 'string' ? a : JSON.stringify(a))).join(' ')); };
@@ -2433,7 +2445,6 @@ test('priority 8: production synthesis caps default to 8000 / 5000 and 50- vs 60
     assert(merge50[0].status === 'complete', `Expected status=complete, got ${merge50[0].status}`);
     assert(Array.isArray(merge50[0].warningFlags) && merge50[0].warningFlags.length === 0, `Expected empty warningFlags, got ${JSON.stringify(merge50[0].warningFlags)}`);
 
-    // 60-document multi-segment job (50 + 10) uses production 5000 partial cap and merges cleanly
     const multiLogs = [];
     const partialRequests = [];
     console.log = (...args) => { multiLogs.push(args.map(a => (typeof a === 'string' ? a : JSON.stringify(a))).join(' ')); };

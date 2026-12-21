@@ -55,9 +55,6 @@ test('consumeOpenRouterMessageStream returns [DONE] termination', async () => {
   assert(result.text === 'done');
 });
 
-// Superseded pin (finding 6): was `stopReason === 'length'`. Old intent: surface the provider's finish
-// reason. New intent: same fixture, but OpenRouter's token-limit 'length' is reported as the shared
-// 'max_tokens' so truncation is recognized downstream. The text assertion is unchanged.
 test('consumeOpenRouterMessageStream extracts finish_reason', async () => {
   const sseLines = [
     'data: {"choices":[{"delta":{"content":"x"},"index":0,"finish_reason":"length"}]}',
@@ -118,9 +115,6 @@ test('consumeOpenRouterMessageStream sets firstDeltaAt on first delta', async ()
   assert(result.firstDeltaAt != null, 'Expected firstDeltaAt to be set');
 });
 
-// Superseded pin (finding 5): an empty body used to resolve as a successful empty completion.
-// Old intent: "no content yields empty text and null metadata". New intent: a body with no
-// protocol completion is rejected, while a completed stream without content still yields empty text.
 test('consumeOpenRouterMessageStream rejects an empty body', async () => {
   const body = makeSSEBody([]);
   let error = null;
@@ -138,8 +132,6 @@ test('consumeOpenRouterMessageStream handles a completed stream with no content'
   assert(result.model == null);
   assert(result.usage.input_tokens === null);
 });
-
-// --- Provider bug-hunt regressions (findings 4, 5, 6). Registered before the runner below. ---
 
 const encoder = new TextEncoder();
 const frame = payload => `data: ${typeof payload === 'string' ? payload : JSON.stringify(payload)}\n\n`;
@@ -275,9 +267,6 @@ test('consumeOpenRouterMessageStream releases a normally exhausted reader withou
   assertStrict.equal(result.text, 'Synthetic text');
   assertStrict.equal(result.stopReason, 'stop');
   assertStrict.deepEqual(result.usage, { input_tokens: 7, output_tokens: 3 });
-  // Superseded pin (review follow-up): this used to expect cancellations 0 because the consumer read to EOF
-  // after [DONE]. It now returns at [DONE] and cancels whatever is left, so a late transport error or a body
-  // that never closes cannot discard a finished generation.
   assertStrict.deepEqual(stats, { cancellations: 1, releases: 1 });
   assertStrict.equal(body.locked, false);
 });
@@ -289,7 +278,6 @@ test('consumeOpenRouterMessageStream returns at [DONE] and ignores frames after 
   const result = await consumeOpenRouterMessageStream(body, { onDelta: delta => { deltas.push(delta); } });
   assertStrict.equal(result.text, 'Synthetic text');
   assertStrict.deepEqual(deltas, ['Synthetic text']);
-  // Superseded pin (review follow-up): was { cancellations: 0 } when the consumer drained to EOF.
   assertStrict.deepEqual(stats, { cancellations: 1, releases: 1 });
 });
 
@@ -415,8 +403,6 @@ test('consumeOpenRouterMessageStream preserves results and errors when reader me
     const promise = consumeOpenRouterMessageStream({ getReader: () => reader }, success ? {} : { onEvent() { throw failure; } });
     if (success) assertStrict.equal((await promise).text, 'Synthetic text');
     else await assertStrict.rejects(promise, error => error === failure);
-    // Superseded pin (review follow-up): success used to expect 0 cancellations. The consumer now cancels the
-    // rest of the body at a valid [DONE]; a cancel that throws must still not discard the finished text.
     assertStrict.equal(cancellations, 1);
     assertStrict.equal(releases, 1);
   }
@@ -437,9 +423,6 @@ test('consumeOpenRouterMessageStream awaits async onEvent and propagates its rej
   } finally { process.off('unhandledRejection', onUnhandled); }
 });
 
-// Superseded pin (finding 6): 'length' used to be returned as-is. Old intent: the raw finish_reason is
-// surfaced. New intent: OpenRouter's token-limit reason is normalized to the shared 'max_tokens' reason
-// so the synthesis split/terminal-truncation logic sees one vocabulary. 'stop' and other reasons stay as-is.
 test('consumeOpenRouterMessageStream normalizes length to max_tokens and leaves other reasons untouched', async () => {
   const lengthResult = await consumeOpenRouterMessageStream(nativeBody(textFrame('cut') + stopFrame('length') + doneFrame));
   assertStrict.equal(lengthResult.stopReason, 'max_tokens');

@@ -25,8 +25,6 @@ function harness({ local = false, ...overrides } = {}) {
   const result = { filename: 'deed.png', pageCount: 1, inputMode: 'rendered_images', models };
   const deps = {
     document,
-    // A header-less GET is the page-load probe. A password-protected server answers it 401 (not logged in `calls`);
-    // with `local: true` the server runs without APP_PASSWORD and answers it like any other metadata GET.
     fetch: async (url, options) => {
       const probe = options.method === 'GET' && !options.headers?.['x-app-password'];
       if (probe && !local) { probes.push({ url, ...options }); return { ok: false, status: 401, json: async () => ({ error: 'Unauthorized' }) }; }
@@ -41,7 +39,6 @@ function harness({ local = false, ...overrides } = {}) {
   return { elements, calls, probes, models, result, blobs, revoked, deps };
 }
 
-// Wraps a custom fake fetch so a header-less GET (the page-load probe) is answered 401 and kept out of h.calls.
 const behindPassword = (h, fetchImpl) => (url, options) => {
   if (options.method === 'GET' && !options.headers?.['x-app-password']) { h.probes.push({ url, ...options }); return Promise.resolve({ ok: false, status: 401, json: async () => ({ error: 'Unauthorized' }) }); }
   return fetchImpl(url, options);

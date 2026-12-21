@@ -25,13 +25,11 @@ for (const failurePoint of ['second-upload', 'second-insert', 'supersede']) {
       },
       async markChunkAbstractionSplitSuperseded(_jobId, id) {
         if (failurePoint === 'supersede') {
-          // Real SQL only returns null when this worker no longer holds the parent lease (reclaimed by another worker).
           chunks.get(id).abstractionWorkerId = 'worker_reclaimed';
           return null;
         }
         chunks.get(id).abstractionStatus = 'split_superseded'; return chunks.get(id);
       },
-      // Mirrors the SQL guard: only a pending child of a parent this worker still holds is removed.
       async discardSplitChunk(_jobId, id, { splitParentChunkId, workerId }) {
         const row = chunks.get(id);
         const owner = chunks.get(splitParentChunkId);
@@ -51,11 +49,9 @@ for (const failurePoint of ['second-upload', 'second-insert', 'supersede']) {
     });
     const children = [...chunks.values()].filter(row => row.splitParentChunkId);
     if (failurePoint === 'supersede') {
-      // Known limit: with the lease gone the cleanup must NOT remove children the new lease holder may own.
       assert(children.length > 0 && children.every(row => row.abstractionStatus === 'pending'), JSON.stringify(children));
       return;
     }
-    // No orphan is left behind, and nothing is marked failed, so no rollup can count it once the parent succeeds unsplit.
     assert.equal(children.length, 0, JSON.stringify(children));
     assert.equal([...chunks.values()].filter(row => row.splitParentChunkId && row.abstractionStatus === 'failed').length, 0, 'no child is left failed');
   });

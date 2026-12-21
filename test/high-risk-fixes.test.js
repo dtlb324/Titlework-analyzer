@@ -30,12 +30,8 @@ import {
 import analyzeHandler from '../api/analyze.js';
 import jobPathHandler from '../api/jobs/[...path].js';
 import { createServer } from '../server.js';
-import { disposeAll, jsonResponse, loadIndex, pngFile, StubElement, tick } from './helpers/browser-index-harness.js';
+import { disposeAll, jsonResponse, loadIndex, pngFile, tick } from './helpers/browser-index-harness.js';
 import { createPgliteSql } from './helpers/pglite-sql.js';
-
-if (!StubElement.prototype.removeAttribute) {
-  StubElement.prototype.removeAttribute = function removeAttribute(k) { delete this[k]; };
-}
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const jobsSource = readFileSync(join(root, 'api/_lib/jobs.js'), 'utf8');
@@ -131,8 +127,6 @@ async function withEnv(env, fn) {
   }
 }
 
-// ---- H1: refreshAbstractionCounts, lease-lost callers, & /abstraction/process guard ----
-
 test('H1a: refreshAbstractionCounts SQL removes + superseded_chunks and preserves terminal/canceled status and current_phase', () => {
   const start = jobsSource.indexOf('async function refreshAbstractionCounts(jobId)');
   const end = jobsSource.indexOf('\n  return {', start);
@@ -199,8 +193,6 @@ test('H1b: lease-lost chunk updates skip refreshAbstractionCounts and /abstracti
   }
 });
 
-// ---- H2: Boot-time probes do not burn lockout strikes, ocr-compare pre-auth ordering, 429 UI ----
-
 test('H2: empty probes do not burn password lockout strikes, ocr-compare checks config before auth, and UI renders 429 clearly', async () => {
   resetJobRateLimits();
   await withEnv({
@@ -220,7 +212,6 @@ test('H2: empty probes do not burn password lockout strikes, ocr-compare checks 
         });
         assert.equal(probe.status, 401);
       }
-      // Correct password still works after 8 empty probes
       const okRes = await fetch(`${base}/api/analyze`, {
         method: 'POST',
         headers: { 'content-type': 'application/json', 'x-app-password': 'secret-password' },
@@ -228,11 +219,9 @@ test('H2: empty probes do not burn password lockout strikes, ocr-compare checks 
       });
       assert.equal(okRes.status, 200);
 
-      // ocr-compare disabled returns 404 before password check
       const disabledRes = await fetch(`${base}/api/ocr-compare`, { method: 'GET' });
       assert.equal(disabledRes.status, 404);
 
-      // 5 wrong non-empty passwords still trigger 429 lockout
       for (let i = 0; i < 5; i++) {
         const bad = await fetch(`${base}/api/analyze`, {
           method: 'POST',
@@ -253,7 +242,6 @@ test('H2: empty probes do not burn password lockout strikes, ocr-compare checks 
     }
   });
 
-  // Frontend UI renders explicit 429 lockout error instead of "Could not reach the server"
   const app = loadIndex({
     fetchImpl: async () => jsonResponse(429, { error: 'Too many failed attempts. Wait 60 seconds and try again.' }),
   });
@@ -263,10 +251,7 @@ test('H2: empty probes do not burn password lockout strikes, ocr-compare checks 
   assert.doesNotMatch(app.getEl('passwordError').innerHTML, /Could not reach the server/);
 });
 
-// ---- H3 & H11: Merge preview ownership, degraded preview isolation, and Rebuild button ----
-
 test('H3 & H11: validation-failure clearSynthesisPreview preserves ownership, degraded previews are isolated, and rebuild clears partial_failed results', async () => {
-  // H3: degraded preview cannot be recovered on all-segments-complete merge, and validation failure passes mergeWorkerId
   const clearCalls = [];
   const store = {
     job: { id: 'job_h3', status: 'synthesizing', subjectTract: 'Tract', contextNotes: '' },
@@ -311,7 +296,6 @@ test('H3 & H11: validation-failure clearSynthesisPreview preserves ownership, de
     workerId: 'wkr_owner',
     modelClient: async () => {
       mergeCalls += 1;
-      // Return short invalid opinion to also trigger validation-failure clearSynthesisPreview
       return { text: 'Too short invalid opinion.', model: 'claude-sonnet-5-5', usage: {} };
     },
   });
@@ -319,7 +303,6 @@ test('H3 & H11: validation-failure clearSynthesisPreview preserves ownership, de
   assert.equal(out.result.status, 'failed');
   assert.ok(clearCalls.some(c => c.planId === store.plan.planId && c.mergeWorkerId === 'wkr_owner'), 'Validation-failure clearSynthesisPreview must pass planId and mergeWorkerId');
 
-  // H11: validateSynthesisRequestInput accepts rebuild boolean; enqueueSynthesisJob clears result/preview on rebuild
   assert.deepEqual(validateSynthesisRequestInput({ rebuild: true }), { valid: true, value: { rebuild: true } });
   assert.equal(validateSynthesisRequestInput({ rebuild: 'yes' }).valid, false);
 
@@ -349,7 +332,6 @@ test('H3 & H11: validation-failure clearSynthesisPreview preserves ownership, de
   assert.equal(clearedPreview, 1);
   assert.equal(partialStore.job.status, 'synthesizing');
 
-  // retryFailedAbstractionChunks also clears synthesis preview
   let retryClearedPreview = 0;
   await retryFailedAbstractionChunks('job_h11', {
     store: {
@@ -363,7 +345,6 @@ test('H3 & H11: validation-failure clearSynthesisPreview preserves ownership, de
   });
   assert.equal(retryClearedPreview, 1);
 
-  // Frontend Rebuild button sends { rebuild: true }
   const postedBodies = [];
   const app = loadIndex({
     fetchImpl: async (url, init) => {
@@ -379,10 +360,7 @@ test('H3 & H11: validation-failure clearSynthesisPreview preserves ownership, de
   assert.deepEqual(postedBodies, [{ rebuild: true }]);
 });
 
-// ---- H4: Preview DB errors non-fatal, merge lease renewal, repair retry cap, error busy-spin ----
-
 test('H4: non-fatal preview DB errors, merge lease renewal, repair retry cap, and busy-spin exit', async () => {
-  // 1. Non-fatal preview DB failure + merge lease renewal + lease_lost abort
   let renewMergeCalls = 0;
   let modelCalls = 0;
   const h4Store = {
@@ -429,7 +407,6 @@ test('H4: non-fatal preview DB errors, merge lease renewal, repair retry cap, an
   assert.equal(res.result.status, 'complete');
   assert.equal(res.result.finalTitleOpinion, opinion);
 
-  // 2. Repair retry stays within maxAttempts (maxAttempts: 2 => at most 2 calls, not 3 or 5)
   let segCalls = 0;
   const segStore = {
     job: { id: 'job_rep', status: 'synthesizing', subjectTract: 'Tract', contextNotes: '' },
@@ -473,7 +450,6 @@ test('H4: non-fatal preview DB errors, merge lease renewal, repair retry cap, an
   assert.equal(segCalls, 2, `Expected maxAttempts=2 to cap repair retries at 2 calls, got ${segCalls}`);
   assert.equal(segStore.seg.status, 'failed');
 
-  // 3. processSynthesisJob breaks immediately on { status: 'error' } instead of spinning for budgetMs
   let listReadyCalls = 0;
   const spinStore = {
     job: { id: 'job_spin', status: 'synthesizing', subjectTract: 'Tract', contextNotes: '' },
@@ -495,8 +471,6 @@ test('H4: non-fatal preview DB errors, merge lease renewal, repair retry cap, an
   assert.equal(listReadyCalls, 1, 'Expected loop to break on first error instead of spinning until deadline');
   assert.ok(spinOut.lastError?.errorMessage?.includes('Neon connection refused'));
 });
-
-// ---- H6: OpenRouter server synthesis + HTTP 200 error payload validation ----
 
 test('H6: OpenRouter works for synthesisSetupError, resolvePartialSynthesisModel, and rejects HTTP 200 error payloads', async () => {
   await withEnv({
@@ -528,10 +502,7 @@ test('H6: OpenRouter works for synthesisSetupError, resolvePartialSynthesisModel
   });
 });
 
-// ---- H7: Optimistic status guards + POST /result 409 on complete ----
-
 test('H7: updateJob/createDocument/finalizeUploads enforce optimistic status guards and POST /result rejects complete jobs with 409', async () => {
-  // updateJob detects concurrent status shift and raises 409
   let readCount = 0;
   const updateJob = extractJobsMethod('updateJob', {
     ensureSchema: async () => {},
@@ -554,7 +525,6 @@ test('H7: updateJob/createDocument/finalizeUploads enforce optimistic status gua
     err => err.statusCode === 409,
   );
 
-  // POST /api/jobs/:id/result returns 409 when job is already complete
   globalThis.__TITLE_ANALYZER_JOB_STORE__ = {
     async getJob() { return { id: 'job_done', status: 'complete' }; },
     async saveJobResult() { throw new Error('saveJobResult must not be called for complete job'); },
@@ -600,8 +570,6 @@ test('H7: a duplicate start on a ready job succeeds on real SQL, and a stale wri
   assert.equal((await store.getJob(job.id)).status, 'canceled');
 });
 
-// ---- H8: Atomic split-PDF upload-before-insert and ON CONFLICT status preservation ----
-
 test('H8: splitPdfChunk uploads all children before DB writes and uses commitSplitPdfChunks when available', async () => {
   const pdf = await PDFDocument.create();
   for (let i = 0; i < 4; i++) pdf.addPage([200, 200]);
@@ -636,13 +604,10 @@ test('H8: splitPdfChunk uploads all children before DB writes and uses commitSpl
   assert.ok(events[0].startsWith('upload:') && events[1].startsWith('upload:') && events[2] === 'commit');
   assert.equal(committedChildren.length, 2);
 
-  // Verify createSplitChunk SQL preserves processing & completed on conflict
   const createSplitStart = jobsSource.indexOf('async createSplitChunk(');
   const createSplitBody = jobsSource.slice(createSplitStart, jobsSource.indexOf('async commitSplitPdfChunks('));
   assert.ok(createSplitBody.includes("('split_superseded', 'processing', 'completed')"));
 });
-
-// ---- H9: Filenames with .. or . sanitize cleanly and createSignedUpload forwards config ----
 
 test('H9: sanitizeFilename collapses consecutive dots and bare dot, and createSignedUpload forwards config', async () => {
   const keyDots = buildObjectKey('job_1', 'chk_1', 'Vol 10..12.pdf');
@@ -670,8 +635,6 @@ test('H9: sanitizeFilename collapses consecutive dots and bare dot, and createSi
   assert.equal(signed.objectUrl, 'gs://custom-bucket/jobs/job_1/chunks/chk_1/Vol-10.12.pdf');
 });
 
-// ---- H10: consumeAnthropicMessageStream survives post-message_stop errors/hangs and awaits async onEvent ----
-
 test('H10: Anthropic stream returns finished text on post-message_stop hang/error and awaits onEvent', async () => {
   const enc = new TextEncoder();
   const doneEvents = enc.encode(
@@ -679,7 +642,6 @@ test('H10: Anthropic stream returns finished text on post-message_stop hang/erro
     + 'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}\n\n'
     + 'event: message_stop\ndata: {"type":"message_stop"}\n\n',
   );
-  // 1. Body that never closes after message_stop
   const hangingBody = new ReadableStream({ start(c) { c.enqueue(doneEvents); } });
   const result = await Promise.race([
     consumeAnthropicMessageStream(hangingBody),
@@ -688,7 +650,6 @@ test('H10: Anthropic stream returns finished text on post-message_stop hang/erro
   assert.notEqual(result, 'hung');
   assert.equal(result.text, 'Finished opinion');
 
-  // 2. Async onEvent rejection is awaited & propagated instead of becoming unhandledRejection
   const unhandled = [];
   const onUnhandled = err => unhandled.push(err);
   process.on('unhandledRejection', onUnhandled);
@@ -704,8 +665,6 @@ test('H10: Anthropic stream returns finished text on post-message_stop hang/erro
     process.off('unhandledRejection', onUnhandled);
   }
 });
-
-// ---- H12: analyzeAdditional displayText, >400 cumulative docs, failure PATCH, re-entry, 401, saveActiveJob, hideAddDocs ----
 
 test('H12: renderResults uses displayText, validateCreateJobInput allows >400 cumulative docs, and analyzeAdditional fixes failure PATCH / re-entry / 401 / hideAddDocs', async () => {
   assert.equal(validateCreateJobInput({ totalDocuments: 500 }).valid, true);
@@ -741,7 +700,6 @@ test('H12: renderResults uses displayText, validateCreateJobInput allows >400 cu
   assert.ok(html.includes('Added 1 more document(s)'), 'Expected displayText to be rendered');
   assert.ok(!html.includes('HUGE CONTINUATION RAW PROMPT'), 'Must not dump raw synthesisInput prompt into Q card');
 
-  // Test browser abstraction failure PATCH does not double-add priorCount
   app.run("documentAbstracts = [{ filename: 'a.pdf', abstract: 'A' }, { filename: 'b.pdf', abstract: 'B' }]");
   app.ctx.__h12File = pngFile('c.png');
   app.run('additionalFiles = [__h12File]');
@@ -752,13 +710,10 @@ test('H12: renderResults uses displayText, validateCreateJobInput allows >400 cu
   assert.equal(failPatch.completedDocuments, 2, 'completedDocuments must not double-add priorCount');
   assert.equal(failPatch.failedDocuments, 1);
 
-  // hideAddDocs restores #results when canceling after failure
   app.getEl('results').innerHTML = '';
   app.ctx.hideAddDocs();
   assert.ok(app.getEl('results').innerHTML.length > 0, 'hideAddDocs must re-render #results when conversationHistory exists');
 });
-
-// ---- H13: Canceling a browser-driven run stops runDocumentAbstraction & hierarchicalSynthesis ----
 
 test('H13: canceling a browser run stops runDocumentAbstraction and hierarchicalSynthesis between batches/segments', async () => {
   let analyzeCalls = 0;
@@ -787,8 +742,6 @@ test('H13: canceling a browser run stops runDocumentAbstraction and hierarchical
   assert.equal(analyzeCalls, 1, 'Expected cancellation after segment 1 to stop segment 2, 3, and final merge');
   assert.equal(progressCalls.length, 1);
 });
-
-// ---- H14: callBackend classifies JSON 401 password errors, selects ANTHROPIC_API_KEY hint, and attaches .status ----
 
 test('H14: callBackend reports JSON 401 password errors accurately, picks right key hint, and sets err.status', async () => {
   const app = loadIndex({

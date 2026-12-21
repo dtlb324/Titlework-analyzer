@@ -10,7 +10,6 @@ const SECRET_ENV_KEYS = [
   'POSTGRES_PRISMA_URL',
 ];
 
-// Number('') and Number(null) are 0, so a blank setting would clamp to the minimum instead of using the default.
 export function parseSetting(raw) {
   if (raw == null || (typeof raw === 'string' && !raw.trim())) return NaN;
   return Number(raw);
@@ -28,7 +27,6 @@ export function clampNumber(raw, fallback, min, max) {
   return Math.max(min, Math.min(max, value));
 }
 
-// 0 is a real listen port (the kernel picks one). Blank and whitespace are not.
 export function listenPort(raw = process.env.PORT) {
   const value = parseSetting(raw);
   if (!Number.isFinite(value) || value < 0) return 8080;

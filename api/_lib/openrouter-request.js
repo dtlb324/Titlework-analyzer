@@ -1,4 +1,3 @@
-
 import { HELIUM_ID, HELIUM_DEFAULT_LEVEL, resolveGeminiThinkingConfig } from './gemini-request.js';
 import { createTimeoutSignal } from './config-utils.js';
 
@@ -13,29 +12,14 @@ export function openRouterApiKeyError() {
   return 'OPENROUTER_API_KEY is required when the selected provider is OpenRouter. Set OPENROUTER_API_KEY and optionally MODEL_PROVIDER=openrouter.';
 }
 
-/**
- * Determine whether a model name should be routed through OpenRouter.
- * 1. Slash-name detection (e.g. anthropic/claude-sonnet-5) → always OpenRouter.
- * 2. Global toggle MODEL_PROVIDER=openrouter → route everything through OpenRouter.
- * 3. Otherwise → false (existing Anthropic/Gemini routing applies).
- */
 export function shouldUseOpenRouter(model) {
   const modelName = String(model || '').trim();
   if (modelName.includes('/')) return true;
-  // Matched the way scripts/verify-release.mjs reads it, so release checks and routing agree.
   if (String(process.env.MODEL_PROVIDER || '').trim().toLowerCase() === 'openrouter') return true;
   return false;
 }
 
-
-/**
- * Auto-map internal model names to OpenRouter slash-names when MODEL_PROVIDER=openrouter.
- * - claude-<family>-<major>-<minor> → anthropic/claude-<family>-<major>.<minor> (OpenRouter slugs use a dot),
- *   e.g. claude-sonnet-5-5 → anthropic/claude-sonnet-5.5 and claude-opus-4-7 → anthropic/claude-opus-4.7
- * - other claude-* → anthropic/claude-*
- * - gemini-* → google/gemini-*
- * - already contains '/' → pass through unchanged
- */
+// OpenRouter writes Claude minor versions with a dot: claude-sonnet-5-5 -> anthropic/claude-sonnet-5.5.
 function mapModelName(model) {
   const modelName = String(model || '').trim();
   if (modelName.includes('/')) return modelName;
@@ -48,15 +32,6 @@ function mapModelName(model) {
 
 export const NON_STREAMING_MAX_TOKENS = 8192;
 
-/**
- * Translate the canonical Anthropic-shaped request into an OpenAI chat-completions body.
- *
- * Canonical input shape:
- *   { model, maxTokens, system: string|[{ text }], messages: [{ role, content }] }
- * where content is string or [{ type:'text', text }|{ type:'image'|'document', source:{ type:'base64'|'file_uri', ... } }].
- * Optional `reasoningEffort` adds OpenRouter's unified `reasoning: { effort }`; Helium defaults to low like direct Gemini.
- * Optional `responseSchema` (a JSON Schema, as sent to Gemini) becomes `response_format: { type: 'json_schema' }`.
- */
 export function buildOpenRouterRequestBody({ model, maxTokens, system, messages, reasoningEffort, thinkingLevel, responseSchema }) {
   const openaiMessages = [];
 
@@ -149,7 +124,6 @@ export function buildOpenRouterRequestBody({ model, maxTokens, system, messages,
       if (!part || typeof part !== 'object') return part;
       const { cache_control, ...rest } = part;
       if (isAnthropicTarget && cache_control) {
-        // Preserve cache_control for anthropic/* targets — OpenRouter passes hints through
         return { ...part };
       }
       return rest;
@@ -180,18 +154,10 @@ export function buildOpenRouterHeaders() {
   return headers;
 }
 
-/**
- * Map OpenRouter's token-limit finish reason onto the shared vocabulary used by
- * the Anthropic path ('max_tokens'). Other reasons pass through unchanged.
- */
 export function normalizeOpenRouterFinishReason(reason) {
   return reason === 'length' ? 'max_tokens' : reason;
 }
 
-/**
- * Normalize an OpenAI chat-completions response into the shared shape.
- *   { text, model, usage: { input_tokens, output_tokens }, stopReason }
- */
 export function normalizeOpenRouterResponse(data = {}, requestedModel) {
   const choices = data?.choices || [];
   const firstChoice = choices[0] || {};
@@ -219,10 +185,6 @@ export function normalizeOpenRouterResponse(data = {}, requestedModel) {
   };
 }
 
-/**
- * Readable text for an OpenRouter `error` value: its message, else a bare string, else its code/status.
- * Returns '' when there is nothing usable, so callers can fall back to their own wording.
- */
 export function openRouterErrorText(error) {
   if (typeof error === 'string') return error.trim();
   if (!error || typeof error !== 'object') return '';
@@ -231,7 +193,6 @@ export function openRouterErrorText(error) {
   return typeof code === 'string' || typeof code === 'number' ? `OpenRouter error ${code}` : '';
 }
 
-/** POST one non-streaming chat completion and return OpenRouter's parsed JSON (usage, cost and routed model intact). */
 export async function postOpenRouterChat(request, options = {}) {
   const keyError = openRouterApiKeyError();
   if (keyError) {
@@ -273,7 +234,6 @@ export async function postOpenRouterChat(request, options = {}) {
       const message = openRouterErrorText(data?.error) || `OpenRouter request failed (HTTP ${response.status}).`;
       const error = new Error(message);
       error.status = response.status;
-      // Read by the abstraction and synthesis retry backoff (seconds or an HTTP date).
       error.retryAfter = response.headers?.get?.('retry-after') ?? null;
       throw error;
     }

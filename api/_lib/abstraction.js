@@ -232,8 +232,6 @@ function geminiFilesCanCarryAbstraction() {
   return getGeminiFileApiConfig().enabled && isGeminiModel(ABSTRACT_MODEL) && !shouldUseOpenRouter(ABSTRACT_MODEL);
 }
 
-// A multi-page PDF of any uploadable size can be split by page range, but one chunk must fit in a queue
-// wave or planAbstractionWave never admits it.
 function maxRawBlobBytesForChunk(chunk) {
   if (isPotentiallySplittablePdfChunk(chunk)) {
     return Math.max(inlineRawBytesLimit(), SPLITTABLE_PDF_FETCH_MAX_BYTES, Math.min(getStorageConfig().maxUploadBytes, ABSTRACTION_WAVE_RAW_BYTES));
@@ -243,7 +241,6 @@ function maxRawBlobBytesForChunk(chunk) {
   return inlineRawBytesLimit();
 }
 
-// Building a base64 request that cannot fit the envelope costs about five times the file in memory.
 function assertInlineVisualCanFit(chunk, payloadBytes, delivery) {
   const renderedPages = getRenderedImagePages(chunk, delivery);
   if (renderedPages) {
@@ -628,7 +625,6 @@ export async function defaultBlobLoader(chunk, options = {}) {
 }
 
 async function defaultModelClient(request) {
-  // The lease renewal in processChunkAbstraction is sized from the same per-call override.
   const timeoutMs = request?.upstreamTimeoutMs ?? UPSTREAM_TIMEOUT_MS;
   const timeout = createTimeoutSignal(timeoutMs);
   try {
@@ -708,15 +704,12 @@ export async function enrichVisualDeliveryForModel(delivery, chunk, payloadBytes
       sizeBytes: bytes.byteLength,
     };
   } catch (err) {
-    // A shutdown abort stops the chunk here; falling back inline would start a new model call after it.
     if (options.signal?.aborted) throw err;
     console.warn(JSON.stringify({
       event: 'gemini_file_upload_fallback',
       chunkId: chunk?.id,
       message: sanitizeErrorMessage(err),
     }));
-    // Inline delivery helps only when the file fits inline. Otherwise keep the upload error, so a transient
-    // Files API failure is retried instead of becoming a permanent 413.
     try {
       assertInlineVisualCanFit(chunk, payloadBytes, delivery);
     } catch {
@@ -726,8 +719,6 @@ export async function enrichVisualDeliveryForModel(delivery, chunk, payloadBytes
   }
 }
 
-// invokeGeminiGenerateContent deletes the files a sent request carried. An upload whose request is never sent
-// (size check, lost lease, cancel) is deleted here instead of waiting out the 48-hour Files API retention.
 async function discardUnsentGeminiFile(delivery) {
   if (delivery?.geminiFileName) await deleteGeminiFile(delivery.geminiFileName);
 }
@@ -845,8 +836,6 @@ export async function buildEscalationRequestForChunk({
   }
 }
 
-// Marks the chunk's escalation as started, under the claiming worker's lease, before the billable call is sent.
-// A store without the mark keeps the previous behavior.
 async function markEscalationStarted(chunk, options) {
   const store = options.store;
   if (!chunk?.id || typeof store?.markChunkEscalationStarted !== 'function') return 'unavailable';
@@ -889,7 +878,6 @@ export async function runChunkEscalation({
       throw err;
     }
     if (mark === 'already_started') {
-      // An earlier attempt on this chunk already paid for its escalation; keep the Tier 1 abstract instead.
       await discardUnsentGeminiFile(request.delivery);
       logEscalationFailure({
         chunk,
@@ -996,7 +984,6 @@ export async function runModelAbstraction({
   const mediaResolutionForModel = isGeminiModel(model) && !shouldUseOpenRouter(model) && hasVisualMedia
     ? resolveGeminiMediaResolution(mediaResolution)
     : null;
-  // Awaited before every billable call. A guard error (lost lease) propagates and is never swallowed.
   const guard = typeof options.modelCallGuard === 'function' ? options.modelCallGuard : null;
   if (guard) await guard();
   let response = await modelClient({
@@ -1344,14 +1331,16 @@ export async function splitPdfChunk(parentChunk, bytes, reason, options) {
   }
 }
 
-// Cleanup must never replace the error that abandoned the split, so failures here are swallowed.
 async function abandonSplitChildren(store, parentChunk, childIds, failure) {
-  const abandon = store.discardSplitChunk
-    ? childId => store.discardSplitChunk(parentChunk.jobId, childId, { splitParentChunkId: parentChunk.id, workerId: failure.workerId })
-    : store.markChunkAbstractionFailed
-      ? childId => store.markChunkAbstractionFailed(parentChunk.jobId, childId, failure)
-      : null;
-  if (abandon) await Promise.allSettled(childIds.map(abandon));
+  await Promise.allSettled(childIds.map(async childId => {
+    if (!store.discardSplitChunk) {
+      return store.markChunkAbstractionFailed?.(parentChunk.jobId, childId, failure);
+    }
+    return store.discardSplitChunk(parentChunk.jobId, childId, {
+      splitParentChunkId: parentChunk.id,
+      workerId: failure.workerId,
+    });
+  }));
 }
 
 export function computeRetryBackoff(attempt, retryAfterMs = 0) {
@@ -1421,7 +1410,6 @@ export async function processChunkAbstraction(chunk, options = {}) {
   const store = options.store;
   const model = options.model || ABSTRACT_MODEL;
   const maxTokens = options.maxTokens || ABSTRACT_MAX_TOKENS;
-  // Callers without a budget (the manual chunk retry) still honor ABSTRACTION_MAX_ATTEMPTS.
   const maxAttempts = options.maxAttempts || getAbstractionConfig().maxAttempts;
   const leaseMs = options.leaseMs || DEFAULT_LEASE_MS;
   const workerId = options.workerId || `wkr_${Math.random().toString(36).slice(2, 10)}`;
@@ -1446,7 +1434,6 @@ export async function processChunkAbstraction(chunk, options = {}) {
   const attemptCount = Math.max(1, Number(processingChunk.abstractionAttempts) || 1);
   const stageLoggingEnabled = options.logStages || process.env.WORKER_STAGE_LOGS === 'true';
 
-  // Renew this chunk's lease before every billable call; stop before paying if another worker owns it now.
   const renewLeaseMs = callLeaseMs(leaseMs, upstreamTimeoutMs);
   const modelCallGuard = async () => {
     if (typeof options.chunkLeaseGuard === 'function') {
@@ -1516,7 +1503,6 @@ export async function processChunkAbstraction(chunk, options = {}) {
       processingChunk,
       payload.bytes,
       model,
-      // A Files API upload plus its ACTIVE poll can outlast the claim lease, so it renews the lease first.
       { ...options, beforeUpload: modelCallGuard },
     );
     assertInlineVisualCanFit(processingChunk, payload.bytes, delivery);
@@ -1579,7 +1565,6 @@ export async function processChunkAbstraction(chunk, options = {}) {
     return saved;
   } catch (err) {
     await discardUnsentGeminiFile(delivery);
-    // Lease lost: the new owner's row is not ours to mark failed, retry_wait or split.
     if (isChunkLeaseLostError(err)) return { status: 'stale', chunkId: processingChunk.id };
     const errorType = classifyError(err);
     logChunkStage('error', processingChunk, {
@@ -1589,7 +1574,6 @@ export async function processChunkAbstraction(chunk, options = {}) {
       errorMessage: sanitizeErrorMessage(err),
       elapsedMs: Date.now() - startedAt,
     }, stageLoggingEnabled);
-    // An abort from worker shutdown reads as a timeout, but the PDF is fine: retry it whole instead of splitting.
     if (loadedPayload && !options.signal?.aborted && ['payload_too_large', 'upstream_timeout', 'output_truncated'].includes(errorType)) {
       const split = await splitPdfChunk(processingChunk, loadedPayload.bytes, errorType, { ...options, workerId }).catch(() => false);
       if (split) {

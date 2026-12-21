@@ -37,6 +37,7 @@ export class StubElement {
   querySelector() { return null; }
   setAttribute(k, v) { this[k] = v; }
   getAttribute(k) { return this[k] ?? null; }
+  removeAttribute(k) { delete this[k]; }
   click() {}
   focus() {}
 }
@@ -56,7 +57,6 @@ export const jsonResponse = (status, body) => ({
 
 const loadedApps = [];
 
-// Stops the page's timers so a still-polling page cannot keep the test process alive.
 export function disposeAll() {
   loadedApps.splice(0).forEach(app => app.dispose());
 }
@@ -134,7 +134,6 @@ export function loadIndex({ fetchImpl, log = [], storage = 'memory' }) {
 
 const ABSTRACT_REPLY = 'DOCUMENT #1:\nDOC TYPE: Deed\nGRANTOR: A\nCONFIDENCE: high\n\n## FINAL OWNERSHIP DETERMINATION\nA owns all.';
 
-// Fake durable-job backend. Every POST /api/analyze is the billable provider call and is recorded.
 export function makeJobServer({ hooks = {}, analyzeReply, abstractionReadyAfter = Infinity, synthesisReadyAfter = Infinity } = {}) {
   const server = {
     calls: [],

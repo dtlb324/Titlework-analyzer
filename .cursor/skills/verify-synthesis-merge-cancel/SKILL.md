@@ -36,6 +36,7 @@ is required (`java` on PATH, or set `JAVA`).
 | --- | --- |
 | `mergeCanceled` gate before both merge branches | `processSynthesisJob` in `api/_lib/synthesis.js` |
 | Lease claim refuses canceled | `claimSynthesisMerge` in `api/_lib/jobs.js` |
+| Paid merge checks owner, work status and prior attempts; refusal stops billing | `beginPaidMerge` in `api/_lib/jobs.js` and `runOrRecoverMerge` in `api/_lib/synthesis.js` |
 | Result insert refuses canceled; status CAS | `saveJobResult` in `api/_lib/jobs.js` |
 | Cancel clears merge lease | `cancelJob` in `api/_lib/jobs.js` |
 
@@ -87,9 +88,11 @@ Must hold (regression if TLC breaks them):
 
 Known findings: none. `KNOWN_FINDINGS` in `verify.mjs` is empty.
 
-Residual race not encoded as a must-hold: cancel after `ClaimMerge` and before
-`BillableMerge` can still bill Sonnet while the lease was cleared by `cancelJob`.
-The gate closes the pre-claim window only.
+Residual race not encoded as a must-hold: cancel after `beginPaidMerge` commits
+while Sonnet is in flight still leaves a billed call on a canceled job.
+`beginPaidMerge` closes the post-claim pre-bill window by checking
+`SYNTHESIS_WORK_STATUSES`, `synthesis_merge_worker_id`, and
+`NOT synthesis_merge_started`.
 
 ## Modeling error vs real bug
 

@@ -144,8 +144,6 @@ async function withEnv(overrides, fn) {
   }
 }
 
-// ---- M1: Case-insensitive Content-Type + reject falsy/non-object JSON primitives ----
-
 test('M1: readNodeRequestBody handles Application/JSON and rejects JSON primitives with 400', async () => {
   const validStream = Readable.from([Buffer.from('{"ok":true}')]);
   validStream.headers = { 'content-type': 'Application/JSON; charset=utf-8' };
@@ -198,8 +196,6 @@ test('M1: HTTP POST with body "null" returns 400 promptly instead of hanging soc
   }
 });
 
-// ---- M2: ?path= query param cannot override /api/jobs/* dispatch & URIError returns 400 ----
-
 test('M2: createApiRequest ignores ?path= override and malformed percent-encoding returns 400', async () => {
   const url = new URL('http://localhost/api/jobs/job_A/chunks?path=job_B');
   const apiReq = createApiRequest({ method: 'GET', headers: {}, socket: {} }, url);
@@ -223,8 +219,6 @@ test('M2: createApiRequest ignores ?path= override and malformed percent-encodin
     globalThis.__TITLE_ANALYZER_JOB_STORE__ = prevStore;
   }
 });
-
-// ---- M3: Uncaught TypeError / Postgres INT4 22003 HTTP 500s & chunk retry sanitization ----
 
 test('M3: retryChunkAbstraction throws 409 on lost reset and handleChunkRetry strips internal chunk fields', async () => {
   const lostStore = {
@@ -426,8 +420,6 @@ test('M3: analyze rejects [null] messages/content with 400, INT4 validators reje
   assert.equal(streamed.text, 'hi');
 });
 
-// ---- M4: HEAD / and early abort handling on static server ----
-
 test('M4: server handles HEAD / without streaming body and closes cleanly on abort', async () => {
   const server = createServer();
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -445,8 +437,6 @@ test('M4: server handles HEAD / without streaming body and closes cleanly on abo
     await new Promise(resolve => server.close(resolve));
   }
 });
-
-// ---- M5: Worker drain SIGTERM abort forwarding, poison-job cap, and defaultSleep listener cleanup ----
 
 test('M5: worker health server forwards signal to drain, poison jobs exit drain quickly, and defaultSleep cleans up listeners', async () => {
   const controller = new AbortController();
@@ -510,8 +500,6 @@ test('M5: worker health server forwards signal to drain, poison jobs exit drain 
   assert.equal(removeCalls, 1, 'Expected defaultSleep to remove abort listener on timer completion');
 });
 
-// ---- M6: Timeout signals on Gemini Files, invokeGeminiGenerateContent, and postOpenRouterChat ----
-
 test('M6: Gemini Files, invokeGeminiGenerateContent, and postOpenRouterChat attach AbortSignal to fetch by default', async () => {
   const prevFetch = globalThis.fetch;
   const seenSignals = [];
@@ -550,8 +538,6 @@ test('M6: Gemini Files, invokeGeminiGenerateContent, and postOpenRouterChat atta
     globalThis.fetch = prevFetch;
   }
 });
-
-// ---- M7: Batch escalation truncation, 429/504 no fallbackToSingles amplification, and queue deadline ----
 
 test('M7: batch escalation truncation fails cleanly without saving Tier 1 abstract; 429/504 schedules retry_wait; queue honors deadline', async () => {
   const chunks = [
@@ -617,7 +603,6 @@ test('M7: batch escalation truncation fails cleanly without saving Tier 1 abstra
   assert.equal(retryWaits.length, 2);
   assert(res429.every(r => r.status === 'retry_wait'));
 
-  // Queue deadline check
   let slowCalls = 0;
   const queueChunks = Array.from({ length: 4 }, (_, i) => ({
     id: `chk_q_${i}`,
@@ -657,25 +642,20 @@ test('M7: batch escalation truncation fails cleanly without saving Tier 1 abstra
   assert(queueRes.completedInBatch < 4);
 });
 
-// ---- M8: Job store & prompt-builder edge bugs ----
-
 test('M8: ready transitions, continuation doc counts, newest followups, turns=0, synthesis status meta, finalize 404, block system prompt', async () => {
   assert.equal(isValidStatusTransition('ready', 'synthesizing'), true);
   assert.equal(isValidStatusTransition('ready', 'complete'), true);
   assert.equal(isValidStatusTransition('ready', 'partial_failed'), true);
 
-  // importContinuationAbstracts batches document count updates and does NOT call refreshAbstractionCounts
   const importStart = jobsSource.indexOf('async importContinuationAbstracts(');
   const importBody = jobsSource.slice(importStart, jobsSource.indexOf('\n    async ', importStart + 1));
   assert(importBody.includes('refreshDocumentCountsBatch('));
   assert(!importBody.includes('refreshAbstractionCounts('));
 
-  // listFollowupMessages selects newest limit ordered ASC
   const listStart = jobsSource.indexOf('async listFollowupMessages(');
   const listBody = jobsSource.slice(listStart, jobsSource.indexOf('\n    async ', listStart + 1));
   assert(/ORDER BY created_at DESC, id DESC[\s\S]*ORDER BY created_at ASC, id ASC/.test(listBody));
 
-  // getSynthesisConfig accepts explicit 0 and answerFollowupQuestion respects 0
   assert.equal(getSynthesisConfig({ followupHistoryTurns: 0 }).followupHistoryTurns, 0);
   let capturedMessages = null;
   const followupStore = {
@@ -694,7 +674,6 @@ test('M8: ready transitions, continuation doc counts, newest followups, turns=0,
   });
   assert(!capturedMessages[0].content.includes('old q'), 'followupHistoryTurns: 0 must exclude prior turns');
 
-  // getSynthesisStatus checks getJobResultMeta even when lightweight: false and includeResult: false
   let metaCalled = false;
   const getSynthesisStatusFn = extractJobsMethod('getSynthesisStatus', {
     ensureSchema: async () => {},
@@ -710,7 +689,6 @@ test('M8: ready transitions, continuation doc counts, newest followups, turns=0,
   assert.equal(metaCalled, true);
   assert.equal(synStatus.hasResult, true);
 
-  // finalizeUploads returns null for nonexistent job before checking chunks
   let listChunksCalled = false;
   const finalizeFn = extractJobsMethod('finalizeUploads', {
     ensureSchema: async () => {},
@@ -728,7 +706,6 @@ test('M8: ready transitions, continuation doc counts, newest followups, turns=0,
   assert.equal(missingFinalize, null);
   assert.equal(listChunksCalled, false);
 
-  // buildSystemParam preserves block arrays
   const sysBlocks = buildSystemParam([{ type: 'text', text: 'x'.repeat(300) }]);
   assert(Array.isArray(sysBlocks));
   assert.equal(sysBlocks[0].text, 'x'.repeat(300));
@@ -752,12 +729,9 @@ test('M8: a browser result saved on a ready job moves the job to the result stat
   assert.deepEqual(sysBlocks[0].cache_control, { type: 'ephemeral' });
 });
 
-// ---- M9: Frontend progress, followup turns=0, MIME inference, high-DPI partial_failed, localStorage quota, OCR markdown ----
-
 test('M9: frontend derivedProgressPercent, turns=0 followup, MIME inference, high-DPI partial_failed, saveActiveJob quota, and OCR markdown', async () => {
   const app = loadIndex({ fetchImpl: async () => jsonResponse(200, {}) });
   try {
-    // derivedProgressPercent
     const uploadPct = app.ctx.derivedProgressPercent({ status: 'uploading', totalChunks: 4, completedChunks: 2 });
     assert(uploadPct > 0 && uploadPct < 15, `Expected uploading pct in (0,15), got ${uploadPct}`);
     const abstractStartPct = app.ctx.derivedProgressPercent({
@@ -789,7 +763,6 @@ test('M9: frontend derivedProgressPercent, turns=0 followup, MIME inference, hig
     });
     assert(synthPct > 70 && synthPct < 99, `Expected synthesizing segment pct, got ${synthPct}`);
 
-    // buildFollowupMessages when opinion leaves room for 0 history turns (turns === 0)
     const safeBytes = app.run('REQUEST_ENVELOPE_SAFE_BYTES');
     const opinionBudget = safeBytes - 40_000;
     const msgsZeroTurns = app.ctx.buildFollowupMessages('What is the mineral interest?', 'A'.repeat(opinionBudget), [
@@ -798,7 +771,6 @@ test('M9: frontend derivedProgressPercent, turns=0 followup, MIME inference, hig
     assert(!msgsZeroTurns[0].content.includes('Prior question should be omitted'));
     assert(!msgsZeroTurns[0].content.includes('Use this truncated title opinion'));
 
-    // MIME inference for empty type, application/octet-stream, and image/jpg
     const pngOctet = new File([new Uint8Array([1, 2, 3])], 'scan.png', { type: 'application/octet-stream' });
     const jpgEmpty = new File([new Uint8Array([1, 2, 3])], 'photo.jpg', { type: '' });
     const jpgLegacy = new File([new Uint8Array([1, 2, 3])], 'photo2.jpg', { type: 'image/jpg' });
@@ -808,7 +780,6 @@ test('M9: frontend derivedProgressPercent, turns=0 followup, MIME inference, hig
     const prepared = await app.ctx.prepareFileEntries(jpgLegacy, 10);
     assert.equal(prepared[0].type, 'image/jpeg');
 
-    // saveActiveJob swallows QuotaExceededError
     app.ctx.sessionStorage.setItem = () => {
       const err = new Error('Quota exceeded');
       err.name = 'QuotaExceededError';
@@ -819,7 +790,6 @@ test('M9: frontend derivedProgressPercent, turns=0 followup, MIME inference, hig
     disposeAll();
   }
 
-  // rereadFlaggedPdfsAsHighDpi preserves partial_failed + warnings
   let postedResult = null;
   let patchedJob = null;
   const app2 = loadIndex({
@@ -879,7 +849,6 @@ test('M9: frontend derivedProgressPercent, turns=0 followup, MIME inference, hig
     disposeAll();
   }
 
-  // api/ocr-compare parses bold/bulleted/CRLF markdown outputs
   await withEnv({ OCR_COMPARE_ENABLED: 'true', APP_PASSWORD: '' }, async () => {
     const handler = createOcrCompareHandler({
       modelClient: async () => ({
@@ -900,8 +869,6 @@ test('M9: frontend derivedProgressPercent, turns=0 followup, MIME inference, hig
     assert.equal(res.body.models[0].fields.GRANTEE, 'Bob');
   });
 });
-
-// ---- M10: Operational scripts & .dockerignore ----
 
 test('M10: verify-release rejects valueless env entries & accepts OpenRouter; compare scripts & .dockerignore fixed', async () => {
   const missingPassword = validateRequiredEnv({
@@ -977,17 +944,13 @@ test('M10: verify-release rejects valueless env entries & accepts OpenRouter; co
   }
 });
 
-// ---- L1–L8: Low risk fixes ----
-
 test('L1–L3 & L8 (frontend): CRLF markdown, preview card scroll, dotted filenames, runWithConcurrency sibling errors', async () => {
   const app = loadIndex({ fetchImpl: async () => jsonResponse(200, {}) });
   try {
-    // L1: CRLF markdown
     const html = app.ctx.md('| A | B |\r\n|---|---|\r\n| 1 | 2 |\r\n\r\nPara line');
     assert(html.includes('<table>'), 'CRLF table must render as <table>');
     assert(html.includes('<p>Para line</p>'));
 
-    // L2: renderSynthesisPreview scrolls .synthesis-preview-card
     const section = app.getEl('synthesisPreviewSection');
     const body = app.getEl('synthesisPreviewBody');
     const card = new StubElement('card');
@@ -996,11 +959,9 @@ test('L1–L3 & L8 (frontend): CRLF markdown, preview card scroll, dotted filena
     app.ctx.renderSynthesisPreview('Streaming opinion text', true);
     assert.equal(card.scrollTop, 420);
 
-    // L3: stagedFileTag handles dots before spaces
     assert.deepEqual({ ...app.ctx.stagedFileTag({ name: 'Mt.Pleasant Deed.png', type: '' }) }, { kind: 'img', label: 'PNG' });
     assert.deepEqual({ ...app.ctx.stagedFileTag({ name: 'Mt.Pleasant Deed.pdf (pp 1-10)', type: '' }) }, { kind: 'pdf', label: 'PDF' });
 
-    // L8: runWithConcurrency catches sibling rejections without unhandledRejection
     let unhandled = 0;
     const onUnhandled = () => { unhandled += 1; };
     process.on('unhandledRejection', onUnhandled);
@@ -1023,11 +984,9 @@ test('L1–L3 & L8 (frontend): CRLF markdown, preview card scroll, dotted filena
 });
 
 test('L4–L8 (backend/OCR/worker): error banner reset, terminal guards, error stringification, retry backoff, synthesis warnings, worker entry', async () => {
-  // L4: ocr-compare.js clears stale error
   assert(ocrCompareUiSource.includes("status: 'idle', error: ''"));
   assert(ocrCompareUiSource.includes("status: 'loading', error: ''"));
 
-  // L5: handleChunkPatch, api/blob/upload, handleFollowup, and handleJobResult concurrent cancel -> 409
   const prevStore = globalThis.__TITLE_ANALYZER_JOB_STORE__;
   const prevRateLimitBackend = globalThis.__TITLE_ANALYZER_RATE_LIMIT_BACKEND__;
   const prevBucket = process.env.GCS_BUCKET;
@@ -1094,7 +1053,6 @@ test('L4–L8 (backend/OCR/worker): error banner reset, terminal guards, error s
     else process.env.GCS_BUCKET = prevBucket;
   }
 
-  // L6: Error objects without .message never stringify to "[object Object]"
   const prevFetch = globalThis.fetch;
   globalThis.fetch = async () => ({
     ok: false,
@@ -1115,12 +1073,10 @@ test('L4–L8 (backend/OCR/worker): error banner reset, terminal guards, error s
     globalThis.fetch = prevFetch;
   }
 
-  // L7: Retry-After ms vs seconds
   assert.equal(extractRetryAfterMs({ retryAfterMs: 500 }), 500);
   assert.equal(computeRetryBackoff(1, 500), 500);
   assert.equal(extractRetryAfterMs({ headers: { 'retry-after': '3' } }), 3000);
 
-  // L8: synthesis.js merge catch preserves warningsAccum & worker.js uses fileURLToPath
   const segments = [
     { id: 'seg_0', segmentIndex: 0, startSequenceIndex: 0, endSequenceIndex: 0, documentIds: ['d1'], filenames: ['d1.pdf'], status: 'complete', summaryText: 'Summary 1', warnings: ['segment_1_warning'], inputTokens: 1, outputTokens: 1 },
     { id: 'seg_1', segmentIndex: 1, startSequenceIndex: 1, endSequenceIndex: 1, documentIds: ['d2'], filenames: ['d2.pdf'], status: 'complete', summaryText: 'Summary 2', warnings: [], inputTokens: 1, outputTokens: 1 },

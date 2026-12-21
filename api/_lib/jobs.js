@@ -469,8 +469,7 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
     `;
     let rows;
     if (typeof sql.transaction === 'function') {
-      // Lock the job row before counting. Under READ COMMITTED the rollup then takes its snapshot after any
-      // concurrent rollup commits, so stale chunk counts never overwrite a newer status.
+      // READ COMMITTED snapshots per statement, so the rollup must run after this lock to see a concurrent rollup's commit.
       const results = await sql.transaction(txn => [
         txn`SELECT id FROM analysis_jobs WHERE id = ${jobId} FOR UPDATE`,
         rollup(txn),
@@ -482,8 +481,6 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
     return rowToJob(rows[0]);
   }
 
-  // The job lock serializes a chunk retry with a synthesis restart. Reopen the job and clear its old result
-  // in the same write that resets the chunks, so a later worker can safely finish before this request returns.
   async function resetChunksForRetry(jobId, chunkId = null) {
     const reset = q => q`
       WITH reset AS (
@@ -588,8 +585,6 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
       return rowToJob(rows[0]);
     },
 
-    // options.expectedStatus: the status the caller decided on. Any other status, unless it is already the target,
-    // means the job moved under the caller, and the update is refused with a 409.
     async updateJob(id, patch, options = {}) {
       await ensureSchema();
       const existing = await this.getJob(id);
@@ -626,8 +621,6 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
       if (!row) {
         const latest = await this.getJob(id);
         if (!latest) return null;
-        // A concurrent writer already moved the job to nextStatus, so this transition is a no-op:
-        // apply the patch over its row instead of failing a duplicate start or kick.
         if (latest.status === nextStatus) row = await writePatch(latest);
         if (!row) {
           if (!isValidStatusTransition(latest.status, nextStatus)) {
@@ -984,8 +977,6 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
       return rowToChunk(rows[0]);
     },
 
-    // Records that this worker is about to pay for the chunk's escalation call. The mark survives a reclaim, so a
-    // later attempt never bills that escalation again. 'lost' means another worker owns the chunk or its lease ran out.
     async markChunkEscalationStarted(jobId, chunkId, options = {}) {
       await ensureSchema();
       const rows = await sql`
@@ -1105,8 +1096,6 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
     async cancelJob(jobId, reason = null) {
       await ensureSchema();
       const cancelReason = reason || 'Job canceled by user.';
-      // One transaction: a failure after the status flip would otherwise leave live chunks on a job that a
-      // retried cancel short-circuits as already canceled. The sweeps re-check the status this transaction set.
       const buildCancelQueries = q => [q`
         UPDATE analysis_jobs
         SET status = 'canceled',
@@ -1193,10 +1182,6 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
       return rowToChunk(rows[0]);
     },
 
-    // Undoes a split that did not complete. The children were created by this worker and never abstracted, so they
-    // are removed (not marked failed): a failed child would keep counting in job and document rollups after the
-    // parent later succeeds unsplit, and re-marking it superseded would make a retried split skip it for good.
-    // Only pending children of a parent this worker still holds are removed.
     async discardSplitChunk(jobId, chunkId, { splitParentChunkId, workerId }) {
       await ensureSchema();
       const rows = await sql`
@@ -1382,8 +1367,6 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
         `;
       };
 
-      // The share lock on the job orders this split against cancelJob: a cancel that commits first makes the
-      // split a no-op, and one that starts after waits for the children so its chunk sweep fails them too.
       const supersedeParent = q => q`
         WITH live_job AS (
           SELECT id FROM analysis_jobs
@@ -1409,8 +1392,6 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
       let childRows;
       let parentRow;
       if (typeof sql.transaction === 'function') {
-        // Supersede first: it locks the parent, and each child insert then requires that this transaction
-        // superseded it (now() is the transaction start), so a lost lease commits no orphan children.
         const results = await sql.transaction(txn => [
           supersedeParent(txn),
           ...childList.map(child => buildChildUpsert(txn, child)),
@@ -1448,8 +1429,6 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
         || String(existing.abstractText || '') !== String(record.abstractText || '');
       const id = `abs_${randomUUID()}`;
       const resetSynthesis = abstractChanged && !options.preserveSynthesisPlan;
-      // One statement: the job row lock makes a concurrent merge either finish first, so the
-      // abstract is refused, or wait until the abstract lands and the stale opinion is gone.
       const rows = await sql`
         WITH job AS (
           SELECT id
@@ -2154,13 +2133,11 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
         const status = JOB_RESULT_STATUSES.has(payload.status) ? payload.status : 'complete';
         const warnings = Array.isArray(payload.warnings) ? payload.warnings : [];
         const failedDocuments = Array.isArray(payload.failedDocuments) ? payload.failedDocuments : [];
-        // A result whose status the job cannot take is refused, so the row and the job never disagree.
         if (!isValidStatusTransition(job.status, status)) return null;
         const nextPhase = job.status === status ? null
           : status === 'complete' ? 'complete'
           : status === 'partial_failed' ? 'complete with synthesis warnings'
           : 'synthesis failed';
-        // One statement: the guarded job update locks the row, and the result is written only if it matched.
         const rows = await sql`
           WITH saved_job AS (
             UPDATE analysis_jobs
@@ -2254,8 +2231,6 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
 
     async clearJobResult(jobId) {
       await ensureSchema();
-      // A discarded result must not leave the merge marked as attempted, or the next merge is refused. A merge
-      // that still holds its lease keeps the flag, so it cannot be billed twice.
       const rows = await sql`
         WITH removed AS (
           DELETE FROM job_results WHERE job_id = ${jobId} RETURNING id
@@ -2371,7 +2346,6 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
         ? await this.getJobResult(jobId)
         : null;
       const mergeLeaseExpiresAt = job.synthesisMergeLeaseExpiresAt ? Date.parse(job.synthesisMergeLeaseExpiresAt) : 0;
-      // The same rule claimSynthesisMerge uses: a lease with no expiry can be claimed, so it is not held.
       const mergeLeaseHeld = Boolean(job.synthesisMergeWorkerId && mergeLeaseExpiresAt > Date.now());
       const hasResultRow = Boolean(result || resultMeta);
       const { hasResult, mergeInProgress } = deriveSynthesisProgress({
@@ -2416,7 +2390,6 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
       if (TERMINAL_STATUSES.has(targetJob.status)) {
         throw new JobApiError('Cannot import continuation abstracts into a terminal job.', 409);
       }
-      // Imports run before uploads are finalized; after that, rollups and synthesis plans would not see them.
       if (!['created', 'uploading'].includes(targetJob.status)) {
         throw new JobApiError('Cannot import continuation abstracts after uploads are finalized.', 409);
       }

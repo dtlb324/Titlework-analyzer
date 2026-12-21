@@ -229,7 +229,6 @@ async function handleCreateChunk(req, res, requestId, store, jobId, documentId) 
   if (isTerminalJob(job)) {
     return res.status(409).json({ error: 'Cannot add chunks to a terminal job.', requestId });
   }
-  // Abstraction only reads uploaded chunks, so a chunk added after finalize would block synthesis forever.
   if (!UPLOAD_OPEN_STATUSES.has(job.status)) {
     return res.status(409).json({ error: 'Uploads for this job are already finalized.', requestId });
   }
@@ -265,7 +264,6 @@ async function handleChunkPatch(req, res, requestId, store, jobId, chunkId) {
   if (isTerminalJob(job)) {
     return res.status(409).json({ error: 'Cannot modify chunks on a terminal job.', requestId });
   }
-  // Abstraction reads the stored object once uploads are finalized, so its pointer must not change after.
   if (!UPLOAD_OPEN_STATUSES.has(job.status)) {
     return res.status(409).json({ error: 'Uploads for this job are already finalized.', requestId });
   }
@@ -308,7 +306,6 @@ async function handleFinalizeUploads(req, res, requestId, store, jobId) {
     chunk,
     usable: await chunkCanFinalize(chunk),
   }));
-  // runWithConcurrency turns a thrown storage check into an error item with no chunk; surface the real error.
   const storageFailure = checks.find(item => item.status === 'error');
   if (storageFailure) throw storageFailure.error;
   const invalidUploaded = checks.filter(item => !item.usable).map(item => item.chunk);
@@ -613,8 +610,6 @@ async function handleSynthesisProcess(req, res, requestId, store, jobId) {
   if (job.status === 'canceled' || job.status === 'complete') {
     return res.status(409).json({ error: job.status === 'canceled' ? 'Job has been canceled.' : 'Job is already complete.', requestId });
   }
-  // Planning writes a synthesis plan, so a job that cannot claim segments (still uploading or abstracting, or
-  // failed before /synthesis/start reopens it) must not reach it.
   if (!SYNTHESIS_WORK_STATUSES.includes(job.status)) {
     return res.status(409).json({ error: `Synthesis cannot run while the job is ${job.status}.`, requestId });
   }

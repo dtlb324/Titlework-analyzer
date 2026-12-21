@@ -1,6 +1,3 @@
-// Front page UI repairs from the PR 135 review: sticky-bar focus, completion subtitle,
-// phone queue padding, subtitle contrast, dropzone name, Recent Jobs hint reach.
-// Behavior runs the real inline script in the VM harness; CSS checks resolve the real stylesheet.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -13,7 +10,6 @@ const appJs = readFileSync(join(here, '../public/app.js'), 'utf8');
 const SAMPLE = readFileSync(join(here, 'fixtures/title-opinion-sample.md'), 'utf8');
 const css = readFileSync(join(here, '../public/app.css'), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
 
-// Flat, ordered rule list: { selectors, decls, media } with media '' for top level.
 function parseRules(source) {
   const rules = [];
   const walk = (text, media) => {
@@ -45,7 +41,6 @@ const mediaApplies = (media, width) => {
   const min = media.match(/min-width:\s*(\d+)px/);
   return (!max || width <= Number(max[1])) && (!min || width >= Number(min[1]));
 };
-// Winning value for a property on an element that carries `classes`, among simple class selectors.
 function resolveForClasses(classes, prop, width) {
   let best = null;
   RULES.forEach((rule, order) => {
@@ -159,8 +154,6 @@ test('U6 Recent Jobs: the disabled toolbar item stays focusable and hoverable so
   assert.equal(button.getAttribute('href'), '#/jobs');
   assert.equal(button.getAttribute('tabindex'), '0');
 });
-
-// ---- Front-page audit findings F01-F11 (report.md). Behavior runs the real inline script in the VM harness.
 
 const pdfFile = (name, body = '%PDF-1.4\n%%EOF\n') => new File([Buffer.from(body)], name, { type: 'application/pdf' });
 const rowCount = app => (app.getEl('fileList').innerHTML.match(/class="file-item/g) || []).length;
@@ -494,8 +487,6 @@ test('F07b durable runs: the leave warning stays on while a server job from this
   assert.doesNotMatch(app.run('KEEP_OPEN_NOTICE'), /worker loop|safely close/i);
 });
 
-// ---- Round 2: @buggy break-test findings BF1-BF8 on the F01-F11 fixes.
-
 const deferred = () => { let resolve; const promise = new Promise(r => { resolve = r; }); return { promise, resolve }; };
 const stageBarPad = width => {
   let value;
@@ -507,7 +498,6 @@ const stageBarPad = width => {
 };
 
 test('BF1 sticky Build bar: the page reserves scroll padding under the bar so focused queue controls are never covered', () => {
-  // Measured in Chrome: bar 60px tall + 12px gap on desktop; 66px + 8px on phones, about 20px more while reading.
   assert.ok(stageBarPad(1280) >= 80, `desktop scroll-padding-bottom ${stageBarPad(1280)} must clear a 72px bar`);
   assert.ok(stageBarPad(390) >= 104, `phone scroll-padding-bottom ${stageBarPad(390)} must clear the 94px reading-state bar`);
   assert.ok(stageBarPad(320) >= 104);

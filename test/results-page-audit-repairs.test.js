@@ -1,13 +1,8 @@
-// Regression tests for the result-page audit findings R01-R12 and the cross-page findings C01-C02.
-// Each runs the real inline script of public/index.html in the VM harness.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { StubElement, disposeAll, jsonResponse, loadIndex, makeJobServer, pngFile, tick } from './helpers/browser-index-harness.js';
-
-// The shared stub lacks removeAttribute (renderRecentJobsToolbar calls it); add it here so job loads can run.
-if (!StubElement.prototype.removeAttribute) StubElement.prototype.removeAttribute = function removeAttribute(k) { delete this[k]; };
+import { disposeAll, jsonResponse, loadIndex, makeJobServer, pngFile, tick } from './helpers/browser-index-harness.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const SAMPLE = readFileSync(join(here, 'fixtures/title-opinion-sample.md'), 'utf8');
@@ -16,7 +11,6 @@ const CSS = readFileSync(join(here, '../public/app.css'), 'utf8');
 const tests = [];
 function test(name, fn) { tests.push({ name, fn }); }
 
-// A response whose body is not JSON (an HTML error page, a proxy page).
 const textResponse = (status, text) => ({
   ok: status >= 200 && status < 300,
   status,
@@ -27,7 +21,6 @@ const textResponse = (status, text) => ({
 const squash = s => String(s).replace(/\s+/g, '');
 const deferred = () => { let resolve; const promise = new Promise(r => { resolve = r; }); return { promise, resolve }; };
 
-// ---- Fake jsPDF: records drawn text, pages and orientations; wraps text by a fixed glyph width.
 function fakeJsPdf() {
   const log = { texts: [], pages: [], saved: [] };
   class FakeDoc {
@@ -71,7 +64,6 @@ function fakeJsPdf() {
   return { log, jspdf: { jsPDF: FakeDoc } };
 }
 
-// Markdown -> the minimal node shapes downloadPDF walks (an `.analysis-card` with an `.ac` child list).
 function mdCardRoot(md) {
   const nodes = [];
   const blocks = md.split(/\n\s*\n/);
@@ -128,7 +120,6 @@ function pdfRun(md, setup) {
   return { app, log: pdf.log, all: pdf.log.texts.join('\n') };
 }
 
-// ---- R01: every wrapped line of every table cell reaches the PDF, and headers repeat on page breaks.
 test('R01 PDF tables draw every wrapped line of every cell and repeat the header row after a page break', () => {
   const md = `${SAMPLE}\n\n${BIG_CHAIN}\n`;
   const { log } = pdfRun(md);
@@ -145,7 +136,6 @@ test('R01 PDF tables draw every wrapped line of every cell and repeat the header
   assert.ok(log.texts.includes('Date'), 'header text is the source text, not the CSS-uppercased innerText');
 });
 
-// ---- R02: the PDF opens with the same completeness notices the page shows.
 test('R02 a partial job PDF carries the completeness notices and documents-analyzed count on page one', () => {
   const { all, app } = pdfRun(SAMPLE, (app, root) => {
     app.ctx.renderJobResults(
@@ -156,7 +146,6 @@ test('R02 a partial job PDF carries the completeness notices and documents-analy
     jobResults.querySelectorAll = root.querySelectorAll;
     app.ctx.__root = jobResults;
   });
-  // downloadPDF above used the plain root; run again from the job view's own element.
   const pdf = fakeJsPdf();
   app.ctx.jspdf = pdf.jspdf;
   app.ctx.downloadPDF({ rootElement: app.getEl('jobResults'), tractOverride: 'T' });
@@ -171,7 +160,6 @@ test('R02 a partial job PDF carries the completeness notices and documents-analy
   assert.ok(all.length > 0);
 });
 
-// ---- R11: a missing jsPDF shows an inline, retryable message instead of throwing.
 test('R11 Download PDF without jsPDF shows an inline alert with Retry that reloads the pinned script and exports', async () => {
   const app = loadIndex({ fetchImpl: async () => jsonResponse(404, {}) });
   const appended = [];
@@ -198,7 +186,6 @@ test('R11 Download PDF without jsPDF shows an inline alert with Retry that reloa
   assert.equal(pdf.log.saved.length, 1, 'export runs once the script loads');
 });
 
-// ---- R04: malformed loads end in a visible state with Retry; a missing result is "Result unavailable".
 test('R04 an HTML body, a job without status, and a missing result end in visible states with Retry', async () => {
   const bodies = { '/api/jobs/job_html': textResponse(200, '<html>Bad gateway</html>'), '/api/jobs/job_nostatus': jsonResponse(200, { job: { id: 'job_nostatus' } }) };
   const app = loadIndex({ fetchImpl: async url => bodies[url] || (url === '/api/jobs/job_done' ? jsonResponse(200, { job: { id: 'job_done', status: 'complete', totalDocuments: 3 } }) : jsonResponse(404, { error: 'No result.' })) });
@@ -220,7 +207,6 @@ test('R04 an HTML body, a job without status, and a missing result end in visibl
   assert.match(header, /id="jobDownloadPdfBtn"[^>]*title="[^"]+"/, 'and says why');
 });
 
-// ---- R05: reconnect status, 401 and 404 handling, and leaving the route stops the poller.
 function pollApp(responder) {
   const timers = [];
   const calls = [];
@@ -272,7 +258,6 @@ test('R05 leaving the job for Recent Jobs stops its poller: GET count stays flat
   assert.deepEqual(calls.slice(count), [], 'no GET or POST after leaving the job');
 });
 
-// ---- C01: one unauthorized handler; the ping only accepts a valid 200.
 test('C01 a 500 or rejected password ping never reveals the app and offers Retry', async () => {
   const app = loadIndex({ fetchImpl: async () => jsonResponse(500, { error: 'boom' }) });
   const ok = await app.ctx.checkPasswordRequired();
@@ -323,7 +308,6 @@ test('C01 a Build 401 routes to the shared handler and keeps the staged files', 
   assert.equal(app.run('files.length'), 1);
 });
 
-// ---- R03: the rename editor survives polling, closes on Save/Cancel/Escape, and keeps errors inline.
 test('R03 rename: polling keeps the editor; Escape, Cancel and a successful Save close it and return focus', async () => {
   let fail = false;
   const app = loadIndex({ fetchImpl: async (url, options = {}) => {
@@ -333,7 +317,6 @@ test('R03 rename: polling keeps the editor; Escape, Cancel and a successful Save
   const focused = [];
   app.getEl('jobRenameBtn').focus = () => focused.push('jobRenameBtn');
   const job = { id: 'job_n', status: 'abstracting', subjectTract: 'Old name' };
-  // The editor lives in the job view; a Save reply only closes it while that job's route is shown (round 2).
   app.ctx.location.hash = '#/job/job_n';
   app.ctx.renderJobHeader(job);
   assert.match(app.getEl('jobHeader').innerHTML, /id="jobRenameBtn"/, 'header renders');
@@ -357,7 +340,6 @@ test('R03 rename: polling keeps the editor; Escape, Cancel and a successful Save
   assert.match(app.getEl('jobHeader').innerHTML, /New name/, 'Save closes the editor; later renders show the new name');
 });
 
-// ---- R10: canceling another job does not reset the home workspace.
 test('R10 canceling a different job keeps the staged home file and shows the canceled job', async () => {
   let canceled = false;
   const app = loadIndex({ fetchImpl: async (url, options = {}) => {
@@ -375,7 +357,6 @@ test('R10 canceling a different job keeps the staged home file and shows the can
   assert.equal(app.run("loadRecentJobs().find(e => e.id === 'job_other').status"), 'canceled');
 });
 
-// ---- R06: follow-up shows a pending card, rejects empty answers inline, and never alerts.
 test('R06 job-view follow-up: pending Q card at once, empty answer is an inline retryable error, then an announced answer', async () => {
   const replies = [];
   const app = loadIndex({ fetchImpl: async url => (String(url).endsWith('/followup') ? (await replies.shift()) : jsonResponse(404, {})) });
@@ -428,7 +409,6 @@ test('R06 in-tab follow-up: Ask shows a pending label, the question waits on a p
   assert.equal(app.getEl('followupAskBtn').disabled, false);
 });
 
-// ---- R07: failure reasons in plain words, honest steppers, one completeness block, primary action first.
 test('R07 failed and canceled jobs: plain reason, Details for unknown codes, stepper never says Next', () => {
   const app = loadIndex({ fetchImpl: async () => jsonResponse(404, {}) });
   const failed = { id: 'job_x', status: 'failed', totalDocuments: 12, completedDocuments: 12, errorMessage: 'Synthesis attempt limit exceeded.' };
@@ -470,7 +450,6 @@ test('R07 partial results show one plain completeness block and lead with Retry;
   assert.match(confirms.join(' '), /replace the opinion/i);
 });
 
-// ---- R08: phone layout hooks: stacked owner rows, sticky first chain column, one-row action bar.
 test('R08 phone layout: owner cells carry stacking labels and the <=560px rules compact the header and bar', () => {
   const app = loadIndex({ fetchImpl: async () => jsonResponse(404, {}) });
   const html = app.ctx.renderResultsDashboard(app.ctx.parseTitleOpinion(SAMPLE), SAMPLE, { askInputId: 'jobFollowupInput' });
@@ -483,7 +462,6 @@ test('R08 phone layout: owner cells carry stacking labels and the <=560px rules 
   assert.match(phone, /\.rd-actionbar[^{]*\{[^}]*flex-wrap:\s*nowrap/, 'action bar stays one row');
 });
 
-// ---- R09: navigation for big results; export is independent of on-screen filters.
 test('R09 big results: section jump bar, chain filter with a count, and defects collapse above eight', () => {
   const app = loadIndex({ fetchImpl: async () => jsonResponse(404, {}) });
   const defects = ['## TITLE DEFECTS & CURATIVE REQUIREMENTS', '| # | Defect | Curative Needed | Source Doc |', '|---|---|---|---|'];
@@ -504,7 +482,6 @@ test('R09 big results: section jump bar, chain filter with a count, and defects 
   assert.match(html.split('<details class="rd-raw')[1], /Vol\. 190 p\. 270/, 'the full opinion the export reads keeps every row');
 });
 
-// ---- R12: Recent Jobs labels cached status, refreshes on demand, and removes entries.
 test('R12 Recent Jobs: "Last seen" labels, Refresh with concurrency 4 updates rows, 404 offers Remove, network errors leave rows', async () => {
   let inFlight = 0;
   let maxInFlight = 0;
@@ -538,11 +515,9 @@ test('R12 Recent Jobs: "Last seen" labels, Refresh with concurrency 4 updates ro
   assert.equal(stored.find(e => e.id === 'job_a').documentCount, 2);
 });
 
-// ---- C02: table semantics, a real summary heading, a labelled rename input, no closed-tooltip overflow.
 test('C02 semantics: captions, scoped headers, a summary heading, and the closed tooltip leaves layout', () => {
   const app = loadIndex({ fetchImpl: async () => jsonResponse(404, {}) });
   const html = app.ctx.renderResultsDashboard(app.ctx.parseTitleOpinion(SAMPLE), SAMPLE, {});
-  // The dashboard's owners and chain tables; the Full opinion text tables are covered by the round-2 C02 test.
   assert.equal((html.split('<details class="rd-raw')[0].match(/<caption/g) || []).length, 2, 'owners and chain tables have captions');
   assert.ok(!/<th(?=[\s>])(?![^>]*scope="col")[^>]*>/.test(html.split('<details class="rd-raw')[0]), 'every dashboard header cell has scope="col"');
   assert.match(html, /<h3 class="rd-eyebrow"[^>]*>Executive summary<\/h3>/);
@@ -550,11 +525,7 @@ test('C02 semantics: captions, scoped headers, a summary heading, and the closed
   assert.match(css, /\.recent-jobs-toolbar:not\(:hover\):not\(:focus-within\) \.recent-jobs-hint \{[^}]*display:\s*none/, 'closed tooltip takes no layout space');
 });
 
-// ======================================================================================================
-// Round 2: regression tests for the confirmed @buggy break-test findings on the round-1 repairs.
-// ======================================================================================================
-
-// A stricter fake jsPDF: like the real library, rect/text reject non-finite coordinates.
+// Real jsPDF rect() and text() throw on non-finite coordinates.
 function strictJsPdf() {
   const pdf = fakeJsPdf();
   const Base = pdf.jspdf.jsPDF;
@@ -576,8 +547,6 @@ const drawable = s => [...String(s)].every(ch => {
   return c === 10 || c === 9 || (c >= 0x20 && c <= 0x7e) || (c >= 0xa0 && c <= 0xff) || WIN_ANSI_EXTRA.includes(ch);
 });
 
-// Drives a real home Build in the VM against the fake durable backend: two files, one failed part,
-// server synthesis returning a truncated, partial result. Mirrors buggy-probes/home-run-export.mjs.
 const HOME_OPINION = `${SAMPLE}\n\nHOMEOPINIONMARKER.`;
 const HOME_RESULT = {
   finalTitleOpinion: HOME_OPINION,
@@ -602,7 +571,6 @@ function homeBuild({ holdAbstraction } = {}) {
   return { app, server, started, release: held.resolve };
 }
 
-// ---- R2-1 (R01 High): the home Download PDF reads only the home results, never other views' cards.
 test('R2 R01 home Download PDF exports only the home run, never a job opened since', () => {
   const app = loadIndex({ fetchImpl: async () => jsonResponse(404, {}) });
   const home = mdCardRoot('# Home opinion\n\nHOMEOPINIONMARKER.');
@@ -610,7 +578,6 @@ test('R2 R01 home Download PDF exports only the home run, never a job opened sin
   app.getEl('results').querySelectorAll = home.querySelectorAll;
   app.getEl('jobResults').querySelectorAll = foreign.querySelectorAll;
   app.ctx.document.querySelectorAll = sel => [...home.querySelectorAll(sel), ...foreign.querySelectorAll(sel)];
-  // Job B was opened (and rendered) after the home run finished.
   app.ctx.renderJobResults({ id: 'job_b', status: 'partial_failed', totalDocuments: 9, completedDocuments: 5, failedDocuments: 4 }, { finalTitleOpinion: SAMPLE, warnings: [], failedDocuments: [] });
   app.getEl('jobResults').querySelectorAll = foreign.querySelectorAll;
   let pdf = fakeJsPdf();
@@ -629,7 +596,6 @@ test('R2 R01 home Download PDF exports only the home run, never a job opened sin
   assert.doesNotMatch(text, /HOMEOPINIONMARKER/, 'a job export holds only its own job');
 });
 
-// ---- R2-2 (R02 High): a real home Build keeps its job/result metadata for the export's page-one notices.
 test('R2 R02 a partial home Build exports its completeness notices and Documents analyzed: 1 of 2', async () => {
   const { app } = homeBuild();
   await app.ctx.handleFiles([pngFile('deed-1.png', 'a'.repeat(40)), pngFile('deed-2.png', 'b'.repeat(40))]);
@@ -649,7 +615,6 @@ test('R2 R02 a partial home Build exports its completeness notices and Documents
   assert.ok(text.indexOf('Documents analyzed') < text.indexOf('HOMEOPINIONMARKER'), 'notices sit on page one, before the opinion');
 });
 
-// ---- R2-3 (R01 High): md() keeps the last table row at EOF and the paragraph after a table; text nodes export.
 test('R2 R01 md() renders an EOF table row and prose after a table; the exporter draws loose text nodes', () => {
   const app = loadIndex({ fetchImpl: async () => jsonResponse(404, {}) });
   const defectsOnly = app.ctx.md('## TITLE DEFECTS & CURATIVE REQUIREMENTS\n\n| # | Defect | Curative Needed | Source Doc |\n|---|---|---|---|\n| D1 | No probate of record. | Obtain probate and heirship TAILDEFECT. | Doc 2 |');
@@ -661,7 +626,6 @@ test('R2 R01 md() renders an EOF table row and prose after a table; the exporter
   assert.match(tail, /<p>Sentence tail SENTENCETAIL\.<\/p>/, 'prose after a table is a paragraph');
   const fallback = app.ctx.md('The model returned prose instead of the required sections.\n\n## Notes\n- Owner list unavailable\n\n| a | b |\n|---|---|\n| 1 | 2 |');
   assert.match(fallback, /<td>1<\/td><td>2<\/td>/, 'the fallback card renders its final row');
-  // A text node directly inside the opinion card is drawn too.
   const root = mdCardRoot('# Opinion\n\nFirst.');
   const ac = root.querySelectorAll('.analysis-card')[0].querySelector('.ac');
   ac.childNodes.push({ nodeType: 3, textContent: 'Loose text node LOOSETEXTTAIL.' });
@@ -671,7 +635,6 @@ test('R2 R01 md() renders an EOF table row and prose after a table; the exporter
   assert.match(pdf.log.texts.join(' '), /LOOSETEXTTAIL/);
 });
 
-// ---- R2-4 (R01 High): characters Helvetica cannot draw become ?, are counted, and page one says so.
 test('R2 R01 Unicode owner names: undrawable characters become ? with a page-one notice, Latin-1 stays intact', () => {
   const md = '# Unicode\n\n| Owner | Interest |\n|---|---|\n| José Muñoz | 1/4 |\n| 李明 Trust | 1/4 |\n| Łukasz Żółć | 1/4 |\n| O’Connor & Sons | 1/4 |\n\nTail UNICODETAIL.';
   const { log } = pdfRun(md);
@@ -687,7 +650,6 @@ test('R2 R01 Unicode owner names: undrawable characters become ? with a page-one
   assert.deepEqual(bad, [], 'every drawn string is drawable in Helvetica');
 });
 
-// ---- R2-5 (R01 Med): an unbreakable reference gets finite widths and every character survives.
 test('R2 R01 a very long unbroken recording reference exports in full with finite widths', () => {
   const ref = 'Vol.41p.' + Array.from({ length: 130 }, (_, i) => 207 + i).join('-');
   const md = `# Long reference\n\n| Ref | Owner | Interest |\n|---|---|---|\n| ${ref} | Smith | 1/16 |\n\nUNBROKENTAIL.`;
@@ -701,7 +663,6 @@ test('R2 R01 a very long unbroken recording reference exports in full with finit
   assert.ok(hay.includes('UNBROKENTAIL'));
 });
 
-// ---- R2-6 (R03 Med): a rename answered after the reader moved to another job only updates the cache.
 test('R2 R03 a late rename for job A updates A in Recent Jobs but leaves job B header, editor and focus alone', async () => {
   const patch = deferred();
   const { app } = pollApp(async (url, options = {}) => {
@@ -734,7 +695,6 @@ test('R2 R03 a late rename for job A updates A in Recent Jobs but leaves job B h
   assert.equal(app.run("loadRecentJobs().find(e => e.id === 'job_a').tractDescription"), 'LATE A NAME', 'A is updated in the cache');
 });
 
-// ---- R2-7 (R03 Med): renaming another job never overwrites the home run's resume record.
 test('R2 R03 renaming another job while home runs a browser job keeps the last-job record and its driver', async () => {
   const app = loadIndex({ fetchImpl: async (url, options = {}) => (options.method === 'PATCH'
     ? jsonResponse(200, { job: { id: 'job_complete', status: 'complete', subjectTract: 'renamed other' } })
@@ -750,7 +710,6 @@ test('R2 R03 renaming another job while home runs a browser job keeps the last-j
   assert.equal(app.run('activeJobId'), 'job_running');
 });
 
-// ---- R2-8 (R03 Low): one Save in flight per editor.
 test('R2 R03 pressing Enter twice while Save is pending sends one PATCH', async () => {
   const gate = deferred();
   let patches = 0;
@@ -771,7 +730,6 @@ test('R2 R03 pressing Enter twice while Save is pending sends one PATCH', async 
   assert.equal(patches, 1);
 });
 
-// ---- R2-9 (R04 Med): a failed re-fetch of a shown result, 404 included, keeps the opinion under a banner.
 test('R2 R04 a 404 on re-fetching a shown result keeps the opinion and says the saved result was not found', async () => {
   let status = 200;
   const app = loadIndex({ fetchImpl: async url => {
@@ -795,7 +753,6 @@ test('R2 R04 a 404 on re-fetching a shown result keeps the opinion and says the 
   }
 });
 
-// ---- R2-10 (R04 Med): a response for another job id is rejected, never painted or remembered.
 test('R2 R04 a job response whose id differs from the requested job shows the load problem with Retry', async () => {
   const { app, calls } = pollApp(async url => {
     if (url === '/api/jobs/job_complete') return jsonResponse(200, { job: { id: 'job_wrong', status: 'complete', subjectTract: 'Wrong job' } });
@@ -809,7 +766,6 @@ test('R2 R04 a job response whose id differs from the requested job shows the lo
   assert.doesNotMatch(header, /Wrong job/);
   assert.equal(calls.filter(c => c.includes('job_wrong')).length, 0, 'no request for the other job');
   assert.equal(app.run("loadRecentJobs().some(e => e.id === 'job_wrong')"), false, 'not remembered');
-  // A poll answer for another job is not painted either.
   app.ctx.location.hash = '#/job/job_run';
   await app.ctx.loadJobView('job_run');
   const state = app.run('activeJobPollState');
@@ -818,7 +774,6 @@ test('R2 R04 a job response whose id differs from the requested job shows the lo
   assert.doesNotMatch(app.getEl('jobHeader').innerHTML, /Other job title/);
   assert.equal(Boolean(state.lastJob && state.lastJob.id === 'job_other'), false, 'the other job is not remembered as this poll');
   assert.match(app.getEl('jobConnStatus').textContent, /Connection lost/, 'an unreadable poll reply counts as a failed poll');
-  // An action reply naming another job is shown as an unreadable reply, never applied.
   app.ctx.fetch = async () => jsonResponse(200, { job: { id: 'job_other', status: 'abstracting' } });
   app.run('stopJobPoller()');
   await app.run("runJobAction({ id: 'job_run', status: 'abstracting', failedDocuments: 1 }, '/retry-failed')");
@@ -826,7 +781,6 @@ test('R2 R04 a job response whose id differs from the requested job shows the lo
   assert.equal(app.run("loadRecentJobs().some(e => e.id === 'job_other')"), false);
 });
 
-// ---- R2-11 (R05 Med): a poller that lost its route never sends the workflow kick it was waiting to send.
 test('R2 R05 leaving for Recent Jobs while the fifth stalled status GET is pending sends no workflow POST', async () => {
   let statusGets = 0;
   const held = deferred();
@@ -855,7 +809,6 @@ test('R2 R05 leaving for Recent Jobs while the fifth stalled status GET is pendi
   assert.deepEqual(calls.filter(c => c.startsWith('POST')), [], 'no workflow kick after leaving');
 });
 
-// ---- R2-12 (R05 Med): Home keeps the poller of the run this tab is driving.
 test('R2 R05 a real home Build keeps its run-scoped poller through Recent Jobs and back Home', async () => {
   const { app, server, started, release } = homeBuild({ holdAbstraction: true });
   await app.ctx.handleFiles([pngFile('deed-1.png', 'a'.repeat(40)), pngFile('deed-2.png', 'b'.repeat(40))]);
@@ -877,7 +830,6 @@ test('R2 R05 a real home Build keeps its run-scoped poller through Recent Jobs a
   await run;
 });
 
-// ---- R2-13 (R06 Med): a home follow-up that fails (500 or abort) keeps the question with Ask again.
 test('R2 R06 a home follow-up 500 or aborted fetch keeps the question as one inline Ask again card', async () => {
   for (const mode of ['500', 'abort']) {
     const app = loadIndex({ fetchImpl: async url => {
@@ -900,7 +852,6 @@ test('R2 R06 a home follow-up 500 or aborted fetch keeps the question as one inl
   }
 });
 
-// ---- R2-14 (R11 Low): one tracked jsPDF loader; retries never stack script tags.
 test('R2 R11 three blocked retries then success leave exactly one jsPDF script tag', () => {
   const app = loadIndex({ fetchImpl: async () => jsonResponse(404, {}) });
   const SRC = '/vendor/jspdf/jspdf.umd.min.js';
@@ -940,7 +891,6 @@ test('R2 R11 three blocked retries then success leave exactly one jsPDF script t
   assert.equal(jsTags().length, 1, 'exactly one jsPDF script tag after success');
 });
 
-// ---- R2-15 (C02 Low): the shared markdown table path carries a caption and scoped headers.
 test('R2 C02 fallback and Full opinion text tables have a visually hidden caption and scope="col" headers', () => {
   const app = loadIndex({ fetchImpl: async () => jsonResponse(404, {}) });
   const fallback = app.ctx.md('The model returned prose instead of the required sections.\n\n## Notes\n- Owner list unavailable\n\n| a | b |\n|---|---|\n| 1 | 2 |');

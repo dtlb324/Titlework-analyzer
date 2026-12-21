@@ -1517,7 +1517,6 @@ test('processChunkAbstraction stops before the escalation call when its lease wa
     blobLoader: async chunk => ({ bytes: Buffer.from(chunk.id), mediaType: chunk.mediaType }),
     modelClient: async request => {
       models.push(request.model);
-      // Another worker takes the chunk while the first call is in flight.
       store.chunks.set('chk_lease_lost', {
         ...store.chunks.get('chk_lease_lost'),
         abstractionWorkerId: 'wkr_thief',
@@ -1799,7 +1798,10 @@ test('Bug fix: split child checksumSha256 matches child PDF bytes', async () => 
   }
 });
 
-test('Bug fix: partial PDF split marks created children failed when supersede fails', async () => {
+test('Partial PDF split discards children when supersede fails', () => checkSplitCleanup(true));
+test('Partial PDF split fails children when discard is unavailable', () => checkSplitCleanup(false));
+
+async function checkSplitCleanup(canDiscard) {
   const wholeChunk = {
     ...makeChunk({ id: 'chk_partial_split', sizeBytes: 1_200_000 }),
     pageStart: 1,
@@ -1820,6 +1822,12 @@ test('Bug fix: partial PDF split marks created children failed when supersede fa
     return child;
   };
   store.markChunkAbstractionSplitSuperseded = async () => null;
+  if (canDiscard) store.discardSplitChunk = async (_jobId, childId, { splitParentChunkId }) => {
+    const child = store.chunks.get(childId);
+    if (!child || child.splitParentChunkId !== splitParentChunkId || child.abstractionStatus !== 'pending') return null;
+    store.chunks.delete(childId);
+    return child;
+  };
 
   const { PDFDocument } = await import('pdf-lib');
   const pdf = await PDFDocument.create();
@@ -1839,9 +1847,11 @@ test('Bug fix: partial PDF split marks created children failed when supersede fa
 
   assert(createCalls === 2, `Expected two children before supersede failure, got ${createCalls}`);
   assert(result.status === 'failed' || result.status === 'retry_wait', `Expected failure after split supersede miss, got ${result.status}`);
-  const failedChildren = [...store.chunks.values()].filter(chunk => chunk.splitParentChunkId === 'chk_partial_split' && chunk.abstractionStatus === 'failed');
-  assert(failedChildren.length === 2, `Expected created split children to be marked failed, got ${failedChildren.length}`);
-});
+  const remainingChildren = [...store.chunks.values()].filter(chunk => chunk.splitParentChunkId === 'chk_partial_split');
+  assert(remainingChildren.length === (canDiscard ? 0 : 2), `Unexpected remaining child count: ${remainingChildren.length}`);
+  assert(remainingChildren.every(child => child.abstractionStatus === 'failed' && child.abstractionErrorType === 'storage_error'),
+    'Children that cannot be discarded must be marked failed');
+}
 
 test('Phase 4: /abstraction/process drains another batch when /abstraction/start hits its budget', async () => {
   const store = createMemoryPhase3Store([
@@ -1898,7 +1908,6 @@ test('Priority 6: computePdfSplitRanges and splitPdfChunk add 1-page overlap for
 
   const { PDFDocument } = await import('pdf-lib');
 
-  // Verify actual split PDF page counts on a 4-page PDF and grouping order in groupAbstractsByDocument.
   const pdf4 = await PDFDocument.create();
   for (let i = 0; i < 4; i++) pdf4.addPage([200, 200]);
   const bytes4 = Buffer.from(await pdf4.save());
@@ -1951,7 +1960,6 @@ test('Priority 6: computePdfSplitRanges and splitPdfChunk add 1-page overlap for
   nodeAssert.equal(grouped.length, 1);
   assert(grouped[0].abstract.indexOf('**Pages 1-2:**') < grouped[0].abstract.indexOf('**Pages 2-4:**'), 'Expected overlapping split chunks ordered cleanly by pageStart');
 
-  // Verify 2-page PDF splits into 1-page children which then fail rather than recursing infinitely.
   const pdf2 = await PDFDocument.create();
   pdf2.addPage([200, 200]);
   pdf2.addPage([200, 200]);
@@ -2487,7 +2495,6 @@ test('lease (solo): lease stolen before the escalation => no Sonnet call, stale,
     modelClient: async req => {
       calls.push(req.model);
       if (!req.escalation) {
-        // Worker B reclaims the chunk while the slow Tier-1 call runs.
         store.chunks.set('chk_solo_lost', { ...store.chunks.get('chk_solo_lost'), abstractionWorkerId: 'wkr_B' });
         return { text: FLAGGED_TIER1, model: 'gemini-3.1-flash-lite', usage: {} };
       }
@@ -2859,7 +2866,6 @@ test('Bundle B: solo Gemini non-CSV abstraction sends SOLO_ABSTRACT_RESPONSE_SCH
     else process.env.ABSTRACTION_ESCALATION_ENABLED = prevEsc;
   }
 
-  // Also check clean solo JSON formats cleanly to canonical 18-line abstract without escalating.
   const store2 = createMemoryPhase3Store([makeChunk({ id: 'chk_solo_fmt', sizeBytes: visualPdfBytes.byteLength })]);
   await processChunkAbstraction(store2.chunks.get('chk_solo_fmt'), {
     store: store2,
@@ -2897,7 +2903,6 @@ test('Bundle B: solo Gemini non-CSV abstraction sends SOLO_ABSTRACT_RESPONSE_SCH
   assert(savedFmt.includes('AFTER-ACQUIRED TITLE: no'), 'Expected AFTER-ACQUIRED TITLE label');
   assert(savedFmt.includes('FRACTION CONVEYED: an undivided 1/2 mineral interest'), 'Expected FRACTION CONVEYED label');
 
-  // CSV solo chunks must NOT attach SOLO_ABSTRACT_RESPONSE_SCHEMA.
   const csvStore = createMemoryPhase3Store([makeChunk({ id: 'chk_csv_no_schema', mediaType: 'text/csv', originalFilename: 'owners.csv', sizeBytes: 40 })]);
   const csvReqs = [];
   await processChunkAbstraction(csvStore.chunks.get('chk_csv_no_schema'), {
@@ -2912,7 +2917,6 @@ test('Bundle B: solo Gemini non-CSV abstraction sends SOLO_ABSTRACT_RESPONSE_SCH
   });
   assert(!('responseSchema' in csvReqs[0]), 'CSV solo chunk must omit SOLO_ABSTRACT_RESPONSE_SCHEMA');
 
-  // OpenRouter-routed solo Gemini chunks must NOT attach SOLO_ABSTRACT_RESPONSE_SCHEMA.
   const prevProvider = process.env.MODEL_PROVIDER;
   process.env.MODEL_PROVIDER = 'openrouter';
   try {

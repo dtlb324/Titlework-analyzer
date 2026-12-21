@@ -101,7 +101,6 @@ export async function invokeAnthropicModelStream(request, options = {}) {
       const data = await response.json().catch(() => ({}));
       const error = new Error(extractProviderErrorMessage(data?.error, `Anthropic request failed (HTTP ${response.status}).`));
       error.status = response.status;
-      // Read by the abstraction and synthesis retry backoff (seconds or an HTTP date).
       error.retryAfter = response.headers?.get?.('retry-after') ?? null;
       throw error;
     }
@@ -157,14 +156,12 @@ export async function invokeAnthropicModel(request, options = {}) {
       signal: timeout.signal,
     });
     const data = await response.json().catch(err => {
-      // A 200 whose body cannot be read is a failed call, not an empty reply.
       if (response.ok) throw err;
       return {};
     });
     if (!response.ok) {
       const error = new Error(extractProviderErrorMessage(data?.error, `Anthropic request failed (HTTP ${response.status}).`));
       error.status = response.status;
-      // Read by the abstraction and synthesis retry backoff (seconds or an HTTP date).
       error.retryAfter = response.headers?.get?.('retry-after') ?? null;
       throw error;
     }
@@ -215,13 +212,9 @@ async function invokeOpenRouterModelStream(request, options = {}) {
       signal: timeout.signal,
     });
     if (!response.ok) {
-      // Only drain the body as JSON on the error path. On success the body is an
-      // SSE stream that must be handed to consumeOpenRouterMessageStream untouched —
-      // calling response.json() here would consume the stream and yield empty text.
       const data = await response.json().catch(() => ({}));
       const error = new Error(extractProviderErrorMessage(data?.error, `OpenRouter request failed (HTTP ${response.status}).`));
       error.status = response.status;
-      // Read by the abstraction and synthesis retry backoff (seconds or an HTTP date).
       error.retryAfter = response.headers?.get?.('retry-after') ?? null;
       throw error;
     }
@@ -267,7 +260,6 @@ export async function invokeModel(request, options = {}) {
 
   if (isGeminiModel(model)) {
     const result = await invokeGeminiGenerateContent(request, options);
-    // Gemini's token-limit stop is 'MAX_TOKENS'; report it in the shared 'max_tokens' vocabulary. Other reasons pass through.
     return result.stopReason === 'MAX_TOKENS' ? { ...result, stopReason: 'max_tokens' } : result;
   }
 

@@ -1,5 +1,3 @@
-// PR 135 repair prototype tests. Same style as test/results-dashboard.test.js; paste into that file
-// (before the runner) when the repairs land. They run against the real inline script in the VM harness.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -22,7 +20,6 @@ const OPINION = ({ summary = '- Summary line.', chain = `${CH}\n| 1 | 1901 | Pat
   `## EXECUTIVE SUMMARY\n${summary}\n## CHAIN OF TITLE\n${chain}\n## TITLE DEFECTS & CURATIVE REQUIREMENTS\n${defects}\n## FINAL OWNERSHIP DETERMINATION\n${ownerHeader}\n${owners}\n`;
 const HALF_OWNERS = '| A | 7/8 | none | none |\n| B | 1/8 | none | D1 |';
 
-// ---- 1. Negation and bounds in the stated percent
 const CLAIMS = [
   ['plain', '- Mineral title is 87.5% reconciled.', 'stated', 87.5],
   ['intensifier is not a hedge', '- Only 87.5% reconciled.', 'stated', 87.5],
@@ -131,7 +128,6 @@ test('N1 the sample opinion is unchanged', () => {
   assert.equal(s.summaryPct, 87.5);
 });
 
-// ---- 2. Prose and uncertain defects
 const PROSE_OPINION = (defectLines, summary = '- Mineral title is 100% reconciled.') =>
   `## EXECUTIVE SUMMARY\n${summary}\n## TITLE DEFECTS & CURATIVE REQUIREMENTS\n${defectLines}\n## FINAL OWNERSHIP DETERMINATION\n${RH}\n| B | 1/1 | none | D1 |\n`;
 
@@ -193,7 +189,6 @@ test('N2 wrapped bullets read as one defect text', () => {
   assert.deepEqual(p.defectProse, ['D1: Missing deed requires a corrective deed.']);
 });
 
-// ---- 3. Nested headings
 test('N3 a deeper heading inside qualifications keeps its text', () => {
   const p = parse(`## EXECUTIVE SUMMARY\n- ok\n## FINAL OWNERSHIP DETERMINATION\n| Owner | Decimal |\n|---|---|\n| A | 1.00000000 |\n## OPINION QUALIFICATIONS\n### Missing records\nThis opinion excludes outstanding recorded liens.\n`);
   assert.match(p.qualifications.map(q => q.text).join(' | '), /excludes outstanding recorded liens/);
@@ -220,7 +215,6 @@ test('N3 same-level unknown headings still close a section; section names still 
   assert.equal(switched.owners.length, 1);
 });
 
-// ---- 4. Mixed defect references
 const SUBJECT = cell => parse(OPINION({ defects: `${DH}\n| D1 | A | B | Doc 1 |\n| D2 | C | D | Doc 2 |`, owners: `| A | 1/1 | none | ${cell} |` })).owners[0];
 
 test('N4 defect ids keep their free text, and free text keeps its ids', () => {
@@ -252,7 +246,6 @@ test('N4 the owners table shows the chip and the extra text together', () => {
   assert.match(html.split('<details class="rd-raw')[0], /rd-chip d[^>]*>D1<\/span><\/span> unreleased 1937 mortgage/);
 });
 
-// ---- 5. Fraction / decimal conflict and negative shares
 const OWN = (rows, header = '| Owner | Reconciled Interest | Decimal | Royalty/NPRI | Subject To |') => `## EXECUTIVE SUMMARY\n- ok\n## FINAL OWNERSHIP DETERMINATION\n${header}\n|---|---|---|---|---|\n${rows.join('\n')}\n`;
 
 test('N5 a fraction that disagrees with its decimal is unreadable, never "sums to whole"', () => {
@@ -305,7 +298,6 @@ test('N5 a royalty-only row with a zero decimal and zero interest is still royal
   assert.equal(o.issue, '');
 });
 
-// ---- 6. Unsafe chain matching
 const citeOf = (md, id = 'D1') => {
   const html = render(md);
   const card = html.split('<article class="rd-dcard').slice(1).find(c => c.includes(`>${id}<`));
@@ -404,7 +396,6 @@ test('N6 a full recording reference (volume and page) still links, even beside a
   assert.equal(citeOf(md, 'D2'), 1);
 });
 
-// ---- 8. Hostile input stays linear
 test('N8 long hostile cells and summaries parse in well under a second', () => {
   const N = 100000;
   const time = md => { const t0 = Date.now(); parse(md); return Date.now() - t0; };
@@ -415,7 +406,6 @@ test('N8 long hostile cells and summaries parse in well under a second', () => {
   assert.ok(time(`## EXECUTIVE SUMMARY\n- ok\n## FINAL OWNERSHIP DETERMINATION\n| Owner | Interest | Subject To |\n|---|---|---|\n| A | 1/1 | D${' '.repeat(N)}x |\n`) < 1500, 'subject cell with a long whitespace run');
 });
 
-// ---- 7. Stale follow-up
 test('N7 a follow-up that finishes after the opinion changed redraws the new opinion, and marks the answer', async () => {
   let release;
   const gate = new Promise(r => { release = r; });
@@ -450,7 +440,6 @@ test('N7 an answer to the draft on screen is not marked stale', async () => {
   assert.doesNotMatch(run.getEl('jobFollowupHistory').innerHTML, /earlier draft/);
 });
 
-// ---- 9. Qualified and negated summaries never become a clean figure
 const QUALIFIED_SUMMARIES = [
   ['not currently', '- Title is not currently 100% reconciled.'],
   ['not yet fully', '- Title is not yet fully 100% reconciled.'],
@@ -486,7 +475,6 @@ test('N9 plain and denied-bound figures stay stated', () => {
   assert.equal(parse(OPINION({ summary: '- No unreconciled interest remains.', owners: HALF_OWNERS })).stats.summaryClaim.state, 'none');
 });
 
-// ---- 10. Section headings keep their place and their text
 const CHAIN_ROW = '| 1 | 1901 | Patent | V1 p2 | State | A | 1/1 | A: 1/1 | NONE |';
 const E_OWNERS = `## FINAL OWNERSHIP DETERMINATION\n${RH}\n| A | 1/1 | none | none |\n`;
 
@@ -517,7 +505,6 @@ test('N10 a heading that only repeats its own section name adds no text', () => 
   assert.equal(p.stats.defectsState, 'none');
 });
 
-// ---- 11. A late follow-up answer keeps what the reader typed next
 test('N11 a late answer clears its own question but not a newer one typed while waiting', async () => {
   let release;
   const gate = new Promise(r => { release = r; });
@@ -543,7 +530,6 @@ test('N11 an unchanged question is still cleared after its answer', async () => 
   assert.equal(run.getEl('jobFollowupInput').value, '');
 });
 
-// ---- 12. Round 3: a hedge word in another clause does not qualify the figure
 const UNRELATED_HEDGES = [
   ['"Although not all..." preamble', '- Although not all instruments were recorded in order, title is 100% reconciled.'],
   ['"Over the 1901-2020 chain" preamble', '- Over the 1901-2020 chain, title is 100% reconciled.'],
@@ -576,7 +562,6 @@ test('N12 a hedge in the same clause as the figure still qualifies it', () => {
   }
 });
 
-// ---- 13. Round 3: a one-place decimal agrees with a fraction it rounds from
 test('N13 a one-place decimal agrees with the fraction it rounds', () => {
   for (const [frac, dec] of [['1/3', '0.3'], ['2/3', '0.7'], ['1/6', '0.2'], ['1/2', '0.5']]) {
     const o = parse(OWN([`| A | ${frac} | ${dec} | none | none |`])).owners[0];
@@ -591,7 +576,6 @@ test('N13 a one-place decimal still conflicts with a fraction it does not round'
   }
 });
 
-// ---- 14. Round 3: a qualifications heading nested under another section
 test('N14 "### Qualifications and Limitations" under owners keeps its notes as qualifications', () => {
   const md = `## EXECUTIVE SUMMARY\n- ok\n## FINAL OWNERSHIP DETERMINATION\n${RH}\n| A | 1/1 | none | none |\n### Qualifications and Limitations\n- Assumes Doc 3 is genuine.\n`;
   const p = parse(md);
@@ -610,7 +594,6 @@ test('N14 "### Limitations and Qualifications" and "### Limitations" under defec
   }
 });
 
-// ---- 15. Round 3: repeated percent claims in one sentence stay linear
 test('N15 a sentence of 32000 percent claims renders in well under a second', () => {
   const md = OPINION({ summary: `- ${'Title is 50% reconciled, '.repeat(32000)}done.`, owners: HALF_OWNERS });
   const t0 = Date.now();

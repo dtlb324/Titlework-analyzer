@@ -1,4 +1,3 @@
-
 import { isInvalidJobStatusTransition } from './jobs.js';
 import { clampInt } from './config-utils.js';
 import { ABSTRACTION_WAVE_RAW_BYTES, abstractionReadLimit, defaultBlobLoader, processChunkAbstraction } from './abstraction.js';
@@ -107,8 +106,6 @@ export async function enqueueAbstractionJob(jobId, options = {}) {
   }
   const enqueueable = ['ready', 'queued', 'planning', 'partial_failed', 'failed'];
   if (store.updateJob && enqueueable.includes(job.status)) {
-    // A finished (partial_)failed job with nothing to run has no abstraction to start; reopening it would let the
-    // rollup below move it to synthesizing beside its saved result, or reset its completion time and phase.
     if (['partial_failed', 'failed'].includes(job.status) && store.getAbstractionStatus) {
       const current = await getAbstractionSnapshot(store, jobId);
       if ((current.pending + current.processing + current.retry_wait) === 0) return current;
@@ -118,8 +115,6 @@ export async function enqueueAbstractionJob(jobId, options = {}) {
     } catch (error) {
       if (!isInvalidJobStatusTransition(error)) throw error;
     }
-    // With no runnable chunks nothing else rolls the job forward, and no worker query lists an abstracting job
-    // without pending work, so settle it from the chunk counts now.
     await refreshAbstractionRollup(store, jobId);
   }
   return await getAbstractionSnapshot(store, jobId);
@@ -459,7 +454,6 @@ export async function enqueueSynthesisJob(jobId, options = {}) {
       if (!isInvalidJobStatusTransition(error)) throw error;
     }
   } else if (!atomicRestart && store.updateJob && (job.status === 'failed' || resumeFromPartialFailed)) {
-    // A retry that reopened the job since it was read wins; this start then gets a 409 instead of resuming it.
     try {
       await store.updateJob(jobId, {
         status: 'synthesizing',
@@ -509,8 +503,6 @@ export async function processSynthesisBatch(jobId, options = {}) {
     leaseMs: options.leaseMs ?? Math.max(60_000, DEFAULT_LEASE_MS),
     staleLeaseMs: options.staleLeaseMs ?? DEFAULT_STALE_LEASE_MS,
   };
-  // The synthesis retry budget comes from options.config / SYNTHESIS_MAX_ATTEMPTS inside processSynthesisJob.
-  // options.maxAttempts and ABSTRACTION_MAX_ATTEMPTS are the abstraction budget and must not apply here.
   const result = await processSynthesisJob(jobId, {
     ...options,
     store,
@@ -600,7 +592,6 @@ export async function retryFailedAbstractionChunks(jobId, options = {}) {
     error.statusCode = 409;
     throw error;
   }
-  // Retrying would move a synthesizing job back to abstracting under a merge that may already be billed.
   if (job.status === 'synthesizing') {
     const error = new Error('Failed chunks cannot be retried while synthesis is running.');
     error.statusCode = 409;
@@ -619,7 +610,6 @@ export async function retryFailedAbstractionChunks(jobId, options = {}) {
     }
   }
   if (reset === 0) {
-    // A synthesis start or restart that took the job row first leaves nothing to reset: this retry lost the race.
     const latest = await store.getJob(jobId);
     if (latest && (isJobCanceled(latest) || ['complete', 'synthesizing'].includes(latest.status))) {
       const error = new Error('Job changed before failed chunks could be retried.');

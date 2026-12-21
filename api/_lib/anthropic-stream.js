@@ -1,4 +1,3 @@
-
 // Anthropic's documented error types, mapped to the HTTP status the non-streaming API would have returned.
 const ANTHROPIC_STREAM_ERROR_STATUS = {
   invalid_request_error: 400,

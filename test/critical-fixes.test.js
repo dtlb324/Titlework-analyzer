@@ -14,12 +14,8 @@ import {
 } from '../api/_lib/synthesis.js';
 import { createPostgresJobStore } from '../api/_lib/jobs.js';
 import jobPathHandler from '../api/jobs/[...path].js';
-import { disposeAll, jsonResponse, loadIndex, makeJobServer, pngFile, StubElement, tick } from './helpers/browser-index-harness.js';
+import { disposeAll, jsonResponse, loadIndex, makeJobServer, pngFile, tick } from './helpers/browser-index-harness.js';
 import { createPgliteSql } from './helpers/pglite-sql.js';
-
-if (!StubElement.prototype.removeAttribute) {
-  StubElement.prototype.removeAttribute = function removeAttribute(k) { delete this[k]; };
-}
 
 const tests = [];
 function test(name, fn) {
@@ -43,8 +39,6 @@ function makeGoodOpinion(note = 'All clear.') {
     'Based strictly on the submitted abstracts; verify county deed records, probate indexes, and unreleased liens prior to closing or royalty distribution.',
   ].join('\n');
 }
-
-// ---- Critical #1: Shared GCS rate limiter count-drop bypass, window bleed, fail-closed refresh, and readOpsJson CAS ----
 
 test('Critical #1a: shared rate limiter flushes buffered counts across >1s pauses instead of dropping them', async () => {
   const realNow = Date.now;
@@ -72,7 +66,6 @@ test('Critical #1a: shared rate limiter flushes buffered counts across >1s pause
   };
   try {
     let blocked = 0;
-    // Send 5 bursts of 5 requests (25 total) separated by >1s pauses against a 10-req/min limit.
     for (let burst = 0; burst < 5; burst++) {
       for (let i = 0; i < 5; i++) {
         const over = await mutateSharedRateLimit({
@@ -123,17 +116,14 @@ test('Critical #1b: shared rate limiter does not bleed expired-window buffered c
     },
   };
   try {
-    // Request 1 starts window at t=0 (flushed); requests 2..6 buffer near end of 60s window.
     await mutateSharedRateLimit({ scope: 'jobs', ip: '198.51.100.11', windowMs: 60_000, update: e => { e.count += 1; } });
     fakeNow += 59_500;
-    // Flush at t=59.5s (still same window), then buffer 5 requests at t=59.6s..59.8s.
     await mutateSharedRateLimit({ scope: 'jobs', ip: '198.51.100.11', windowMs: 60_000, update: e => { e.count += 1; } });
     for (let i = 0; i < 5; i++) {
       fakeNow += 50;
       await mutateSharedRateLimit({ scope: 'jobs', ip: '198.51.100.11', windowMs: 60_000, update: e => { e.count += 1; } });
     }
-    // Cross the 60s boundary while cache is still fresh (<1000ms since last request).
-    fakeNow += 400; // now = 60_150 > 60_000
+    fakeNow += 400;
     let observedCount = 0;
     await mutateSharedRateLimit({
       scope: 'jobs',
@@ -187,7 +177,6 @@ test('Critical #1d: readOpsJson reads generation first, downloads pinned generat
         async download() {
           calls.push({ op: 'download', name, generation: opts.generation });
           if (opts.generation === 1001) {
-            // Simulate concurrent overwrite replacing gen 1001 with gen 1002 before download.
             version = 1002;
             const err = new Error('No such generation');
             err.code = 404;
@@ -222,8 +211,6 @@ test('Critical #1d: readOpsJson reads generation first, downloads pinned generat
     /transient GCS outage/,
   );
 });
-
-// ---- Critical #2: Durable upload completion/failure refreshes #view-job instead of freezing ----
 
 test('Critical #2: runStagedAnalysis refreshes #view-job after stopping poller on completion', async () => {
   let jobStatus = 'synthesizing';
@@ -333,8 +320,6 @@ test('Critical #2d: refreshing a still-running job after a failed run polls only
   assert.equal(kicks(), kicksBeforeLeaving, 'A job the tab no longer drives must not be kicked after its page is left');
 });
 
-// ---- Critical #3: maybeKickStalledJobWorkflow kicks unplanned synthesizing jobs ----
-
 test('Critical #3: maybeKickStalledJobWorkflow kicks /synthesis/process when a synthesizing job has no plan yet', async () => {
   const calls = [];
   const app = loadIndex({
@@ -360,7 +345,6 @@ test('Critical #3: maybeKickStalledJobWorkflow kicks /synthesis/process when a s
   });
   app.ctx.location.hash = '#/job/job_syn';
   await app.ctx.loadJobView('job_syn');
-  // WORKFLOW_STALL_THRESHOLD is 4: poll 1 establishes signature, polls 2..5 increment stall count to 4 and kick.
   for (let i = 0; i < 5; i++) {
     await app.run('runJobPollTick(activeJobPollState)');
   }
@@ -369,7 +353,6 @@ test('Critical #3: maybeKickStalledJobWorkflow kicks /synthesis/process when a s
     `Expected stall kicker to POST /synthesis/process for unplanned synthesizing job; calls=${JSON.stringify(calls)}`,
   );
 
-  // An active browser-driven run for the same job must NOT kick server /synthesis/process.
   calls.length = 0;
   app.run('activeAnalysisRun = { jobId: "job_syn", driver: "browser" }; activeJobPollState.workflowStallPolls = 10;');
   await app.run('runJobPollTick(activeJobPollState)');
@@ -379,8 +362,6 @@ test('Critical #3: maybeKickStalledJobWorkflow kicks /synthesis/process when a s
     'Browser-driven synthesis run must not trigger server /synthesis/process kick',
   );
 });
-
-// ---- Critical #4-#7 run the real job store SQL against in-process Postgres (PGlite) ----
 
 const pg = createPgliteSql();
 const pgStore = createPostgresJobStore({ sql: pg.sql });
@@ -475,7 +456,6 @@ test('Critical #5: canceling a job stops its synthesis segments, and canceled jo
   assert.equal(await pgStore.claimSynthesisSegment(job.jobId, second.id, { workerId: 'wkr_2' }), null);
   assert.equal(await pgStore.claimSynthesisSegment(job.jobId, third.id, { workerId: 'wkr_3' }), null);
 
-  // A job canceled before its segments were failed (for example by an older release) still has active segments.
   const legacy = await createPlannedJob(pgStore, 'plan_legacy_cancel', 2);
   assert.ok(await pgStore.claimSynthesisSegment(legacy.jobId, legacy.segments[0].id, { workerId: 'wkr_1', leaseMs: 600000 }));
   assert.ok(await pgStore.renewSynthesisSegmentLease(legacy.jobId, legacy.segments[0].id, { workerId: 'wkr_1', leaseMs: 600000 }));
@@ -483,7 +463,6 @@ test('Critical #5: canceling a job stops its synthesis segments, and canceled jo
   assert.equal(await pgStore.renewSynthesisSegmentLease(legacy.jobId, legacy.segments[0].id, { workerId: 'wkr_1', leaseMs: 600000 }), null);
   assert.equal(await pgStore.claimSynthesisSegment(legacy.jobId, legacy.segments[1].id, { workerId: 'wkr_2' }), null);
 
-  // Verify GET /api/jobs/:id/synthesis/status returns hasMore: false for a canceled job even if stale pending segments exist.
   const prevPassword = process.env.APP_PASSWORD;
   process.env.APP_PASSWORD = 'secret';
   globalThis.__TITLE_ANALYZER_JOB_STORE__ = {
@@ -570,8 +549,6 @@ test('Critical #6: saveSynthesisPlan prunes dropped segments, keeps a same-plan 
   await assertPlanResaves(createPostgresJobStore({ sql: withoutTransactions }));
 });
 
-// ---- Critical #7: ensureSchema retries after a transient DDL failure ----
-
 test('Critical #7: ensureSchema clears cached promise on rejection so a subsequent call succeeds', async () => {
   const fresh = createPgliteSql();
   let failNext = true;
@@ -588,8 +565,6 @@ test('Critical #7: ensureSchema clears cached promise on rejection so a subseque
   assert.equal((await store.getJob(job.id)).id, job.id);
 });
 
-// ---- Critical #8: Oversized merges reach pairwise merge tree even with SYNTHESIS_COMPACTION_ENABLED=true ----
-
 test('Critical #8: oversized multi-segment merges bypass single-call compaction and complete via merge tree with default compaction enabled', async () => {
   const prevCompact = process.env.SYNTHESIS_COMPACTION_ENABLED;
   const prevBulk = process.env.BULK_JOB_MIN_ABSTRACTS;
@@ -601,7 +576,6 @@ test('Critical #8: oversized multi-segment merges bypass single-call compaction 
     'shouldCompactBeforeMerge must honor explicit compactionEnabled: false override',
   );
 
-  // Build 4 completed segments whose combined summary text exceeds 12 MB (4 * 4 MB = 16 MB).
   const abstracts = Array.from({ length: 40 }, (_, i) => ({
     id: `abs_${i}`,
     jobId: 'job_big',
@@ -667,7 +641,6 @@ test('Critical #8: oversized multi-segment merges bypass single-call compaction 
         treeMergeCalls += 1;
         return { text: 'CHAIN consolidated pair ' + treeMergeCalls + ' ' + 'x'.repeat(250), model: 'gemini-3.1-flash-lite', usage: { input_tokens: 10, output_tokens: 10 } };
       }
-      // Return a 4 MB segment summary so 4+ segments exceed 12 MB total.
       return { text: 'CHAIN segment ' + 'a'.repeat(4_000_000), model: 'gemini-3.1-flash-lite', usage: { input_tokens: 10, output_tokens: 10 } };
     }
     return { text: makeGoodOpinion('Merged via tree.'), model: 'claude-sonnet-5-5', usage: { input_tokens: 10, output_tokens: 10 } };

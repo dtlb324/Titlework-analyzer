@@ -522,7 +522,6 @@ test('release documentation describes automated deploy, verification, and rollba
   assert(!security.includes('Vercel environment variables'), 'Expected SECURITY.md to remove stale Vercel secret guidance');
 });
 
-// Shape of the v2.6.18 push: an OCI index holding the linux/amd64 image and a BuildKit attestation.
 const PUSHED_INDEX_DIGEST = 'sha256:93a632344c6146f7a359149422db09ab82e4eb59ba440e2510e7c29226ed1677';
 const AMD64_DIGEST = 'sha256:52b1857ef04e4781c9313e3ee5a928011f28114a8ccabdac65c4283fad7c1970';
 const ATTESTATION_DIGEST = 'sha256:90d85c8e2761bc6a2f6ae5d829779202179af48f63591480327b3a73e2ef97ee';

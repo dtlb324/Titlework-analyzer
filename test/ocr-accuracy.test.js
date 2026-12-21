@@ -485,7 +485,6 @@ test('validateAbstractQuality allows consistently unrecorded instruments and sco
   })), { status: 'scored', matched: 1, scored: 1, percent: 100 });
 });
 
-// Labeled corpus: clean abstracts must pass, defective ones must keep their reason.
 test('corpus has the expected size', () => {
   assert(cleanCases.length >= 31, `need 21 originals + 10 variants, got ${cleanCases.length}`);
   assert(extraCleanCases.length >= 10);
@@ -634,7 +633,6 @@ test('DEED_TEXT fixture is a real deed for the defective cases', () => {
   assert.deepEqual(validateAbstractQuality(abstractOf(), { documentText: DEED_TEXT }).reasons, []);
 });
 
-// ---- Review round: compound types, sentence-form abstentions, unknown parties, text match, speed ----
 const reasonsOf = (overrides, documentText) => validateAbstractQuality(abstractOf(overrides), documentText ? { documentText } : {}).reasons;
 const NA = 'Not applicable';
 

@@ -1,4 +1,3 @@
-// Regression tests for the review findings on PR #171.
 import assert from 'node:assert/strict';
 import * as pdfLib from 'pdf-lib';
 import { retryChunkAbstraction } from '../api/_lib/abstraction.js';
@@ -73,8 +72,6 @@ async function quietly(fn) {
 
 const timeout = () => Object.assign(new Error('upstream timeout'), { status: 504 });
 
-// ---- Finding 1 ----------------------------------------------------------------------------------
-
 test('finding 1: a one-document single-pass opinion that times out fails closed instead of retrying', async () => {
   const { jobId } = await jobWithChunks(['completed'], 'synthesizing');
   const kinds = [];
@@ -107,8 +104,6 @@ test('finding 1 control: a one-document partial segment that times out still wai
   const { rows } = await pg.db.query('SELECT status FROM synthesis_segments WHERE job_id = $1 ORDER BY start_sequence_index', [jobId]);
   assert.deepEqual(rows.map(row => row.status), ['complete', 'retry_wait']);
 });
-
-// ---- Finding 2 ----------------------------------------------------------------------------------
 
 function batchAbstract(grantor, recordingRef = 'Vol 1, Page 2') {
   return [
@@ -176,7 +171,6 @@ async function chunkRow(chunkId) {
 test('finding 2: a billed batch escalation is not issued again after the chunk is reclaimed', async () => {
   const { jobId, chunkIds, counts, modelClient, blobLoader } = await escalationFixture();
   const [, flaggedId] = chunkIds;
-  // The flagged chunk's save fails, then the fallback claim fails, leaving it processing under worker A.
   let failSave = true;
   let failClaim = false;
   const flakyStore = {
@@ -204,7 +198,6 @@ test('finding 2: a billed batch escalation is not issued again after the chunk i
   assert.equal(counts.escalations, 1);
   assert.deepEqual(await chunkRow(flaggedId), { abstraction_status: 'processing', abstraction_escalation_started: true });
 
-  // Worker A's lease runs out; worker B picks the chunk up through the normal queue.
   await pg.db.query("UPDATE document_chunks SET abstraction_lease_expires_at = now() - interval '1 minute' WHERE id = $1", [flaggedId]);
   await quietly(() => processAbstractionBatch(jobId, { store, workerId: 'wkr_B', modelClient, blobLoader, budgetMs: 5_000 }));
   assert.equal(counts.escalations, 1, 'the reclaimed chunk keeps its Tier 1 abstract instead of paying again');
@@ -216,7 +209,6 @@ test('finding 2: a billed batch escalation is not issued again after the chunk i
 
 test('finding 2: a reclaimed batch whose escalations were already billed issues none again', async () => {
   const { jobId, chunkIds, counts, modelClient, blobLoader } = await escalationFixture();
-  // Worker A marked (and paid for) both escalations, then its leases expired.
   await pg.db.query(`UPDATE document_chunks SET abstraction_status = 'processing', abstraction_worker_id = 'wkr_A',
     abstraction_escalation_started = true, abstraction_lease_expires_at = now() - interval '1 minute' WHERE job_id = $1`, [jobId]);
   const both = async request => {
@@ -237,7 +229,6 @@ test('finding 2 control: a first escalation is marked under the lease and a manu
   await quietly(() => processMultiChunkAbstraction(chunks, { store, workerId: 'wkr_A', leaseMs: 60_000, maxAttempts: 3, blobLoader, modelClient }));
   assert.equal(counts.escalations, 1);
   assert.equal((await chunkRow(chunkIds[1])).abstraction_escalation_started, true);
-  // Another worker's lease, or an expired one, cannot take the mark.
   await pg.db.query(`UPDATE document_chunks SET abstraction_status = 'processing', abstraction_worker_id = 'wkr_A',
     abstraction_escalation_started = false, abstraction_lease_expires_at = now() + interval '1 minute' WHERE id = $1`, [chunkIds[0]]);
   assert.equal(await store.markChunkEscalationStarted(jobId, chunkIds[0], { workerId: 'wkr_B' }), 'lost');
@@ -253,8 +244,6 @@ test('finding 2 control: a first escalation is marked under the lease and a manu
   assert.equal((await chunkRow(chunkIds[1])).abstraction_escalation_started, false);
 });
 
-// ---- Finding 3 ----------------------------------------------------------------------------------
-
 test('finding 3: an inline "Document #2" reference does not start the next section', () => {
   const app = loadIndex({ fetchImpl: async () => jsonResponse(404, {}) });
   try {
@@ -267,29 +256,23 @@ test('finding 3: an inline "Document #2" reference does not start the next secti
       parse('DOCUMENT #1:\nGRANTOR: Alice. See Document #2 for the prior deed. A reserves 1/2 minerals.\n\nDOCUMENT #2:\nGRANTOR: Bob'),
       ['GRANTOR: Alice. See Document #2 for the prior deed. A reserves 1/2 minerals.', 'GRANTOR: Bob'],
     );
-    // A body line that only starts with the phrase is still text, and the inline mention never opens deed 2.
     assert.throws(() => parse('DOCUMENT #1:\nGRANTOR: Alice\nDocument #2 for the prior deed. A reserves 1/2.'), /deed2\.pdf/);
-    // Legitimate header forms keep working: filename, Markdown heading, bold, no colon.
     assert.deepEqual(
       parse('DOCUMENT #1 (deed1.pdf):\nGRANTOR: Alice\n\nDOCUMENT #2 (deed2.pdf):\nGRANTOR: Bob'),
       ['(deed1.pdf):\nGRANTOR: Alice', '(deed2.pdf):\nGRANTOR: Bob'],
     );
     assert.deepEqual(parse('## DOCUMENT #1\nGRANTOR: Alice\n\n## DOCUMENT #2\nGRANTOR: Bob'), ['GRANTOR: Alice', 'GRANTOR: Bob']);
-    // A wrapped prose line that starts with the phrase stays in the body; a header with a same-line body still opens.
     assert.deepEqual(
       parse('DOCUMENT #1: GRANTOR: Alice, who took from the grantee of the deed that\nDocument #2 conveys to Bob.\nDOCUMENT #2: GRANTOR: Bob'),
       ['GRANTOR: Alice, who took from the grantee of the deed that\nDocument #2 conveys to Bob.', 'GRANTOR: Bob'],
     );
     assert.deepEqual(parse('**DOCUMENT #1:**\nGRANTOR: Alice\n**DOCUMENT #2:**\nGRANTOR: Bob'), ['**\nGRANTOR: Alice', '**\nGRANTOR: Bob']);
-    // A one-file batch keeps its unlabeled answer.
     app.ctx.__args = { result: 'GRANTOR: Alice', files: [{ name: 'deed1.pdf' }] };
     assert.deepEqual(app.run('parseBatchResult(__args.result, __args.files, 0)').map(p => p.abstract), ['GRANTOR: Alice']);
   } finally {
     disposeAll();
   }
 });
-
-// ---- Finding 4 ----------------------------------------------------------------------------------
 
 function trackStatusPatches() {
   const patches = [];
@@ -360,9 +343,6 @@ test('finding 4 control: a browser synthesis fallback still marks the job synthe
   }
 });
 
-// ---- Finding 5 ----------------------------------------------------------------------------------
-
-// A sql client that runs `before` once, right before the first transaction that resets failed chunks.
 function sqlRunningBefore(before) {
   let fired = false;
   const probe = strings => ({ text: strings.join('?') });
@@ -377,11 +357,9 @@ function sqlRunningBefore(before) {
   return sql;
 }
 
-// A partial_failed job with a synthesis plan, one completed chunk and one failed chunk. With an opinion, a rebuild
-// restarts it; without one, an ordinary start resumes it.
 async function partialFailedJob({ opinion = true } = {}) {
   const { jobId, chunkIds } = await jobWithChunks(['completed', 'failed'], 'partial_failed');
-  await enqueueSynthesisJob(jobId, { store }); // plans synthesis
+  await enqueueSynthesisJob(jobId, { store });
   await pg.db.query("UPDATE analysis_jobs SET synthesis_merge_started = $2 WHERE id = $1", [jobId, opinion]);
   if (opinion) await store.saveJobResult(jobId, { status: 'partial_failed', finalTitleOpinion: 'Opinion with warnings' });
   await pg.db.query("UPDATE analysis_jobs SET status = 'partial_failed' WHERE id = $1", [jobId]);
@@ -397,7 +375,6 @@ async function jobState(jobId, chunkId) {
   };
 }
 
-// The API entry points: the bulk retry route and the single-chunk retry route (409 before any model call when it loses).
 const retries = {
   bulk: (jobId, _chunkId, retryStore) => retryFailedAbstractionChunks(jobId, { store: retryStore }),
   single: (jobId, chunkId, retryStore) => retryChunkAbstraction(jobId, chunkId, { store: retryStore, modelClient: async () => assert.fail('no model call') }),
@@ -420,7 +397,6 @@ for (const [kind, retry] of Object.entries(retries)) {
     const rebuildStore = {
       ...store,
       async restartSynthesis(...args) {
-        // The single route's reset is what the race is about; its abstraction afterwards is not.
         if (kind === 'single') await store.resetChunkAbstraction(jobId, failedChunkId);
         else await retry(jobId, failedChunkId, store);
         return store.restartSynthesis(...args);
@@ -479,8 +455,6 @@ test('finding 5: a result saved after the retry transaction survives the retry r
   assert.equal((await retryFailedAbstractionChunks(jobId, { store: retryStore })).reset, 1);
   assert.equal((await store.getJobResult(jobId))?.finalTitleOpinion, 'Revised opinion');
 });
-
-// ---- Finding 6 ----------------------------------------------------------------------------------
 
 test('finding 6: a chunk write that passed the route check cannot land on a finalized job', async () => {
   for (const status of ['ready', 'abstracting', 'synthesizing']) {

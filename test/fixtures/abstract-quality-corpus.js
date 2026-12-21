@@ -1,8 +1,3 @@
-// Labeled corpus for the deterministic abstract quality checks. All data is fictional.
-//   cleanCases:     correct abstracts, must NOT be flagged (with or without document text).
-//   defectiveCases: one stated defect each, must be flagged with `reason` as the reason prefix.
-//                   needsText: only detectable by comparing with the document text.
-//   textGapCases:   defects the text comparison cannot see (documented limits, not asserted as flagged).
 import { originalCleanCases } from './abstract-quality-original.js';
 
 const ORDER = [
@@ -32,7 +27,6 @@ const DEFAULTS = {
   CONFIDENCE: 'High - the instrument is fully legible.',
 };
 
-// overrides: value string, '' for a blank field, null to drop the line.
 export function abstractOf(overrides = {}) {
   const merged = { ...DEFAULTS, ...overrides };
   return ORDER
@@ -280,7 +274,6 @@ export const defectiveCases = [
   defect('D29 GRANTEE N/A on mineral deed', 'abstained_required_field:GRANTEE', { 'DOC TYPE': 'Mineral Deed', GRANTEE: 'N/A' }),
   withBase({ ...RELEASE }, 'D30 ILLEGIBLE GRANTEE on release', 'abstained_required_field:GRANTEE', { GRANTEE: 'ILLEGIBLE - VERIFY MANUALLY' }, DEED_TEXT),
   withBase({ ...RELEASE, 'DOC TYPE': 'Affidavit of Heirship' }, 'D31 empty-bracket placeholder GRANTOR on affidavit', 'abstained_required_field:GRANTOR', { GRANTOR: '[name]' }, DEED_TEXT),
-  // Review round: compound instrument types, sentence-form abstentions, bare unknown parties.
   ...[
     ["Sheriff's Deed pursuant to Order of Sale", 'GRANTOR'],
     ["Executor's Deed pursuant to Decree", 'LEGAL DESC'],
@@ -308,7 +301,6 @@ export const defectiveCases = [
   defect('D54 unknown heirs of a blank', 'abstained_required_field:GRANTEE', { GRANTEE: 'The unknown heirs of ____' }),
   defect('D55 lone Unknown heirs', 'abstained_required_field:GRANTOR', { GRANTOR: 'Unknown heirs' }),
   defect('D56 Unknown grantor', 'abstained_required_field:GRANTOR', { GRANTOR: 'Unknown grantor' }),
-  // Text-dependent: two or more identity fields disagree with the document, so the match is under 65%.
   defect('T01 hallucinated grantor and grantee', 'low_text_match', { GRANTOR: 'Zebra Land Corp', GRANTEE: 'Omega Trust' }, { needsText: true }),
   defect('T02 hallucinated grantor plus recording ref not in text', 'low_text_match', { GRANTOR: 'Zebra Land Corp', 'RECORDING REF': 'Vol. 999, Page 1' }, { needsText: true }),
   defect('T03 one wrong surname among several grantors plus wrong ref', 'low_text_match', { GRANTOR: 'John A. Smith and Mary B. Jones', 'RECORDING REF': 'Vol. 999, Page 1' }, { needsText: true }),
@@ -323,8 +315,6 @@ export const defectiveCases = [
   defect('T06 wrong surname among grantors on the ampersand form plus wrong ref', 'low_text_match', { GRANTOR: 'John A. Smith & Mary B. Jones, husband and wife', 'RECORDING REF': 'Vol. 999, Page 1' }, { needsText: true }),
 ];
 
-// Single-field defects: one scored field in five is 80%, above the 65% threshold, so the match
-// is not flagged by design. `matchedOf` pins the field-level result (grounding still sees it).
 export const singleFaultCases = [
   defect('S01 hallucinated grantor only', 'unmatched', { GRANTOR: 'Zebra Land Corp' }),
   defect('S02 one wrong surname among several grantors only', 'unmatched', { GRANTOR: 'John A. Smith and Mary B. Jones' }),
@@ -337,7 +327,6 @@ export const singleFaultCases = [
   },
 ];
 
-// Defects the containment check cannot see at all.
 export const undetectableCases = [
   defect('G01 grantor and grantee swapped', 'none', { GRANTOR: 'Robert L. Jones', GRANTEE: 'John A. Smith and Mary B. Smith' }),
 ];

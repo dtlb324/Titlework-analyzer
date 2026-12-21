@@ -154,7 +154,6 @@ test('H3: cancellation through PATCH is refused, and a canceled job refuses chun
 
   const ids = await jobWithChunk({ jobStatus: 'abstracting', chunkStatus: 'pending' });
   assert.ok(await store.claimChunkForAbstraction(ids.jobId, ids.chunkId, { workerId: 'wkr_live', leaseMs: 60_000, maxAttempts: 5 }));
-  // Simulates the window inside cancelJob after the job row flips and before the chunk rows do.
   await pg.db.query("UPDATE analysis_jobs SET status = 'canceled' WHERE id = $1", [ids.jobId]);
   assert.equal(await store.renewChunkAbstractionLease(ids.jobId, ids.chunkId, { workerId: 'wkr_live', leaseMs: 60_000 }), null);
   assert.deepEqual(await store.renewChunkAbstractionLeases(ids.jobId, [ids.chunkId], { workerId: 'wkr_live', leaseMs: 60_000 }), []);
@@ -218,13 +217,10 @@ test('H5: halves of a truncated single-pass opinion run on the partial synthesis
 
 test('H6: a single-pass opinion fails closed instead of re-billing after a split, a repair, or an error inside a paid split', async () => {
   const scenarios = {
-    // The split finishes but the recombined opinion fails validation.
     invalidAfterSplit: kind => (kind === 'original'
       ? { text: 'cut', stopReason: 'max_tokens' }
       : { text: kind === 'half' ? SEGMENT : 'not an opinion', stopReason: 'end_turn' }),
-    // No split: the first answer and its repair both fail validation.
     invalidAfterRepair: () => ({ text: 'not an opinion', stopReason: 'end_turn' }),
-    // The billed truncated call splits, then a half hits a retryable rate limit.
     rateLimitInPaidSplit: kind => {
       if (kind === 'original') return { text: 'cut', stopReason: 'max_tokens' };
       throw Object.assign(new Error('rate limit'), { status: 429 });
@@ -379,7 +375,6 @@ test('H11: an uploaded Gemini file is deleted when it never becomes ACTIVE or it
   let renewals = 0;
   const store = {
     async claimChunkForAbstraction() { return chunk; },
-    // The first renewal (before the upload) succeeds; the one before the paid call reports the lease lost.
     async renewChunkAbstractionLease() { renewals += 1; return renewals === 1 ? chunk : null; },
   };
   let modelCalls = 0;
@@ -436,7 +431,6 @@ test('H12: a drain deadline caps the budget of each job batch', async () => {
   const previousBatching = process.env.ABSTRACTION_BATCH_ENABLED;
   process.env.ABSTRACTION_BATCH_ENABLED = 'false';
   const chunk = { id: 'chk_loop', jobId: 'job_budget', documentId: 'doc_loop', chunkOrder: 0, mediaType: 'image/png', originalFilename: 'plat.png', uploadStatus: 'uploaded', sizeBytes: 10 };
-  // Every pass reuses a saved abstract, so the batch would keep going until its budget runs out.
   const store = {
     ...listedOnce(['job_budget']),
     async getJob() { return { id: 'job_budget', status: 'abstracting' }; },
@@ -685,7 +679,6 @@ test('M8: a failed save after a streamed merge keeps the paid opinion and the ne
     async saveJobResult(...args) {
       if (failNextSave) {
         failNextSave = false;
-        // saveJobResult releases its merge lease in finally even when its write fails.
         await pg.db.query('UPDATE analysis_jobs SET synthesis_merge_worker_id = NULL, synthesis_merge_lease_expires_at = NULL WHERE id = $1', [jobId]);
         throw new Error('connection terminated unexpectedly');
       }

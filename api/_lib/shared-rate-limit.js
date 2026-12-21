@@ -10,10 +10,7 @@ const MAX_PENDING_ENTRIES = MAX_CACHE_ENTRIES / 2;
 const PRUNE_INTERVAL_MS = 10_000;
 const RATE_LIMIT_SCOPES = new Set(['jobs', 'analyze']);
 const memoryMaps = new Map();
-// Entries with no unflushed count: plain LRU, evicted from the oldest end in O(1).
 const readCache = new Map();
-// Entries holding an unflushed count. Kept apart so eviction and pruning of readCache never walk past them.
-// Capped at MAX_PENDING_ENTRIES, and readCache shrinks to make room, so the two together stay near MAX_CACHE_ENTRIES. The oldest is persisted before it is dropped, so no count is lost.
 const pendingCache = new Map();
 const inflight = new Map();
 let lastMemoryPruneAt = 0;
@@ -38,8 +35,6 @@ export function delayAuthFailure() {
 function lruSet(map, key, value, maxEntries = MAX_CACHE_ENTRIES) {
   if (map.has(key)) map.delete(key);
   map.set(key, value);
-  // Entries holding an unflushed count are never evicted: dropping one loses that count.
-  // Pending entries leave the cache when they flush or when their window ends (pruneReadCache).
   while (map.size > maxEntries) {
     const oldKey = map.keys().next().value;
     if (oldKey === key) break;
@@ -55,7 +50,6 @@ function getCached(key) {
   return pendingCache.get(key) || readCache.get(key);
 }
 
-// A record lives in pendingCache while it holds an unflushed count, and in readCache otherwise.
 function storeCached(key, record) {
   if (record.pendingCount > 0) {
     readCache.delete(key);
@@ -201,7 +195,6 @@ function pruneReadCache(now, windowMs) {
   for (const [storedKey, cached] of readCache.entries()) {
     if ((now - cached.at) > maxAge) readCache.delete(storedKey);
   }
-  // A pending entry stays until its window ends; after that its count no longer applies.
   for (const [storedKey, cached] of pendingCache.entries()) {
     if ((now - (cached.pendingWindowStart ?? cached.entry.windowStart)) > windowMs && (now - cached.at) > maxAge) {
       pendingCache.delete(storedKey);
@@ -428,7 +421,6 @@ async function flushPostgres(scope, ip, windowMs, update) {
     const persisted = normalizeEntry(row, now, windowMs);
     rememberCache(scope, ip, persisted, now, { flushedAt: now, pendingCount: 0 });
     pruneReadCache(now, windowMs);
-    // Re-evaluate against persisted totals so concurrent instances agree on both lockout and count thresholds.
     if (strikeDelta > 0) {
       const checkEntry = cloneEntry(persisted);
       checkEntry.failedAuth = Math.max(0, persisted.failedAuth - strikeDelta);
@@ -445,11 +437,6 @@ async function flushPostgres(scope, ip, windowMs, update) {
   }
 }
 
-/**
- * Shared IP limiter. Postgres (when DATABASE_URL is configured) or GCS (or a test backend)
- * is the source of truth for strikes and flushed counts. Fresh in-process cache avoids remote
- * calls on unchanged auth/rate reads. Non-retryable store errors fail closed.
- */
 export async function mutateSharedRateLimit({ scope, ip, windowMs, update }) {
   if (!RATE_LIMIT_SCOPES.has(scope)) {
     throw new Error(`Unknown rate-limit scope: ${scope}`);
@@ -477,9 +464,6 @@ export async function mutateSharedRateLimit({ scope, ip, windowMs, update }) {
     if (!preview.strikeChanged && !preview.windowChanged && preview.countDelta > 0
       && cached.flushedAt > 0
       && (Date.now() - cached.flushedAt) <= RATE_LIMIT_READ_TTL_MS) {
-      // Holding a new pending delta: persist the oldest one first if the pending cache is full.
-      // The room check and the insert below run with no await between them, so concurrent
-      // admissions cannot all pass the check and then all insert.
       while (!pendingCache.has(key) && pendingCache.size >= MAX_PENDING_ENTRIES) {
         await flushOldestPending(mode);
       }
@@ -503,7 +487,6 @@ function flushEntry(mode, scope, ip, windowMs, update) {
     : rmwShared(scope, ip, windowMs, update);
 }
 
-// Calls for one key run one after another, so a flush never races a new pending delta for the same key.
 async function serialized(key, run) {
   const previous = inflight.get(key);
   const pending = previous ? previous.then(run, run) : run();
@@ -515,8 +498,6 @@ async function serialized(key, run) {
   }
 }
 
-// Persist the oldest pending delta and move it out of pendingCache. A store error fails the call closed
-// and leaves the delta in place.
 async function flushOldestPending(mode) {
   const oldKey = pendingCache.keys().next().value;
   await serialized(oldKey, async () => {

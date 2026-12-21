@@ -1,6 +1,5 @@
 export const CURRENT_SCHEMA_VERSION = 3;
 
-// One advisory lock guards every schema or table creation, including the rate limiter's `rate_limits`.
 export const SCHEMA_ADVISORY_LOCK_ID = 741852963;
 const SCHEMA_ALREADY_CURRENT_CODE = 'TA001';
 
@@ -8,7 +7,6 @@ function literalQuery(q, text) {
   return q(Object.assign([text], { raw: [text] }));
 }
 
-// Single owner of the `rate_limits` DDL. `q` is a tagged-template query function.
 export function createRateLimitsTable(q) {
   return q`
       CREATE TABLE IF NOT EXISTS rate_limits (
@@ -412,9 +410,7 @@ export function createSchemaEnsurer(sql) {
           try {
             await sql.transaction(txn => [
               txn`SELECT pg_advisory_xact_lock(${SCHEMA_ADVISORY_LOCK_ID})`,
-              // Re-check the version under the lock: another process may have finished the upgrade
-              // while this one waited. The error rolls this transaction back before any DDL runs.
-              // DO blocks take no bind parameters, so the guard goes in as one literal string.
+              // Neon batch transactions cannot branch, so the guard aborts by raising. DO blocks take no bind parameters.
               literalQuery(txn, `
                 DO $guard$ BEGIN
                   IF to_regclass('schema_meta') IS NOT NULL THEN

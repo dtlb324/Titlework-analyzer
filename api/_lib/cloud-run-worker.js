@@ -43,8 +43,6 @@ async function listJobIds(store, methodName) {
   return Array.isArray(ids) ? ids.filter(Boolean) : [];
 }
 
-// Returns the synthesis batch result so the caller can record it like any other pass, or undefined when
-// synthesis did not run or threw (a throw is recorded here).
 async function maybeRunSynthesisAfterAbstraction(store, jobId, processSynthesis, options = {}) {
   if (!store?.getJob) return undefined;
   const job = await store.getJob(jobId);
@@ -62,8 +60,6 @@ async function maybeRunSynthesisAfterAbstraction(store, jobId, processSynthesis,
   }
 }
 
-// A batch catches per-chunk and per-segment errors and returns normally, so its counts say whether it moved
-// the job. A pass with no progress and an error is a failed pass; one with neither is stalled.
 function passOutcome(result) {
   if (!result || typeof result !== 'object') return 'progress';
   const progress = (result.completedInBatch || 0) + (result.failedInBatch || 0)
@@ -75,7 +71,6 @@ function passOutcome(result) {
 export async function runWorkerOnce(options = {}) {
   const store = options.store || getJobStore();
   if (!store) throw new Error('A job store is required for the Cloud Run worker.');
-  // A drain passes its deadline so no single job batch runs past the drain budget.
   const jobOptions = () => (options.deadline
     ? { ...options, store, budgetMs: Math.max(1_000, Math.min(options.budgetMs ?? DEFAULT_BUDGET_MS, options.deadline - Date.now())) }
     : { ...options, store });
@@ -194,15 +189,12 @@ export async function runWorkerLoop(options = {}) {
     }
     if (result.hasWork) {
       idleCycles = 0;
-      // A stalled job (waiting on a retry or another worker's lease) is not progress, so it must not hide
-      // failing jobs from the consecutive-error breaker.
       if (result.errors.length && (result.progressed ?? result.succeeded ?? 0) === 0) {
         consecutiveErrorCycles += 1;
         if (consecutiveErrorCycles >= maxConsecutiveErrorCycles) break;
       } else {
         consecutiveErrorCycles = 0;
       }
-      // Listed work that errored or did not move must not be re-polled at once, or the loop spins on the database.
       const stalled = result.errors.length > 0 || (result.progressed ?? 1) === 0;
       const pauseMs = stalled ? (activeMs || idleMs) : activeMs;
       if (pauseMs > 0) await sleep(pauseMs, options.signal);

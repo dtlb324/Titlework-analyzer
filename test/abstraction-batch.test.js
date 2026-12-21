@@ -323,7 +323,6 @@ test('processMultiChunkAbstraction falls back cleanly to solo processing when ba
     modelClient: async req => {
       if (req.responseSchema?.type === 'array') {
         batchCount += 1;
-        // Misaligned docIndex (shifted 2, 3 instead of 1, 2)
         return {
           text: JSON.stringify([
             { docIndex: 2, abstract: 'Wrong A' },
@@ -347,8 +346,6 @@ test('processMultiChunkAbstraction falls back cleanly to solo processing when ba
   assert(store.abstracts.get('chk_11').abstractText.includes('Solo B'), 'Expected chk_11 recovered via solo fallback');
 });
 
-// In-memory store with the real lease rules: a claim by another worker is admitted only after the lease expired,
-// renew and save are owner-checked, and a save by anyone but the current owner is rejected.
 function createLeasedBatchStore(initialChunks, hooks = {}) {
   const chunks = new Map(initialChunks.map(c => [c.id, { ...c }]));
   const abstracts = new Map();
@@ -423,7 +420,6 @@ function createLeasedBatchStore(initialChunks, hooks = {}) {
   return store;
 }
 
-// A second worker takes over any chunk whose lease has expired (or that we force-expire).
 async function workerBSweep(store, ids, leaseMs = 300_000) {
   for (const id of ids) {
     await store.claimChunkForAbstraction('job_1', id, { workerId: 'wkr_B', leaseMs });
@@ -432,8 +428,6 @@ async function workerBSweep(store, ids, leaseMs = 300_000) {
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
-// csvBytes: make the text chunks CSVs of about that size (to push a batch over a small request envelope).
-// batchReply(count): override the batch model reply text.
 async function makeLeaseFixture({ visualCount = 2, textCount = 3, callMs = 120, leaseMs = 150, storeHooks = {}, storeWrap = null, onCall = null, csvBytes = 0, batchReply = null } = {}) {
   const chunks = [];
   const blobs = new Map();
@@ -524,7 +518,6 @@ test('lease: a chunk lost between the last renewal and the batch call stops the 
     visualCount: 0,
     textCount: 3,
     callMs: 5,
-    // renewal round 1 runs before the messages are built, round 2 is the guard right before the paid call
     storeHooks: { onRenew: async (id, n) => (id === 'chk_2' && n === 2 ? 'stolen' : null) },
   });
   const results = await fx.run();
@@ -570,7 +563,6 @@ test('lease: a store without renewChunkAbstractionLease behaves as before', asyn
   assert(fx.calls.length === 3, `Expected 3 model calls, got ${fx.calls.length}`);
 });
 
-// Logs every renewal the store receives: the chunk, the lease length asked for, and how many paid calls had started.
 function recordRenewals(log, paidCalls) {
   return store => {
     const renew = store.renewChunkAbstractionLease;
@@ -582,7 +574,6 @@ function recordRenewals(log, paidCalls) {
   };
 }
 
-// Worker B takes the chunk: its lease is expired, then B claims it (the same steal the other lease tests use).
 async function stealChunk(store, chunkId) {
   store.chunks.set(chunkId, { ...store.chunks.get(chunkId), abstractionLeaseExpiresAt: Date.now() - 1 });
   await workerBSweep(store, [chunkId]);
@@ -609,8 +600,6 @@ test('lease: batch-level renewals ask for upstream timeout + 60s, not the bare q
   const fx = await makeLeaseFixture({ callMs: 5, leaseMs, storeWrap: recordRenewals(log, () => fx.calls.length) });
   const results = await fx.run();
   assert(results.length === 5 && results.every(r => r.status === 'completed'), `Expected 5 completed, got ${JSON.stringify(statusById(results))}`);
-  // The waiting second visual and the text chunks are only ever renewed by the batch-level renewal, so their
-  // lease length is the batch's renewMs. paidCalls 0 = before the first visual solo, 2 = before the text batch call.
   const beforeVisualSolo = log.filter(r => r.paidCalls === 0 && (r.chunkId === 'chk_2' || fx.textIds.includes(r.chunkId)));
   const beforeTextBatch = log.filter(r => r.paidCalls === 2 && fx.textIds.includes(r.chunkId));
   assert(beforeVisualSolo.length > 0 && beforeTextBatch.length > 0, `Expected renewals in both phases, got ${beforeVisualSolo.length} and ${beforeTextBatch.length}`);
@@ -623,9 +612,7 @@ test('lease: a fallback to singles skips a chunk another worker took and returns
     visualCount: 0,
     textCount: 3,
     callMs: 5,
-    // The reply is missing one doc, so parseBatchAbstracts fails closed and every text chunk falls back to singles.
     batchReply: count => JSON.stringify(Array.from({ length: count - 1 }, (_, i) => ({ docIndex: i + 1, abstract: 'DOC TYPE: Deed\nGRANTOR: Short' }))),
-    // B takes chk_2 while the batch call is in flight. The first single's renewal is what tells A.
     onCall: async (n, store) => { if (n === 1) await stealChunk(store, 'chk_2'); },
   });
   const { result: results, warnings } = await withWarnings(() => fx.run());
@@ -655,8 +642,6 @@ test('H10: a rejected API key fails the batch once instead of fanning out to one
     `Expected every chunk failed with auth_error, got ${JSON.stringify(results.map(r => [r.chunkId, r.status, r.failure?.errorType]))}`);
 });
 
-// REQUEST_ENVELOPE_SAFE_BYTES is read once when abstraction-batch.js loads. A distinct URL gives this test its own
-// copy of the module with the small envelope; abstraction.js and the rest stay shared. The env var is restored after.
 async function importBatchWithEnvelope(bytes) {
   const previous = process.env.REQUEST_ENVELOPE_SAFE_BYTES;
   process.env.REQUEST_ENVELOPE_SAFE_BYTES = String(bytes);
@@ -675,7 +660,6 @@ test('lease: a payload-too-large split reports a right-half chunk taken during t
     textCount: 4,
     csvBytes: 30_000,
     callMs: 5,
-    // call 1 is the left half's batch; B takes chk_4 (right half) while it runs
     onCall: async (n, store) => { if (n === 1) await stealChunk(store, 'chk_4'); },
   });
   const { result: results } = await withWarnings(() => fx.run(splitting));
@@ -699,7 +683,6 @@ test('lease: a chunk taken at the batch guard is stale and left out of the fallb
     visualCount: 0,
     textCount: 3,
     callMs: 5,
-    // renewal 1 of chk_2 is before the messages are built, renewal 2 is the guard right before the paid batch call
     storeHooks: { onRenew: async (id, n, store) => { if (id === 'chk_2' && n === 2) await stealChunk(store, 'chk_2'); } },
   });
   const { result: results, warnings } = await withWarnings(() => fx.run());
@@ -711,8 +694,6 @@ test('lease: a chunk taken at the batch guard is stale and left out of the fallb
   assert(fx.calls.every(call => !call.includes('chk_2')), 'No call may include the taken chunk');
   assert(fx.store.marks.length === 0, `Nothing may be marked failed/retry_wait, got ${JSON.stringify(fx.store.marks)}`);
   assert(fx.store.chunks.get('chk_2').abstractionWorkerId === 'wkr_B', 'The new owner keeps its claim');
-  // The batch catch sorts the taken chunk out before the fallback. The fallback's own skip would also return stale,
-  // so the fallback log (which chunks it was handed, and why) is what shows the catch did its job.
   const fallbacks = warnings.map(line => { try { return JSON.parse(line); } catch { return null; } }).filter(entry => entry?.event === 'abstraction_batch_fallback');
   assert(fallbacks.length === 1, `Expected one fallback, got ${fallbacks.length}`);
   assert(fallbacks[0].chunkIds.join(',') === 'chk_1,chk_3', `The fallback must only get the chunks still ours, got ${fallbacks[0].chunkIds}`);
@@ -723,7 +704,6 @@ test('lease: a visual solo that finished leaves the held set and is not renewed 
   const atCall = {};
   const fx = await makeLeaseFixture({
     callMs: 5,
-    // When paid call n starts, chk_n has been renewed for it and not saved yet. Anything after that is a late renewal.
     onCall: async (n, store) => {
       const count = id => store.renewCalls.filter(x => x === id).length;
       if (n <= 2) atCall[`chk_${n}`] = count(`chk_${n}`);
@@ -814,7 +794,6 @@ test('lease: partial-parse fallback drops already-persisted batch chunks before 
       return store;
     },
   });
-  // Fail chk_3 persistence once so only chk_3 enters partial fallback after chk_1 and chk_2 save.
   let chk3PersistFailures = 0;
   const realSave = fx.store.saveDocumentAbstract;
   fx.store.saveDocumentAbstract = async record => {
@@ -1027,7 +1006,6 @@ test('processMultiChunkAbstraction enforces worker lease before and during per-c
     makeChunk('chk_1', pdf1.byteLength, { chunkOrder: 1 }),
   ];
 
-  // Case A: Lease lost BEFORE escalation -> escalation model call is skipped.
   const storeBefore = createMemoryBatchStore(chunks);
   let escCallsBefore = 0;
   const resBefore = await processMultiChunkAbstraction(chunks, {
@@ -1053,7 +1031,6 @@ test('processMultiChunkAbstraction enforces worker lease before and during per-c
   assert(escCallsBefore === 0, 'Lost lease before escalation must skip billable escalation call');
   assert(resBefore.find(r => r.chunkId === 'chk_1')?.status === 'stale');
 
-  // Case B: Lease lost DURING escalation -> returns stale without overwriting.
   const storeDuring = createMemoryBatchStore(chunks);
   const resDuring = await processMultiChunkAbstraction(chunks, {
     store: storeDuring,
@@ -1087,7 +1064,6 @@ test('processMultiChunkAbstraction bounds escalation to once, handles escalation
     makeChunk('chk_1', pdf1.byteLength, { chunkOrder: 1 }),
   ];
 
-  // Bounded once even when escalated output still has ILLEGIBLE, plus escalation error keeps Tier 1 without fallbackToSingles.
   const warnings = [];
   const prevWarn = console.warn;
   console.warn = msg => warnings.push(msg);
@@ -1128,7 +1104,6 @@ test('processMultiChunkAbstraction bounds escalation to once, handles escalation
     assert(parsedWarn && parsedWarn.chunkId === 'chk_1');
     assert(!warnings.some(w => String(w).includes('abstraction_batch_fallback')), 'Failed escalation must not trigger batch fallbackToSingles');
 
-    // Post-escalation DB error uses noEscalateFallbackChunks so escalation never runs twice.
     warnings.length = 0;
     const storeDbErr = createMemoryBatchStore(chunks);
     const origSave = storeDbErr.saveDocumentAbstract.bind(storeDbErr);
@@ -1165,7 +1140,6 @@ test('processMultiChunkAbstraction bounds escalation to once, handles escalation
     console.warn = prevWarn;
   }
 
-  // escalationEnabled: false and ABSTRACTION_ESCALATION_ENABLED=false disable batch escalation.
   const storeOffOpt = createMemoryBatchStore(chunks);
   let offOptCalls = 0;
   await processMultiChunkAbstraction(chunks, {
@@ -1210,7 +1184,6 @@ test('processMultiChunkAbstraction bounds escalation to once, handles escalation
   });
 });
 
-// ---- lease expiry / renewal (fake clock, owner-checked store) ----
 const LEASE_UPSTREAM_MS = 240_000;
 
 function createLeaseStore(chunksInput, clock, { renew = true, renewThrows = null } = {}) {
@@ -1296,7 +1269,6 @@ async function runLeaseScenario({ count = 12, flagged = [1, 3, 5, 7, 8, 9, 10], 
   const store = createLeaseStore(chunks, clock, { renew, ...storeOpts });
   const sonnetCalls = [];
   const bClaims = new Set();
-  // Worker B polls after every paid call and takes the first expired chunk it can.
   const workerBPoll = async () => {
     for (const c of chunks) {
       if (bClaims.has(c.id)) continue;
@@ -1329,7 +1301,6 @@ async function runLeaseScenario({ count = 12, flagged = [1, 3, 5, 7, 8, 9, 10], 
 }
 
 function currentEscChunk(req, chunks) {
-  // Escalation requests carry the flagged chunk's PDF via its filename and/or "DOCUMENT #n".
   const text = JSON.stringify(req.messages);
   const byName = text.match(/DOCUMENT #\d+ \((chk_\d+)\.pdf\)/);
   if (byName) return byName[1];
@@ -1358,7 +1329,6 @@ test('lease: an expired but unclaimed lease is renewed before the escalation cal
   const { results, sonnetCalls } = await runLeaseScenario({
     count: 2, flagged: [1], tier1Ms: 10_000, firstLeaseMs: 1000, storeOpts: {},
   });
-  // Poll by B is disabled implicitly: the tier-1 poll claims chunk 0 (expired). Only chunk 1 escalates.
   assert(sonnetCalls.length <= 1, 'At most one Sonnet call');
   for (const call of sonnetCalls) {
     assert(call.leaseRemainingMs >= LEASE_UPSTREAM_MS + 60_000 - 5_000, `Lease at Sonnet call must cover upstream timeout + 60s, got ${call.leaseRemainingMs}ms`);
@@ -1371,7 +1341,6 @@ test('lease: lease stolen before an escalation => stale, no Sonnet call for it, 
     count: 3, flagged: [1], tier1Ms: 0, firstLeaseMs: 90_000,
     hook: async ({ phase, store: st, clock }) => {
       if (phase !== 'tier1') return;
-      // B takes chunk 1 outright during the Tier-1 call (A's lease on it has lapsed).
       const c = st.chunks.get('chk_1');
       st.chunks.set('chk_1', { ...c, abstractionWorkerId: 'wkr_B', abstractionLeaseExpiresAt: clock.t + 90_000 });
     },
@@ -1414,14 +1383,12 @@ test('lease: a store without renewChunkAbstractionLease keeps the status/worker 
   assert(stolen.results.find(r => r.chunkId === 'chk_1')?.status === 'stale', 'Fallback guard must still report stale');
 });
 
-// ---- lease coverage: loss before Tier-1, getChunk failures, fallbackToSingles renewals, held bookkeeping ----
 const LEASE_COUNTED = ['tier1', 'solo:', 'sonnet:'];
 
 function stealLeaseChunk(store, clock, id, leaseMs = 3_600_000) {
   store.chunks.set(id, { ...store.chunks.get(id), abstractionWorkerId: 'wkr_B', abstractionLeaseExpiresAt: clock.t + leaseMs });
 }
 
-// Records every claim, renewal, save and paid model call of one processMultiChunkAbstraction run in `events`.
 async function runLeaseBatch({
   count = 3, flagged = [], renew = true, firstLeaseMs = 150, tier1Throws = false, tier1Ms = 200, soloMs = 0, sonnetMs = 0,
   soloFlagged = false, storeOpts = {}, prepareStore = null, onLoad = null, onModelCall = null, workerBPolls = false,
@@ -1610,7 +1577,6 @@ test('lease: held shrinks, so a chunk persisted in the batch loop is not renewed
     assert(savedAt !== -1, `${id} must be saved`);
     assert(!events.slice(savedAt + 1).includes(`renew:${id}`), `${id} was renewed after it was persisted`);
   }
-  // Pre-batch renewal + every paid call renews the chunks still held.
   const counts = Object.fromEntries(['chk_0', 'chk_1', 'chk_2', 'chk_3'].map(id => [id, countEvents(events, `renew:${id}`)]));
   assert(JSON.stringify(counts) === JSON.stringify({ chk_0: 2, chk_1: 3, chk_2: 3, chk_3: 4 }), `Unexpected renewal counts ${JSON.stringify(counts)}`);
 });
@@ -1729,7 +1695,6 @@ test('lease (#150 double-bill edge): persist-failed escalated chunk stays renewe
         events.push('tier1');
         clock.t += 200;
         await workerBPoll();
-        // chk_0 and chk_3 fail parse (fallbackChunks); chk_1 escalates then fails persist once (noEscalateFallbackChunks); chk_2 persists.
         return {
           text: JSON.stringify([
             { docIndex: 1, abstract: '' },
@@ -1743,7 +1708,6 @@ test('lease (#150 double-bill edge): persist-failed escalated chunk stays renewe
       }
       const id = currentEscChunk(req, chunks);
       events.push(`solo:${id}`);
-      // Two slow 200s solos total 400s (> 300s callLeaseMs), so chk_1 in the second fallback list would expire without renewal.
       clock.t += 200_000;
       await workerBPoll();
       return { text: cleanBatchAbstract(`Solo ${id}`), model: 'gemini-3.1-flash-lite', usage: {} };

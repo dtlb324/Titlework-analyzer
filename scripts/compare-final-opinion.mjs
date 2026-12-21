@@ -106,7 +106,6 @@ async function loadJobContext(store, jobId) {
 }
 
 export function resolveMode(ctx) {
-  // A merge of only the finished segments would silently drop the rest while the preamble claims full coverage.
   const stored = ctx.storedSegmentCount ?? ctx.segmentSummaries.length;
   if (stored > 1) {
     if (ctx.segmentSummaries.length === stored) return 'merge';
@@ -122,11 +121,7 @@ export function resolveMode(ctx) {
   );
 }
 
-// Per-model thinking params for one arm. Gemini 3 defaults to minimal, Gemini 2.5 to a dynamic budget (-1).
-// Use levels, never budgets, on Gemini 4. Helium defaults to low; numbered Gemini 4
-// models keep their provider default when no level is requested.
 export function resolveFinalOpinionThinking(rawModel, thinkingLevel) {
-  // OpenRouter slugs (google/gemini-...) are the same models.
   const model = String(rawModel || '').replace(/^google\//i, '');
   const isGemini = /^gemini-/i.test(model);
   if (isGemini4SeriesModel(model)) {
@@ -174,7 +169,6 @@ export async function generateFinalOpinion({ mode, ctx, model, thinkingLevel: re
     messages,
     thinkingLevel: thinkingLevel || undefined,
     thinkingBudget: thinkingBudget !== undefined ? thinkingBudget : undefined,
-    // OpenRouter ignores the Gemini thinking fields and reads its unified reasoning effort instead.
     ...(thinkingLevel && shouldUseOpenRouter(config.model) ? { reasoningEffort: thinkingLevel } : {}),
   });
 
@@ -409,7 +403,6 @@ async function main() {
   }
 
   const thinkingLevel = args.geminiThinkingLevel || process.env.GEMINI_THINKING_LEVEL || null;
-  // Validate the same name resolveFinalOpinionThinking uses: an OpenRouter google/ slug is the same model.
   const geminiModelName = String(args.geminiModel || '').replace(/^google\//i, '');
   if (thinkingLevel && isGemini4SeriesModel(geminiModelName)
     && !resolveGeminiThinkingConfig(geminiModelName, { thinkingLevel })) {
