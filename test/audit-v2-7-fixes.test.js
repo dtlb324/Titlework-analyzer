@@ -98,7 +98,7 @@ test('C1: synthesis on a complete job is refused before planning, so the saved o
   await saveServerAbstract(ids);
   await store.saveJobResult(ids.jobId, { status: 'complete', finalTitleOpinion: 'Browser opinion' });
   let modelCalls = 0;
-  const modelClient = async () => { modelCalls += 1; return { text: OPINION, model: 'claude-sonnet-5-5', usage: {} }; };
+  const modelClient = async () => { modelCalls += 1; return { text: OPINION, model: 'claude-sonnet-5-6', usage: {} }; };
 
   await expectStatusCode(processSynthesisJob(ids.jobId, { store, modelClient, budgetMs: 5_000 }), 409);
   await expectStatusCode(enqueueSynthesisJob(ids.jobId, { store }), 409);
@@ -207,11 +207,11 @@ test('H5: halves of a truncated single-pass opinion run on the partial synthesis
     if (kind === 'original') return { text: OPINION.slice(0, 100), model: request.model, usage: {}, stopReason: 'max_tokens' };
     return { text: kind === 'half' ? SEGMENT : OPINION, model: request.model, usage: {}, stopReason: 'end_turn' };
   };
-  await processSynthesisJob(jobId, { store, modelClient, config: { model: 'claude-sonnet-5-5', maxAttempts: 3 }, budgetMs: 5_000 });
-  const partial = getPartialSynthesisConfig({ model: 'claude-sonnet-5-5', maxAttempts: 3 });
+  await processSynthesisJob(jobId, { store, modelClient, config: { model: 'claude-sonnet-5-6', maxAttempts: 3 }, budgetMs: 5_000 });
+  const partial = getPartialSynthesisConfig({ model: 'claude-sonnet-5-6', maxAttempts: 3 });
   assert.deepEqual(calls.map(call => call.kind), ['original', 'half', 'half', 'recombine']);
   assert.deepEqual(calls.filter(call => call.kind === 'half').map(call => call.model), [partial.model, partial.model]);
-  assert.notEqual(partial.model, 'claude-sonnet-5-5');
+  assert.notEqual(partial.model, 'claude-sonnet-5-6');
   assert.equal((await segmentRow(jobId)).status, 'complete');
 });
 
@@ -820,7 +820,7 @@ test('L5: a zero concurrency still runs every item, and rollups, cancel, preview
 
   const merging = await store.createJob({ subjectTract: 'Section 12', contextNotes: '', totalDocuments: 1 });
   await pg.db.query("UPDATE analysis_jobs SET status = 'synthesizing', synthesis_plan_id = 'plan_l5' WHERE id = $1", [merging.id]);
-  await store.setSynthesisPreview(merging.id, { text: 'draft', modelUsed: 'claude-sonnet-5-5' });
+  await store.setSynthesisPreview(merging.id, { text: 'draft', modelUsed: 'claude-sonnet-5-6' });
   await store.clearSynthesisPreview(merging.id);
   assert.equal((await store.getSynthesisPreview(merging.id)).modelUsed, null);
   await pg.db.query("UPDATE analysis_jobs SET synthesis_merge_worker_id = 'wkr_legacy', synthesis_merge_lease_expires_at = NULL WHERE id = $1", [merging.id]);
@@ -838,14 +838,14 @@ test('L6: stream errors keep their text, and OpenRouter routing, slugs and strea
   const previousProvider = process.env.MODEL_PROVIDER;
   process.env.MODEL_PROVIDER = ' OpenRouter ';
   try {
-    assert.equal(shouldUseOpenRouter('claude-sonnet-5-5'), true);
+    assert.equal(shouldUseOpenRouter('claude-sonnet-5-6'), true);
   } finally {
     if (previousProvider === undefined) delete process.env.MODEL_PROVIDER;
     else process.env.MODEL_PROVIDER = previousProvider;
   }
   assert.deepEqual(
-    ['claude-sonnet-5-5', 'claude-opus-4-7', 'claude-sonnet-5', 'gemini-3.1-flash-lite'].map(model => buildOpenRouterRequestBody({ model, maxTokens: 10, messages: [] }).model),
-    ['anthropic/claude-sonnet-5.5', 'anthropic/claude-opus-4.7', 'anthropic/claude-sonnet-5', 'google/gemini-3.1-flash-lite'],
+    ['claude-sonnet-5-6', 'claude-opus-4-7', 'claude-sonnet-5', 'gemini-3.1-flash-lite'].map(model => buildOpenRouterRequestBody({ model, maxTokens: 10, messages: [] }).model),
+    ['anthropic/claude-sonnet-5.6', 'anthropic/claude-opus-4.7', 'anthropic/claude-sonnet-5', 'google/gemini-3.1-flash-lite'],
   );
 
   let sentBody = null;
@@ -857,7 +857,7 @@ test('L6: stream errors keep their text, and OpenRouter routing, slugs and strea
     return new Response('data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n', { status: 200 });
   };
   try {
-    await invokeModel({ model: 'anthropic/claude-sonnet-5.5', maxTokens: 9_000, system: 'sys', messages: [{ role: 'user', content: 'q' }], reasoningEffort: 'high' }, { timeoutMs: 5_000 });
+    await invokeModel({ model: 'anthropic/claude-sonnet-5.6', maxTokens: 9_000, system: 'sys', messages: [{ role: 'user', content: 'q' }], reasoningEffort: 'high' }, { timeoutMs: 5_000 });
   } finally {
     globalThis.fetch = previousFetch;
     if (previousKey === undefined) delete process.env.OPENROUTER_API_KEY;

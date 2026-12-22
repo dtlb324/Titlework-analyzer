@@ -266,7 +266,7 @@ test('H3 & H11: validation-failure clearSynthesisPreview preserves ownership, de
       text: makeGoodOpinion('DEGRADED PREVIEW MISSING DOC'),
       complete: true,
       degraded: true,
-      modelUsed: 'claude-sonnet-5-5',
+      modelUsed: 'claude-sonnet-5-6',
     },
     result: null,
     async getJob() { return this.job; },
@@ -296,7 +296,7 @@ test('H3 & H11: validation-failure clearSynthesisPreview preserves ownership, de
     workerId: 'wkr_owner',
     modelClient: async () => {
       mergeCalls += 1;
-      return { text: 'Too short invalid opinion.', model: 'claude-sonnet-5-5', usage: {} };
+      return { text: 'Too short invalid opinion.', model: 'claude-sonnet-5-6', usage: {} };
     },
   });
   assert.equal(mergeCalls, 1, 'Degraded preview must not be reused on an all-segments-complete merge');
@@ -399,7 +399,7 @@ test('H4: non-fatal preview DB errors, merge lease renewal, repair retry cap, an
     modelClient: async req => {
       modelCalls += 1;
       if (req.onDelta) await req.onDelta('chunk', opinion);
-      return { text: opinion, model: 'claude-sonnet-5-5', usage: { input_tokens: 10, output_tokens: 20 } };
+      return { text: opinion, model: 'claude-sonnet-5-6', usage: { input_tokens: 10, output_tokens: 20 } };
     },
   });
   assert.equal(modelCalls, 1);
@@ -444,7 +444,7 @@ test('H4: non-fatal preview DB errors, merge lease renewal, repair retry cap, an
     config: { maxAttempts: 2 },
     modelClient: async () => {
       segCalls += 1;
-      return { text: 'bad output', model: 'claude-sonnet-5-5', usage: {} };
+      return { text: 'bad output', model: 'claude-sonnet-5-6', usage: {} };
     },
   });
   assert.equal(segCalls, 2, `Expected maxAttempts=2 to cap repair retries at 2 calls, got ${segCalls}`);
@@ -747,7 +747,7 @@ test('H14: callBackend reports JSON 401 password errors accurately, picks right 
   const app = loadIndex({
     fetchImpl: async (_url, init) => {
       const body = JSON.parse(init.body);
-      if (body.model === 'claude-sonnet-5-5' && body.messages[0].content === 'key-error') {
+      if (body.model === 'claude-sonnet-5-6' && body.messages[0].content === 'key-error') {
         return jsonResponse(401, { error: { type: 'authentication_error', message: 'invalid x-api-key' } });
       }
       return jsonResponse(401, { error: 'Invalid password.' });
@@ -758,7 +758,7 @@ test('H14: callBackend reports JSON 401 password errors accurately, picks right 
     err => err.status === 401 && /Incorrect password/i.test(err.message) && !/GEMINI_API_KEY/.test(err.message),
   );
   await assert.rejects(
-    app.ctx.callBackend([{ role: 'user', content: 'key-error' }], 'sys', { model: 'claude-sonnet-5-5' }),
+    app.ctx.callBackend([{ role: 'user', content: 'key-error' }], 'sys', { model: 'claude-sonnet-5-6' }),
     err => err.status === 401 && /ANTHROPIC_API_KEY/.test(err.message),
   );
 });

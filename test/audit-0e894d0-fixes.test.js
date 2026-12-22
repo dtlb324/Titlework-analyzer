@@ -256,7 +256,7 @@ test('BUG-07: an error after the paid batch call never re-fires the Sonnet escal
   const modelClient = async request => {
     if (request.escalation) {
       escalations += 1;
-      return { text: cleanBatchAbstract('Bob Two'), model: 'claude-sonnet-5-5', usage: {} };
+      return { text: cleanBatchAbstract('Bob Two'), model: 'claude-sonnet-5-6', usage: {} };
     }
     if (request.responseSchema?.type === 'array') {
       failClaim = true;
@@ -290,7 +290,7 @@ test('BUG-08: a 200 response whose JSON body fails to read is an error, not empt
       /timeout/i,
     );
     await assert.rejects(
-      invokeModel({ model: 'claude-sonnet-5-5', maxTokens: 100, system: 's', messages: [{ role: 'user', content: 'q' }] }, { timeoutMs: 5_000 }),
+      invokeModel({ model: 'claude-sonnet-5-6', maxTokens: 100, system: 's', messages: [{ role: 'user', content: 'q' }] }, { timeoutMs: 5_000 }),
       /timeout/i,
     );
   }));

@@ -711,7 +711,7 @@ const hasVisualBlock = body =>
 
 const parseBlocks = call => (call.content.startsWith('[') ? JSON.parse(call.content) : null);
 
-test('priority 6: browser callAbstractionWithEscalation escalates once to claude-sonnet-5-5 on ILLEGIBLE marker', async () => {
+test('priority 6: browser callAbstractionWithEscalation escalates once to claude-sonnet-5-6 on ILLEGIBLE marker', async () => {
   const server = makeJobServer({
     hooks: browserOnlyStorage,
     analyzeReply: body => {
@@ -727,9 +727,9 @@ test('priority 6: browser callAbstractionWithEscalation escalates once to claude
 
   assert.equal(server.analyze.length, 3);
   assert.equal(server.analyze[0].model.startsWith('gemini'), true);
-  assert.equal(server.analyze[1].model, 'claude-sonnet-5-5');
+  assert.equal(server.analyze[1].model, 'claude-sonnet-5-6');
   assert.equal(Array.isArray(parseBlocks(server.analyze[1])), true);
-  assert.equal(server.analyze[2].model, 'claude-sonnet-5-5');
+  assert.equal(server.analyze[2].model, 'claude-sonnet-5-6');
   assert.equal(parseBlocks(server.analyze[2]), null);
   assert.equal(app.getEl('highDpiRereadBar').innerHTML, '');
 });
@@ -847,7 +847,7 @@ test('priority 7: home re-read checks the durable status before processing flagg
   const rereadBlocks = parseBlocks(newCalls[0]);
   assert.equal(rereadBlocks.some(b => b.type === 'document'), false);
   assert.equal(rereadBlocks.filter(b => b.type === 'image').length, 2);
-  assert.equal(newCalls[1].model, 'claude-sonnet-5-5');
+  assert.equal(newCalls[1].model, 'claude-sonnet-5-6');
   assert.match(newCalls[1].content, /Clean PNG abstract to Alice/);
   assert.match(newCalls[1].content, /Vol\. 42, Page 109/);
   assert.equal(app.getEl('highDpiRereadBar').innerHTML, '');
@@ -947,7 +947,7 @@ test('priority 6/7: secondary-field ILLEGIBLE markers, CSVs, and opinion prose d
 
   assert.equal(server.analyze.length, 2);
   assert.equal(server.analyze[0].model.startsWith('gemini'), true);
-  assert.equal(server.analyze[1].model, 'claude-sonnet-5-5');
+  assert.equal(server.analyze[1].model, 'claude-sonnet-5-6');
   assert.equal(parseBlocks(server.analyze[1]), null);
   assert.equal(app.getEl('highDpiRereadBar').innerHTML, '');
 

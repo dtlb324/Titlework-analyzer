@@ -562,12 +562,12 @@ test('M7: batch escalation truncation fails cleanly without saving Tier 1 abstra
     store: makeBatchStore(),
     workerId: 'wkr_1',
     escalationEnabled: true,
-    escalationModel: 'claude-sonnet-5-5',
+    escalationModel: 'claude-sonnet-5-6',
     blobLoader: async () => ({ bytes: Buffer.from('a,b\n1,2'), mediaType: 'text/csv' }),
     modelClient: async req => {
       modelCalls += 1;
       if (req.escalation) {
-        return { text: 'PARTIAL TRUNCATED', model: 'claude-sonnet-5-5', stopReason: 'max_tokens', usage: { input_tokens: 5, output_tokens: 100 } };
+        return { text: 'PARTIAL TRUNCATED', model: 'claude-sonnet-5-6', stopReason: 'max_tokens', usage: { input_tokens: 5, output_tokens: 100 } };
       }
       return {
         text: JSON.stringify([
@@ -669,7 +669,7 @@ test('M8: ready transitions, continuation doc counts, newest followups, turns=0,
     config: { followupHistoryTurns: 0 },
     modelClient: async req => {
       capturedMessages = req.messages;
-      return { text: 'answer', model: 'claude-sonnet-5-5', usage: {} };
+      return { text: 'answer', model: 'claude-sonnet-5-6', usage: {} };
     },
   });
   assert(!capturedMessages[0].content.includes('old q'), 'followupHistoryTurns: 0 must exclude prior turns');
@@ -807,7 +807,7 @@ test('M9: frontend derivedProgressPercent, turns=0 followup, MIME inference, hig
       }
       return jsonResponse(200, {
         content: [{ type: 'text', text: '## CHAIN OF TITLE SUMMARY\nUpdated high-DPI opinion.\n\n## MINERAL OWNERSHIP\nAlice 100%.' }],
-        model: 'claude-sonnet-5-5',
+        model: 'claude-sonnet-5-6',
         usage: { input_tokens: 10, output_tokens: 10 },
       });
     },
@@ -921,10 +921,10 @@ test('M10: verify-release rejects valueless env entries & accepts OpenRouter; co
   await generateFinalOpinion({
     mode: 'merge',
     ctx: { abstracts: [{ filename: 'a', abstract: 'b' }], segmentSummaries: [{ filename: 's1', abstract: 'x' }, { filename: 's2', abstract: 'y' }], tract: 'T', contextNotes: '' },
-    model: 'claude-sonnet-5-5',
+    model: 'claude-sonnet-5-6',
     invokeModelFn: async req => {
       capturedMaxTokens = req.maxTokens;
-      return { text: 'opinion', model: 'claude-sonnet-5-5', stopReason: 'end_turn', usage: {} };
+      return { text: 'opinion', model: 'claude-sonnet-5-6', stopReason: 'end_turn', usage: {} };
     },
   });
   assert.equal(capturedMaxTokens, 16000);
@@ -932,8 +932,8 @@ test('M10: verify-release rejects valueless env entries & accepts OpenRouter; co
     () => generateFinalOpinion({
       mode: 'merge',
       ctx: { abstracts: [], segmentSummaries: [{ filename: 's1', abstract: 'x' }, { filename: 's2', abstract: 'y' }], tract: 'T', contextNotes: '' },
-      model: 'claude-sonnet-5-5',
-      invokeModelFn: async () => ({ text: 'cut', model: 'claude-sonnet-5-5', stopReason: 'max_tokens', usage: {} }),
+      model: 'claude-sonnet-5-6',
+      invokeModelFn: async () => ({ text: 'cut', model: 'claude-sonnet-5-6', stopReason: 'max_tokens', usage: {} }),
     }),
     err => err.code === 'output_truncated',
   );
@@ -1062,8 +1062,8 @@ test('L4–L8 (backend/OCR/worker): error banner reset, terminal guards, error s
   try {
     await withEnv({ ANTHROPIC_API_KEY: 'ant-test', GEMINI_API_KEY: 'gem-test' }, async () => {
       for (const call of [
-        () => invokeAnthropicModel({ model: 'claude-sonnet-5-5', maxTokens: 100, messages: [{ role: 'user', content: 'hi' }] }),
-        () => invokeAnthropicModelStream({ model: 'claude-sonnet-5-5', maxTokens: 100, messages: [{ role: 'user', content: 'hi' }] }),
+        () => invokeAnthropicModel({ model: 'claude-sonnet-5-6', maxTokens: 100, messages: [{ role: 'user', content: 'hi' }] }),
+        () => invokeAnthropicModelStream({ model: 'claude-sonnet-5-6', maxTokens: 100, messages: [{ role: 'user', content: 'hi' }] }),
         () => invokeGeminiGenerateContent({ model: 'gemini-3.1-flash-lite', maxTokens: 100, messages: [{ role: 'user', content: 'hi' }] }),
       ]) {
         await assert.rejects(call, err => !err.message.includes('[object Object]'));

@@ -70,9 +70,9 @@ test('buildOpenRouterRequestBody maps model with auto name-mapping', () => {
   assert(req.model === 'anthropic/claude-sonnet-5', `Expected anthropic prefix, got ${req.model}`);
 });
 
-test('buildOpenRouterRequestBody maps Sonnet 5.5 to the dotted OpenRouter slug', () => {
-  const req = buildOpenRouterRequestBody({ model: 'claude-sonnet-5-5', maxTokens: 100, messages: [] });
-  assert(req.model === 'anthropic/claude-sonnet-5.5', `Expected dotted OpenRouter slug, got ${req.model}`);
+test('buildOpenRouterRequestBody maps Sonnet 5.6 to the dotted OpenRouter slug', () => {
+  const req = buildOpenRouterRequestBody({ model: 'claude-sonnet-5-6', maxTokens: 100, messages: [] });
+  assert(req.model === 'anthropic/claude-sonnet-5.6', `Expected dotted OpenRouter slug, got ${req.model}`);
 });
 
 test('buildOpenRouterRequestBody maps gemini model automatically', () => {
@@ -290,10 +290,10 @@ test('invokeOpenRouterModel throws key error when API key is missing', async () 
 
 test('normalizeOpenRouterResponse reports a length finish as max_tokens and keeps the text and usage', () => {
   const result = normalizeOpenRouterResponse({
-    model: 'anthropic/claude-sonnet-5.5',
+    model: 'anthropic/claude-sonnet-5.6',
     choices: [{ message: { content: 'truncated opinion' }, finish_reason: 'length' }],
     usage: { prompt_tokens: 10, completion_tokens: 5 },
-  }, 'claude-sonnet-5-5');
+  }, 'claude-sonnet-5-6');
   assert(result.stopReason === 'max_tokens', `Expected max_tokens, got ${result.stopReason}`);
   assert(result.text === 'truncated opinion');
   assert(result.usage.input_tokens === 10 && result.usage.output_tokens === 5);

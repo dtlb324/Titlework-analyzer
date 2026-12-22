@@ -66,7 +66,7 @@ async function jobWithChunk() {
          synthesis_preview_text = $3,
          synthesis_preview_complete = true,
          synthesis_preview_bytes = 12,
-         synthesis_preview_model_used = 'claude-sonnet-5-5'
+         synthesis_preview_model_used = 'claude-sonnet-5-6'
      WHERE id = $1`,
     [job.id, PLAN_ID, PREVIEW, MERGE_WORKER],
   );
@@ -106,7 +106,7 @@ async function restorePaidPlan(jobId) {
          synthesis_preview_text = $3,
          synthesis_preview_complete = true,
          synthesis_preview_bytes = 12,
-         synthesis_preview_model_used = 'claude-sonnet-5-5'
+         synthesis_preview_model_used = 'claude-sonnet-5-6'
      WHERE id = $1`,
     [jobId, PLAN_ID, PREVIEW],
   );
@@ -155,7 +155,7 @@ test('a merge that commits before the abstract write keeps the paid opinion and 
     assert.equal(job.synthesisPreviewText, PREVIEW);
     assert.equal(job.synthesisPreviewComplete, true);
     assert.equal(job.synthesisPreviewBytes, 12);
-    assert.equal(job.synthesisPreviewModelUsed, 'claude-sonnet-5-5');
+    assert.equal(job.synthesisPreviewModelUsed, 'claude-sonnet-5-6');
   }
 });
 

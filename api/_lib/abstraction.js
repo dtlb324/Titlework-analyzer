@@ -12,7 +12,7 @@ import { getStorageConfig, isAllowedStorageUrl, readObject, storageIsConfigured,
 const REQUEST_ENVELOPE_SAFE_BYTES = clampInt(process.env.REQUEST_ENVELOPE_SAFE_BYTES, 18_000_000, 100_000, 20_000_000);
 const REQUEST_OVERHEAD_BYTES = 350_000;
 const DEFAULT_ABSTRACT_MODEL = HELIUM_ID;
-const DEFAULT_ESCALATION_MODEL = 'claude-sonnet-5-5';
+const DEFAULT_ESCALATION_MODEL = 'claude-sonnet-5-6';
 const REMOVED_ABSTRACT_MODELS = new Set(['claude-haiku-4-5', 'claude-3-5-haiku-20241022', 'claude-3-5-haiku-latest']);
 
 export function resolveAbstractModel() {

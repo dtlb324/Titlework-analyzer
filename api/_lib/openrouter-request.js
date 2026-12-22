@@ -19,7 +19,7 @@ export function shouldUseOpenRouter(model) {
   return false;
 }
 
-// OpenRouter writes Claude minor versions with a dot: claude-sonnet-5-5 -> anthropic/claude-sonnet-5.5.
+// OpenRouter writes Claude minor versions with a dot: claude-sonnet-5-6 -> anthropic/claude-sonnet-5.6.
 function mapModelName(model) {
   const modelName = String(model || '').trim();
   if (modelName.includes('/')) return modelName;

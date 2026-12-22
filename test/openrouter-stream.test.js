@@ -245,7 +245,7 @@ test('consumeOpenRouterMessageStream rejects streams that end without [DONE] or 
 
 test('consumeOpenRouterMessageStream completes only on a valid finish reason followed by [DONE], keeping usage that arrives in between', async () => {
   for (const finishReason of ['stop', 'tool_calls', 'content_filter']) {
-    const wire = frame({ model: 'anthropic/claude-sonnet-5.5', choices: [{ index: 0, delta: { content: 'A' } }] })
+    const wire = frame({ model: 'anthropic/claude-sonnet-5.6', choices: [{ index: 0, delta: { content: 'A' } }] })
       + textFrame('B')
       + stopFrame(finishReason)
       + frame({ choices: [], usage: { prompt_tokens: 100, completion_tokens: 90 } })
@@ -253,7 +253,7 @@ test('consumeOpenRouterMessageStream completes only on a valid finish reason fol
     const result = await consumeOpenRouterMessageStream(nativeBody(wire));
     assertStrict.equal(result.text, 'AB');
     assertStrict.equal(result.stopReason, finishReason);
-    assertStrict.equal(result.model, 'anthropic/claude-sonnet-5.5');
+    assertStrict.equal(result.model, 'anthropic/claude-sonnet-5.6');
     assertStrict.deepEqual(result.usage, { input_tokens: 100, output_tokens: 90 });
   }
 });

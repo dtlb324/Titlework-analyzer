@@ -24,13 +24,13 @@ in `README.md` — follow it; this file is a pointer, not a copy.
   GCS signed URLs live in `api/_lib/storage.js`; the browser uploads straight to
   the bucket.
 - AI: `gemini-helium` (low effort) abstracts each chunk (`api/_lib/abstraction.js`)
-  and writes partial synthesis on large jobs. `claude-sonnet-5-5` writes the
+  and writes partial synthesis on large jobs. `claude-sonnet-5-6` writes the
   final opinion, answers follow-ups, and re-reads low-confidence abstracts
   (`api/_lib/synthesis.js`, `ABSTRACT_ESCALATION_MODEL`).
   `MODEL_PROVIDER=openrouter` sends calls through OpenRouter
   (`shouldUseOpenRouter` in `api/_lib/openrouter-request.js`, used by
   `api/_lib/model-client.js`). A model id that already contains `/` takes
-  that route too. `claude-sonnet-5-5` maps to OpenRouter `anthropic/claude-sonnet-5.5`.
+  that route too. `claude-sonnet-5-6` maps to OpenRouter `anthropic/claude-sonnet-5.6`.
 - Frontend is split into `public/index.html`, `public/app.css`, and `public/app.js`.
 
 ### Commands
@@ -83,7 +83,8 @@ in `README.md` — follow it; this file is a pointer, not a copy.
   is a Map mock, not that SQL.
 - Claude request bodies are `model`, `max_tokens`, `system`, and `messages`
   (`buildMessagesRequestBody` in `api/_lib/anthropic-request.js`). Sonnet 5
-  and Sonnet 5.5 reject `thinking`, `temperature`, `top_p`, and `top_k`.
+  and Sonnet 5.6 reject thinking budgets, `temperature`, `top_p`, and `top_k`.
+  Sonnet 5.6 cannot turn thinking off, and its default effort is `medium`.
   Only the OCR lab adds an optional `output_config.effort` (Haiku 5.5 runs at
   `medium`); production calls never set it.
 

@@ -29,6 +29,7 @@ const BASE_ALLOWED_MODELS = [
   'claude-sonnet-4-6',
   'claude-sonnet-5',
   'claude-sonnet-5-5',
+  'claude-sonnet-5-6',
   HELIUM_ID,
   'gemini-3.1-flash-lite',
   'gemini-2.5-flash',

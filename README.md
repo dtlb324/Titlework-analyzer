@@ -53,12 +53,12 @@ Titlework Analyzer is built with **Node.js 26 ESM and zero web framework** (`nod
 2. **Document abstraction (`gemini-helium`, low effort):**
    - Workers claim chunks with an atomic, lease-guarded `UPDATE ... RETURNING` query and renew leases before each paid model call. If no worker is running, leaving the browser tab open lets the API run bounded batches (`WORKFLOW_KICK_ON_START`, on by default).
    - **Text vs. visual routing:** Clean text-extracted PDFs and CSVs can be packed into multi-document batches (default up to 6 docs, keyed by document index). Scanned, stamped, image-backed, or large PDFs and images run solo with Gemini `MEDIA_RESOLUTION_HIGH`. Oversized visual PDFs upload through the Gemini Files API or split by page range with one-page overlap.
-   - **Quality checks & escalation:** Deterministic quality checks (`validateAbstractQuality`) inspect abstracts for missing key fields or defects. When `ABSTRACTION_ESCALATION_ENABLED` is on, flagged chunks get a single visual re-read on `claude-sonnet-5-5`. If unreadable values remain marked `ILLEGIBLE - VERIFY MANUALLY`, the UI offers a **Re-read as high-DPI page images** action that renders pages locally in the browser (`public/pdf-raster.js` via `pdfjs-dist`).
+   - **Quality checks & escalation:** Deterministic quality checks (`validateAbstractQuality`) inspect abstracts for missing key fields or defects. When `ABSTRACTION_ESCALATION_ENABLED` is on, flagged chunks get a single visual re-read on `claude-sonnet-5-6`. If unreadable values remain marked `ILLEGIBLE - VERIFY MANUALLY`, the UI offers a **Re-read as high-DPI page images** action that renders pages locally in the browser (`public/pdf-raster.js` via `pdfjs-dist`).
    - If server-side abstraction is unavailable, the browser can fall back to client-driven batching (up to 24 small documents per call) and client-side PDF splitting.
-3. **Synthesis & follow-ups (`claude-sonnet-5-5` + `gemini-helium`):**
-   - Small jobs synthesize in a single `claude-sonnet-5-5` pass.
-   - Large jobs split abstracts into parallel segments summarized by `gemini-helium` at low effort, optionally compact large merge inputs, and merge into a final ownership opinion with `claude-sonnet-5-5` (optionally streamed to `GET /api/jobs/:id/synthesis/preview`).
-   - Follow-up questions run against `claude-sonnet-5-5` with conversation history stored in `followup_messages`.
+3. **Synthesis & follow-ups (`claude-sonnet-5-6` + `gemini-helium`):**
+   - Small jobs synthesize in a single `claude-sonnet-5-6` pass.
+   - Large jobs split abstracts into parallel segments summarized by `gemini-helium` at low effort, optionally compact large merge inputs, and merge into a final ownership opinion with `claude-sonnet-5-6` (optionally streamed to `GET /api/jobs/:id/synthesis/preview`).
+   - Follow-up questions run against `claude-sonnet-5-6` with conversation history stored in `followup_messages`.
 4. **Resumability & export:** Every job is bookmarkable at `#/job/<id>` (recent jobs at `#/jobs`). Users can cancel jobs, retry single or failed chunks, and export the final opinion to PDF in the browser with `jsPDF`.
 
 ---
@@ -202,7 +202,7 @@ MODEL_PROVIDER=openrouter
 ```
 
 - `shouldUseOpenRouter` in `api/_lib/openrouter-request.js` routes a call through OpenRouter when `MODEL_PROVIDER=openrouter` or when a configured model ID contains `/`. Any other value (or unset) uses direct Gemini and Anthropic routing.
-- Model ID mapping: versioned IDs such as `claude-sonnet-5-5` and `claude-opus-4-7` map to dotted slugs (`anthropic/claude-sonnet-5.5`, `anthropic/claude-opus-4.7`); other `claude-*` IDs map to `anthropic/<id>`; `gemini-*` IDs map to `google/<id>`; IDs already containing `/` are sent unchanged.
+- Model ID mapping: versioned IDs such as `claude-sonnet-5-6` and `claude-opus-4-7` map to dotted slugs (`anthropic/claude-sonnet-5.6`, `anthropic/claude-opus-4.7`); other `claude-*` IDs map to `anthropic/<id>`; `gemini-*` IDs map to `google/<id>`; IDs already containing `/` are sent unchanged.
 - A missing `OPENROUTER_API_KEY` on an OpenRouter call fails with `OPENROUTER_API_KEY is required when the selected provider is OpenRouter.`
 - **Important caveats:**
   - Server abstraction checks `abstractionApiKeyError`, so abstraction can start on OpenRouter without `GEMINI_API_KEY`.
@@ -371,10 +371,10 @@ Set runtime variables on both Cloud Run services unless a row says API only or w
 
 | Name | Default / behavior if unset |
 |---|---|
-| `SYNTHESIS_MODEL` | `claude-sonnet-5-5`. A Gemini ID or Haiku ID is ignored and replaced with the default. |
+| `SYNTHESIS_MODEL` | `claude-sonnet-5-6`. A Gemini ID or Haiku ID is ignored and replaced with the default. |
 | `SYNTHESIS_PARTIAL_MODEL` | `gemini-helium`. Accepts `gemini-` IDs and `google/gemini-` OpenRouter slugs; other IDs are ignored. |
 | `ABSTRACT_MODEL` | `gemini-helium`. A Haiku ID is replaced with the default. |
-| `ABSTRACT_ESCALATION_MODEL` | `claude-sonnet-5-5`. Used when a low-confidence or defective abstract is re-read. |
+| `ABSTRACT_ESCALATION_MODEL` | `claude-sonnet-5-6`. Used when a low-confidence or defective abstract is re-read. |
 | `GEMINI_THINKING_LEVEL` | `low` for `gemini-helium` on Google and OpenRouter, omitted for other models by default. Helium accepts `minimal`, `low`, `medium`, `high`, `xhigh`. Gemini 3 supports up to `high` (model-dependent); numbered Gemini 4 IDs support `low`, `medium`, `high`, plus `xhigh` on Hydrogen. |
 | `GEMINI_THINKING_BUDGET` | Legacy token budget; not sent for Helium or numbered Gemini 4 models. |
 | `GEMINI_INCLUDE_THOUGHTS` | Off. On direct Google requests, `true` adds thought summaries for Helium and Gemini 3/4 models with an active thinking level. |
@@ -514,7 +514,7 @@ When `DEPLOY_TO_CLOUD_RUN=true`, `.github/workflows/release.yml` passes these vi
 
 ## Cost and spend controls
 
-Each document chunk becomes an abstraction call unless worker batching packs multiple text-extracted chunks into one request. Partial synthesis runs one Gemini call per segment, and the final merge is a single Claude Sonnet 5.5 call. The server does not use Anthropic or Gemini async batch-job APIs; queue progress is tracked directly in Neon.
+Each document chunk becomes an abstraction call unless worker batching packs multiple text-extracted chunks into one request. Partial synthesis runs one Gemini call per segment, and the final merge is a single Claude Sonnet 5.6 call. The server does not use Anthropic or Gemini async batch-job APIs; queue progress is tracked directly in Neon.
 
 Defaults and flags that reduce token spend:
 

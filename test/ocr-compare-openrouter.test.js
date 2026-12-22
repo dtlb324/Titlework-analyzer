@@ -259,18 +259,18 @@ test('direct mode (unset or "direct") is unchanged: Gemini and Anthropic URLs an
 });
 
 test('buildOpenRouterRequestBody: reasoningEffort is opt-in and existing callers get the same body', () => {
-  const input = { model: 'claude-sonnet-5-5', maxTokens: 2000, system: 'sys', messages: [{ role: 'user', content: 'hi' }] };
-  const before = { model: 'anthropic/claude-sonnet-5.5', max_tokens: 2000, messages: [{ role: 'system', content: 'sys' }, { role: 'user', content: 'hi' }] };
+  const input = { model: 'claude-sonnet-5-6', maxTokens: 2000, system: 'sys', messages: [{ role: 'user', content: 'hi' }] };
+  const before = { model: 'anthropic/claude-sonnet-5.6', max_tokens: 2000, messages: [{ role: 'system', content: 'sys' }, { role: 'user', content: 'hi' }] };
   assert.deepEqual(buildOpenRouterRequestBody(input), before);
   assert.deepEqual(buildOpenRouterRequestBody({ ...input, reasoningEffort: undefined }), before);
   assert.deepEqual(buildOpenRouterRequestBody({ ...input, reasoningEffort: '' }), before);
   assert.deepEqual(buildOpenRouterRequestBody({ ...input, reasoningEffort: 'high' }), { ...before, reasoning: { effort: 'high' } });
 });
 
-test('OpenRouter slugs: Haiku 5.5 uses the dotted slug, Sonnet 5.5 is unchanged, Gemini keeps the google/ prefix', () => {
+test('OpenRouter slugs: Haiku 5.5 uses the dotted slug, Sonnet 5.6 is unchanged, Gemini keeps the google/ prefix', () => {
   const slug = model => buildOpenRouterRequestBody({ model, maxTokens: 1, messages: [] }).model;
   assert.equal(slug('claude-haiku-5-5'), 'anthropic/claude-haiku-5.5');
-  assert.equal(slug('claude-sonnet-5-5'), 'anthropic/claude-sonnet-5.5');
+  assert.equal(slug('claude-sonnet-5-6'), 'anthropic/claude-sonnet-5.6');
   assert.equal(slug('claude-sonnet-5'), 'anthropic/claude-sonnet-5');
   assert.equal(slug('gemini-4-hydrogen'), 'google/gemini-4-hydrogen');
   assert.equal(slug('gemini-3.1-flash-lite'), 'google/gemini-3.1-flash-lite');
@@ -281,10 +281,10 @@ test('invokeOpenRouterModel (production path) still sends no reasoning field and
   const calls = [];
   const result = await withLab({}, async (url, init) => {
     calls.push(JSON.parse(init.body));
-    return completion('anthropic/claude-sonnet-5.5', { prompt_tokens: 5, completion_tokens: 3, completion_tokens_details: { reasoning_tokens: 1 }, cost: 0.01 }, 'ok');
-  }, () => invokeOpenRouterModel({ model: 'claude-sonnet-5-5', maxTokens: 100, system: 'sys', messages: [{ role: 'user', content: 'hi' }] }));
+    return completion('anthropic/claude-sonnet-5.6', { prompt_tokens: 5, completion_tokens: 3, completion_tokens_details: { reasoning_tokens: 1 }, cost: 0.01 }, 'ok');
+  }, () => invokeOpenRouterModel({ model: 'claude-sonnet-5-6', maxTokens: 100, system: 'sys', messages: [{ role: 'user', content: 'hi' }] }));
   assert.deepEqual(Object.keys(calls[0]).sort(), ['max_tokens', 'messages', 'model']);
-  assert.deepEqual(result, { text: 'ok', model: 'anthropic/claude-sonnet-5.5', usage: { input_tokens: 5, output_tokens: 3 }, stopReason: 'stop' });
+  assert.deepEqual(result, { text: 'ok', model: 'anthropic/claude-sonnet-5.6', usage: { input_tokens: 5, output_tokens: 3 }, stopReason: 'stop' });
 });
 
 const usageOnly = usage => ({ ...ANSWERS, 'google/gemini-4-hydrogen': () => completion('google/gemini-4-hydrogen', usage) });
@@ -372,7 +372,7 @@ test('bad 200 responses become readable per-column errors, never "[object Object
 });
 
 test('non-ok OpenRouter responses give readable messages in the lab path and in invokeOpenRouterModel', async () => {
-  const request = { model: 'claude-sonnet-5-5', maxTokens: 10, system: 's', messages: [{ role: 'user', content: 'hi' }] };
+  const request = { model: 'claude-sonnet-5-6', maxTokens: 10, system: 's', messages: [{ role: 'user', content: 'hi' }] };
   const cases = [
     [{ error: { code: 500 } }, 500, 'OpenRouter error 500'],
     [{ error: { code: 429, message: 'Rate limit exceeded' } }, 429, 'Rate limit exceeded'],
