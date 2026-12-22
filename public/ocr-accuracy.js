@@ -838,3 +838,75 @@ export function validateAbstractQuality(text, options = {}) {
     textMatch,
   };
 }
+
+const REFUSED_STOP_REASON = /^(?:refusal|content_filter|safety|recitation|prohibited_content|blocklist|spii)$/i;
+const NO_CONTENT_REPLY = /^\W*no abstractable content\b/i;
+const CHECK_LABEL = 'AUTOMATIC CHECK';
+const CHECK_LINE = new RegExp(`^${CHECK_LABEL}: (.+)$`, 'gm');
+
+function missingRequiredFields(fields) {
+  return REQUIRED_IDENTITY_FIELDS.filter(field => !String(fields[field] || '').trim());
+}
+
+function readsAgree(field, first, second) {
+  const a = String(first[field] || '').trim();
+  const b = String(second[field] || '').trim();
+  if (!a || !b) return false;
+  if (normalizeForMatch(a) === normalizeForMatch(b)) return true;
+  if (DATE_FIELDS.has(field)) {
+    const dates = extractCalendarDates(a);
+    return dates.length > 0 && JSON.stringify(dates) === JSON.stringify(extractCalendarDates(b));
+  }
+  if (field !== 'RECORDING REF') return false;
+  const numbers = value => (value.match(/\d+/g) || []).join(' ');
+  return numbers(a) !== '' && numbers(a) === numbers(b);
+}
+
+const CHECK_REASONS = {
+  fraction_mismatch: [['FRACTION CONVEYED'], 'FRACTION CONVEYED (not found in the document text)'],
+  reservation_fraction_mismatch: [['RESERVATIONS'], 'RESERVATIONS (fraction not found in the document text)'],
+  legal_desc_mismatch: [['LEGAL DESC'], 'LEGAL DESC (not found in the document text)'],
+  inverted_dates: [['DATE EXECUTED', 'DATE RECORDED'], 'DATE RECORDED (earlier than the execution date)'],
+  minerals_without_fraction: [['FRACTION CONVEYED'], 'FRACTION CONVEYED (minerals conveyed but no fraction given)'],
+  low_text_match: [['GRANTOR', 'GRANTEE', 'DATE EXECUTED', 'RECORDING REF'], 'several details (not found in the document text)'],
+};
+
+function describeCheckReason(reason) {
+  const [name, field] = String(reason).split(/:(.*)/);
+  if (name === 'identity_field_mismatch') return [[field], `${field} (not found in the document text)`];
+  if (name === 'missing_required_field') return [[field], `${field} (missing)`];
+  return CHECK_REASONS[name] || null;
+}
+
+// Chooses between a first abstract that failed its checks and the second read of the same document. ILLEGIBLE and
+// low-confidence findings are already visible in the abstract, so only silent problems get a note. A value both
+// reads give independently counts as confirmed, because the text checks also reject some correct wording.
+export function reviewAbstractReread({
+  initialText, initialReasons = [], rereadText = null, stopReason = null, documentText = null, textCoverage = 'full', isCsv = false,
+}) {
+  const initial = parseAbstractFields(initialText);
+  const reread = parseAbstractFields(rereadText);
+  const hasFields = fields => REQUIRED_IDENTITY_FIELDS.some(field => field in fields);
+  const isAbstract = fields => 'DOC TYPE' in fields || hasFields(fields);
+  const missingAtFirst = missingRequiredFields(initial);
+  const usedReread = Boolean(String(rereadText || '').trim())
+    && !REFUSED_STOP_REASON.test(String(stopReason || ''))
+    && (isAbstract(reread) || (!isAbstract(initial) && (isCsv || NO_CONTENT_REPLY.test(rereadText))))
+    && missingRequiredFields(reread).every(field => missingAtFirst.includes(field));
+  const text = String((usedReread ? rereadText : initialText) || '');
+  if (isCsv || !hasFields(usedReread ? reread : initial)) return { text, usedReread, note: null };
+
+  const reasons = usedReread ? validateAbstractQuality(text, { documentText, textCoverage }).reasons : initialReasons;
+  const open = reasons
+    .map(describeCheckReason)
+    .filter(item => item && !(usedReread && item[0].every(field => readsAgree(field, initial, reread))))
+    .map(item => item[1]);
+  if (!open.length) return { text, usedReread, note: null };
+  const why = usedReread ? 'A second read did not settle this.' : 'A second read was not available.';
+  const note = `Unconfirmed: ${[...new Set(open)].join('; ')}. ${why} Compare with the original document.`;
+  return { text: `${text.trimEnd()}\n${CHECK_LABEL}: ${note}`, usedReread, note };
+}
+
+export function abstractCheckNotes(text) {
+  return [...new Set([...String(text || '').matchAll(CHECK_LINE)].map(match => match[1].trim()))];
+}

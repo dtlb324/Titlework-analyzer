@@ -6,6 +6,7 @@ import { clampInt, createTimeoutSignal } from './config-utils.js';
 import { invokeModel, isAnthropicModel, isGeminiModel, geminiApiKeyError, modelApiKeyError, shouldUseOpenRouter, sanitizeModelClientError } from './model-client.js';
 import { buildMergeUserMessageContent } from './anthropic-request.js';
 import { runWithConcurrency } from './concurrency.js';
+import { abstractCheckNotes } from '../../public/ocr-accuracy.js';
 
 const DEFAULT_FINAL_SYNTHESIS_MODEL = 'claude-sonnet-5-5';
 
@@ -353,6 +354,23 @@ export function effectiveSynthesisChunkSize(abstractCount, config = {}) {
 
 function utf8ByteLength(value) {
   return Buffer.byteLength(String(value), 'utf8');
+}
+
+function documentsInFailedSegments(failedSegments) {
+  return failedSegments.flatMap(segment => (segment.documentIds || []).map((documentId, index) => ({
+    documentId,
+    filename: segment.filenames?.[index] || documentId,
+    errorType: 'synthesis_segment_failed',
+    errorMessage: `Read, but left out of the opinion because its part of the synthesis failed (${segment.errorType || 'unknown'}).`,
+  })));
+}
+
+// The merge prompt must never claim full coverage when a failed segment took documents with it.
+function coveragePhrase(totalAbstracts, options = {}) {
+  const missing = options.missingFilenames || [];
+  if (!missing.length) return `covering all ${totalAbstracts} documents`;
+  const named = missing.slice(0, 50).join('; ') + (missing.length > 50 ? `; and ${missing.length - 50} more` : '');
+  return `covering only ${totalAbstracts} of ${totalAbstracts + missing.length} documents. These documents are missing from the segments because processing failed: ${named}. State prominently in the opinion that it does not cover them, and do not treat a gap they may explain as a break in title`;
 }
 
 export function totalAbstractsFromSegments(segments) {
@@ -1156,7 +1174,7 @@ async function compactSegmentSummariesForMerge({
     filename: `Segment ${summary.segmentIndex + 1} (Documents ${summary.startSequenceIndex + 1}-${summary.endSequenceIndex + 1})`,
     abstract: summary.summaryText,
   }));
-  const preamble = `Below are ${segmentSummaries.length} partial chain-of-title segments covering all ${totalAbstracts} documents. Compact them into one dense scaffold for final title opinion merge.`;
+  const preamble = `Below are ${segmentSummaries.length} partial chain-of-title segments ${coveragePhrase(totalAbstracts, options)}. Compact them into one dense scaffold for final title opinion merge.`;
   const result = await callSynthesisModel({
     abstracts: mergeAbstracts,
     tract,
@@ -1203,7 +1221,7 @@ async function mergeSegmentsIntoOpinion({
     filename: `Segment ${summary.segmentIndex + 1} (Documents ${summary.startSequenceIndex + 1}-${summary.endSequenceIndex + 1})`,
     abstract: summary.summaryText,
   }));
-  const preamble = `Below are ${workingSummaries.length} partial chain-of-title segments covering all ${totalAbstracts} documents. Merge them into one complete title opinion.`;
+  const preamble = `Below are ${workingSummaries.length} partial chain-of-title segments ${coveragePhrase(totalAbstracts, options)}. Merge them into one complete title opinion.`;
   let fit = fitsRequestBudget(mergeAbstractsPreview, tract, contextNotes, preamble, SYNTHESIS_PROMPT, finalConfig, {
     cacheMergeSegments: true,
   });
@@ -1211,7 +1229,7 @@ async function mergeSegmentsIntoOpinion({
     ...partial,
     maxTokens: Math.max(partial.maxTokens, finalConfig.maxTokens),
   };
-  const compactionPreamble = `Below are ${workingSummaries.length} partial chain-of-title segments covering all ${totalAbstracts} documents. Compact them into one dense scaffold for final title opinion merge.`;
+  const compactionPreamble = `Below are ${workingSummaries.length} partial chain-of-title segments ${coveragePhrase(totalAbstracts, options)}. Compact them into one dense scaffold for final title opinion merge.`;
   const compactionFits = fit.fits && fitsRequestBudget(
     mergeAbstractsPreview,
     tract,
@@ -1264,7 +1282,7 @@ async function mergeSegmentsIntoOpinion({
         })),
         tract,
         contextNotes,
-        `Below are ${workingSummaries.length} compacted partial chain-of-title segment(s) covering all ${totalAbstracts} documents. Merge them into one complete title opinion.`,
+        `Below are ${workingSummaries.length} compacted partial chain-of-title segment(s) ${coveragePhrase(totalAbstracts, options)}. Merge them into one complete title opinion.`,
         SYNTHESIS_PROMPT,
         finalConfig,
         { cacheMergeSegments: true },
@@ -1277,7 +1295,7 @@ async function mergeSegmentsIntoOpinion({
   }));
   const mergePreamble = workingSummaries.length === segmentSummaries.length
     ? preamble
-    : `Below are ${workingSummaries.length} compacted partial chain-of-title segment(s) covering all ${totalAbstracts} documents. Merge them into one complete title opinion.`;
+    : `Below are ${workingSummaries.length} compacted partial chain-of-title segment(s) ${coveragePhrase(totalAbstracts, options)}. Merge them into one complete title opinion.`;
   if (!fit.fits && mergeAbstracts.length > 2) {
     warningsAccum.push('merge_tree_applied');
     let working = workingSummaries.map((summary, idx) => ({
@@ -1599,7 +1617,7 @@ export async function processSynthesisJob(jobId, options = {}) {
   }
   async function appendResultWarnings(warnings) {
     const splitWarnings = await splitDegradationWarningsForMerge();
-    for (const warning of splitWarnings) {
+    for (const warning of [...splitWarnings, ...unconfirmedDetailWarnings(abstracts)]) {
       if (!warnings.includes(warning)) warnings.push(warning);
     }
     return warnings;
@@ -1757,6 +1775,7 @@ export async function processSynthesisJob(jobId, options = {}) {
     } else {
       const failureWarnings = failedSegments.map(s => `segment_${s.segmentIndex + 1}_failed: ${s.errorType || 'unknown'}`);
       if (completedSegments.length) {
+        const leftOutDocs = documentsInFailedSegments(failedSegments);
         const warningsAccum = [...failureWarnings];
         const tokensAccum = { inputTokens: 0, outputTokens: 0 };
         completedSegments.forEach(segment => {
@@ -1780,6 +1799,7 @@ export async function processSynthesisJob(jobId, options = {}) {
               planId,
               mergeWorkerId: mergeClaim.workerId,
               degraded: true,
+              missingFilenames: leftOutDocs.map(doc => doc.filename),
               leaseGuard: buildMergeLeaseGuard(mergeClaim),
             },
             warningsAccum,
@@ -1801,7 +1821,7 @@ export async function processSynthesisJob(jobId, options = {}) {
             status: resultStatus,
             finalTitleOpinion: validation.ok ? merged.text : '',
             warnings: warningsAccum,
-            failedDocuments: failedDocs,
+            failedDocuments: [...failedDocs, ...leftOutDocs],
             modelUsed: merged.model,
             inputTokens: tokensAccum.inputTokens,
             outputTokens: tokensAccum.outputTokens,
@@ -1929,6 +1949,14 @@ async function collectFailedDocuments(store, jobId) {
 
 function segmentResultWarnings(segment) {
   return (segment.warnings || []).map(w => `segment_${segment.segmentIndex + 1}:${w}`);
+}
+
+const MAX_CHECK_WARNINGS = 20;
+
+function unconfirmedDetailWarnings(abstracts) {
+  const flagged = (abstracts || []).flatMap(item => abstractCheckNotes(item.abstract).map(note => `${item.filename}: ${note}`));
+  if (flagged.length <= MAX_CHECK_WARNINGS) return flagged;
+  return [...flagged.slice(0, MAX_CHECK_WARNINGS), `${flagged.length - MAX_CHECK_WARNINGS} more abstracts have unconfirmed details; see their AUTOMATIC CHECK lines.`];
 }
 
 async function collectSplitDegradationWarnings(store, jobId) {

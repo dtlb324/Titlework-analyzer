@@ -1262,6 +1262,11 @@ function formatRelative(iso) {
   return `${Math.round(diffSec / 86400)}d ago`;
 }
 
+// The name is only a label. The subject tract is the legal description the models are given, so renaming never changes it.
+function jobTitle(job) {
+  return job.name || job.subjectTract || job.tractDescription || `Job ${shortJobId(job.id)}`;
+}
+
 function renderJobHeader(job) {
   const el = document.getElementById('jobHeader');
   if (!el || !job) return;
@@ -1269,7 +1274,7 @@ function renderJobHeader(job) {
   if (jobNameEditor.jobId === job.id) return;
   if (jobNameEditor.jobId) jobNameEditor = { jobId: null };
   const info = statusInfo(job.status);
-  const title = job.subjectTract || job.tractDescription || `Job ${shortJobId(job.id)}`;
+  const title = jobTitle(job);
   const hasDownloadableResult = job.status === 'complete' || job.status === 'partial_failed';
   const pdf = hasDownloadableResult ? jobPdfAvailability(job) : { ok: false, why: '' };
   el.innerHTML = `
@@ -1280,6 +1285,7 @@ function renderJobHeader(job) {
             <h2 id="jobTitleText" style="margin:0">${esc(title)}</h2>
             <button class="btn-secondary" id="jobRenameBtn" type="button" style="padding:.25rem .55rem;font-size:.78rem">Rename</button>
           </div>
+          ${job.name && job.subjectTract ? `<div style="font-size:.85rem;margin-top:.3rem">Subject tract: ${esc(job.subjectTract)}</div>` : ''}
           <div style="color:#64748b;font-size:.85rem;margin-top:.3rem">
             Job <code>${esc(shortJobId(job.id))}</code> · created ${esc(formatRelative(job.createdAt))} ·
             updated ${esc(formatRelative(job.updatedAt))}
@@ -1384,7 +1390,7 @@ async function saveJobName(job, value) {
   const r = await fetchApiJson(`/api/jobs/${encodeURIComponent(job.id)}`, {
     method: 'PATCH',
     headers: getJobHeaders(),
-    body: JSON.stringify({ subjectTract: nextName }),
+    body: JSON.stringify({ name: nextName }),
   }, isJobPayloadFor(job.id));
   if (editor) editor.saving = false;
   if (r.kind === 'ok') {
@@ -1693,7 +1699,7 @@ function renderJobDetail(job) {
     }
   }
   const resultShown = (job.status === 'complete' || job.status === 'partial_failed') && rdJobIsShown(job.id);
-  const failedItems = failed.map(d => `<li>${esc(d.originalFilename || d.name || d.id)}${d.lastError || d.errorMessage ? ` — ${esc(d.lastError || d.errorMessage)}` : ''}</li>`).join('');
+  const failedItems = failed.map(d => `<li>${esc(d.originalFilename || d.filename || d.name || d.id)}${d.lastError || d.errorMessage ? ` — ${esc(d.lastError || d.errorMessage)}` : ''}</li>`).join('');
   const failedLabel = `${failedCount} document${failedCount === 1 ? '' : 's'} failed to read.`;
   const failedHtml = !failedCount ? '' : resultShown
     ? (failed.length ? `<details class="verify-note job-failed-list" style="margin-top:.8rem"><summary>Show the ${failedCount} failed document${failedCount === 1 ? '' : 's'}</summary><ul style="margin:.4rem 0 0 1.2rem">${failedItems}</ul></details>` : '')
@@ -1741,6 +1747,10 @@ async function runJobAction(job, endpointPath, opts = {}) {
       jobActionError = { jobId: job.id, text: apiFailureSentence(r, JOB_ACTION_VERBS[endpointPath] || 'run that action') };
       renderJobActionError(job.id);
       return;
+    }
+    if (endpointPath === '/retry-failed' && r.data?.reset === 0) {
+      jobActionError = { jobId: job.id, text: 'Nothing here can be retried. To include a document that failed in an earlier job, add its file again.' };
+      renderJobActionError(job.id);
     }
     if (endpointPath === '/cancel') {
       const isHomeRun = Boolean(job.id) && (activeJobId === job.id || activeAnalysisRun?.jobId === job.id);
@@ -2815,7 +2825,8 @@ function rdCompletenessNotices(job, result) {
   };
   const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
   const warnings = Array.isArray(result?.warnings) ? result.warnings : [];
-  const excluded = Array.isArray(result?.failedDocuments) ? result.failedDocuments.length : 0;
+  const leftOut = rdLeftOutCount(result);
+  const excluded = Array.isArray(result?.failedDocuments) ? result.failedDocuments.filter(d => !rdIsLeftOut(d)).length : 0;
   const driver = result?.synthesisDriver
     || (warnings.some(w => String(w) === 'synthesis_driver:browser') ? 'browser' : 'server');
   if (driver === 'browser') {
@@ -2823,6 +2834,9 @@ function rdCompletenessNotices(job, result) {
   }
   if (excluded) {
     add('omitted_documents', `Excluded ${plural(excluded, 'failed document')}. ${excluded === 1 ? 'It' : 'They'} could not be read and ${excluded === 1 ? 'is' : 'are'} not reflected in this opinion.`);
+  }
+  if (leftOut) {
+    add('left_out_documents', `${plural(leftOut, 'document')} ${leftOut === 1 ? 'was' : 'were'} read but left out of this opinion because part of the synthesis failed. Rebuild the opinion to try again.`);
   }
   for (const w of warnings) {
     const text = (typeof w === 'string' ? w : (w && typeof w.message === 'string' ? w.message : '')).trim();
@@ -2851,11 +2865,20 @@ function rdCompletenessNotices(job, result) {
   return notices;
 }
 
-function rdDocumentsAnalyzedLine(job) {
+function rdIsLeftOut(doc) {
+  return doc?.errorType === 'synthesis_segment_failed';
+}
+
+function rdLeftOutCount(result) {
+  const docs = Array.isArray(result?.failedDocuments) ? result.failedDocuments.filter(rdIsLeftOut) : [];
+  return new Set(docs.map(d => d.documentId || d.filename)).size;
+}
+
+function rdDocumentsAnalyzedLine(job, result = null) {
   const total = Number(job?.totalDocuments);
   const done = Number(job?.completedDocuments);
   if (!(total > 0) || job?.completedDocuments == null || !Number.isFinite(done)) return '';
-  return `Documents analyzed: ${done} of ${total}`;
+  return `Documents analyzed: ${Math.max(0, done - rdLeftOutCount(result))} of ${total}`;
 }
 
 function rdNoticeBlock(notices, docsLine) {
@@ -2886,7 +2909,7 @@ function renderJobResults(job, result) {
   const failedDocs = Array.isArray(result.failedDocuments) ? result.failedDocuments : [];
   const synthesisDriver = result.synthesisDriver
     || (warnings.some(w => String(w) === 'synthesis_driver:browser') ? 'browser' : 'server');
-  const noticeHtml = rdNoticeBlock(rdCompletenessNotices(job, result), rdDocumentsAnalyzedLine(job));
+  const noticeHtml = rdNoticeBlock(rdCompletenessNotices(job, result), rdDocumentsAnalyzedLine(job, result));
   const opinionText = String(result.finalTitleOpinion);
   rdLatestJob = { jobId: job.id, job, result };
   const renderSig = JSON.stringify([job.id, opinionText, warnings, failedDocs.length, synthesisDriver, job.totalDocuments ?? null, job.completedDocuments ?? null, failedDocumentCount(job.failedDocuments)]);
@@ -2922,7 +2945,7 @@ function renderJobResults(job, result) {
     if (bar && animate && rdMotionAllowed()) bar.classList.add('rd-animate');
     const barDownload = document.getElementById('jobBarDownloadBtn');
     if (barDownload) {
-      const title = job.subjectTract || job.tractDescription || `Job ${shortJobId(job.id)}`;
+      const title = jobTitle(job);
       barDownload.onclick = () => downloadPDF({ rootElement: document.getElementById('jobResults'), tractOverride: title });
     }
     renderJobFollowupHistory(job.id, opinionText);
@@ -3297,7 +3320,7 @@ function rememberRecentJob(job) {
   const list = loadRecentJobs().filter(entry => entry.id !== job.id);
   list.unshift({
     id: job.id,
-    tractDescription: job.subjectTract || job.tractDescription || '',
+    tractDescription: job.name || job.subjectTract || job.tractDescription || '',
     status: job.status || '',
     documentCount: job.totalDocuments || 0,
     lastViewedAt: Date.now(),
@@ -4478,6 +4501,25 @@ function getContinuationSourceJobId() {
   return fromHistory || activeJobId || loadSavedJobId() || null;
 }
 
+// Jobs whose abstracts were re-read in this tab, with the number of documents still unread. The server keeps the older text.
+const rereadJobFailures = new Map();
+
+function lastOpinionExportContext() {
+  return conversationHistory.findLast(m => m.role === 'assistant' && m.kind === 'title-opinion')?.exportContext || null;
+}
+
+function continuationUsesTabAbstracts(sourceJobId) {
+  return documentAbstracts.length > 0
+    && (rereadJobFailures.has(sourceJobId) || lastOpinionExportContext()?.result?.synthesisDriver === 'browser');
+}
+
+function priorUnreadCount(sourceJobId) {
+  if (rereadJobFailures.has(sourceJobId)) return rereadJobFailures.get(sourceJobId);
+  const context = lastOpinionExportContext();
+  const failed = failedDocumentList(context?.result?.failedDocuments).filter(d => !rdIsLeftOut(d));
+  return Math.max(new Set(failed.map((d, i) => d.documentId || d.filename || i)).size, failedDocumentCount(context?.job?.failedDocuments));
+}
+
 async function resolvePriorAbstractsForContinuation() {
   if (documentAbstracts.length) {
     return groupAbstractsBySourceDocument(documentAbstracts);
@@ -5326,6 +5368,10 @@ function shouldEscalateAbstractText(text, options = {}) {
   return /CONFIDENCE:\s*(low|limited|poor|unclear|uncertain)/i.test(value);
 }
 
+function countKeyFieldLabels(text) {
+  return (String(text || '').match(/^\W*(?:GRANTOR|GRANTEE|DATE EXECUTED|RECORDING REF|LEGAL DESC)\W*:/gim) || []).length;
+}
+
 async function callAbstractionWithEscalation(messages, options) {
   const { isCsv = false, run = null, ...requestOptions } = options || {};
   if (run && isAnalysisCanceled(run)) return '';
@@ -5339,7 +5385,7 @@ async function callAbstractionWithEscalation(messages, options) {
   if (!shouldEscalateAbstractText(initial, { isCsv })) return initial;
 
   try {
-    return await callBackend(messages, ABSTRACT_PROMPT, {
+    const reread = await callBackend(messages, ABSTRACT_PROMPT, {
       ...requestOptions,
       run,
       model: ABSTRACT_ESCALATION_MODEL,
@@ -5347,6 +5393,9 @@ async function callAbstractionWithEscalation(messages, options) {
       phase: `${requestOptions.phase || 'abstraction'}-escalation`,
       label: `${requestOptions.label || 'Abstraction'} escalation`,
     });
+    if (countKeyFieldLabels(reread) >= countKeyFieldLabels(initial)) return reread;
+    console.warn('Abstraction escalation left out required fields; keeping initial abstract.');
+    return initial;
   } catch (err) {
     console.warn('Abstraction escalation failed; keeping initial abstract.', err);
     return initial;
@@ -5992,6 +6041,7 @@ async function rereadFlaggedPdfsAsHighDpi() {
       };
     }
     if (jobId) sessionAbstractsByJob.set(jobId, documentAbstracts.slice());
+    rereadJobFailures.set(jobId, priorUnreadCount(jobId));
     const tract = document.getElementById('tractDescription')?.value || '';
     const ctx = document.getElementById('contextNotes')?.value || '';
     updateProgress(88, 'Re-synthesizing chain of title after high-DPI re-read...', null);
@@ -6133,6 +6183,7 @@ async function rereadJobPdfsAsHighDpi(job) {
     sessionAbstractsByJob.set(job.id, mergedAbstracts.slice());
     if (isHomeRunJob(job.id)) {
       documentAbstracts = mergedAbstracts.slice();
+      rereadJobFailures.set(job.id, Math.max(0, (job.totalDocuments || 0) - mergedAbstracts.length));
     }
     const tract = job.subjectTract || job.tractDescription || document.getElementById('tractDescription')?.value || '';
     const ctx = job.contextNotes || document.getElementById('contextNotes')?.value || '';
@@ -6964,9 +7015,12 @@ async function analyzeAdditional(additionalOptions = {}) {
   const sourceJobId = getContinuationSourceJobId();
   const priorCount = priorAbstracts.length;
   const newFiles = additionalFiles.slice();
-  const totalAfter = priorCount + newFiles.length;
+  const useTabAbstracts = continuationUsesTabAbstracts(sourceJobId);
+  let priorUnread = priorUnreadCount(sourceJobId);
+  let totalAfter = priorCount + newFiles.length;
   const hasRenderedPages = newFiles.some(f => Array.isArray(f.renderedPages) && f.renderedPages.length);
-  const skipDurableUpload = Boolean(additionalOptions.skipDurableUpload || hasRenderedPages);
+  const skipDurableUpload = Boolean(additionalOptions.skipDurableUpload || hasRenderedPages || useTabAbstracts);
+  if (skipDurableUpload) totalAfter += priorUnread;
 
   const showAllProgress = newFiles.length <= 50;
   const items = showAllProgress
@@ -7010,6 +7064,8 @@ async function analyzeAdditional(additionalOptions = {}) {
     try {
       const imported = await importContinuationAbstracts(job.id, sourceJobId);
       importedContinuation = (imported.imported || 0) > 0;
+      if (importedContinuation && Number.isInteger(imported.carriedFailures)) priorUnread = imported.carriedFailures;
+      if (Number.isInteger(imported.totalDocuments)) totalAfter = imported.totalDocuments;
       chunkOrderOffset = Number.isInteger(imported.nextChunkOrder)
         ? imported.nextChunkOrder
         : (imported.imported || 0);
@@ -7027,6 +7083,7 @@ async function analyzeAdditional(additionalOptions = {}) {
   if (uploadRegistration.warning) {
     showError(uploadRegistration.warning);
   } else if (uploadRegistration.durable) {
+    if (Number.isInteger(uploadRegistration.job?.totalDocuments)) totalAfter = uploadRegistration.job.totalDocuments;
     run.driver = 'server';
     saveActiveJob(job, 'server');
     updateProgress(8, 'Durable uploads complete; starting server-side abstraction for new documents...', null);
@@ -7102,6 +7159,9 @@ async function analyzeAdditional(additionalOptions = {}) {
       return;
     }
   }
+
+  // The server's own failure count already includes failures it carried over from the earlier job.
+  if (!(usedServerAbstraction && importedContinuation)) serverAbstractionFailedCount += priorUnread;
 
   let allAbstracts;
   if (usedServerAbstraction && importedContinuation) {
@@ -7435,7 +7495,7 @@ function downloadPDF(options = {}) {
   const unshown = { count: 0 };
   const notices = (exportCtx ? rdCompletenessNotices(exportCtx.job, exportCtx.result) : [])
     .map(n => ({ ...n, text: pdfSafeText(n.text, unshown) }));
-  const docsLine = exportCtx ? rdDocumentsAnalyzedLine(exportCtx.job) : '';
+  const docsLine = exportCtx ? rdDocumentsAnalyzedLine(exportCtx.job, exportCtx.result) : '';
 
   const closedRawOpinions = Array.from(rootElement.querySelectorAll('details.rd-raw:not([open])'));
   closedRawOpinions.forEach(d => { d.open = true; });

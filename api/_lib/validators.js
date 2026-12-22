@@ -296,6 +296,7 @@ export function validatePatchJobInput(input, existingJob) {
   if (input.subjectTract !== undefined || input.tractDescription !== undefined) {
     patch.subjectTract = truncateText(input.subjectTract ?? input.tractDescription, 500);
   }
+  if (input.name !== undefined) patch.name = truncateText(input.name, 200);
   if (input.currentPhase !== undefined) patch.currentPhase = truncateText(input.currentPhase, 200) || existingJob.currentPhase;
   if (input.errorMessage !== undefined) patch.errorMessage = truncateText(input.errorMessage, 1000);
   return { valid: true, patch };

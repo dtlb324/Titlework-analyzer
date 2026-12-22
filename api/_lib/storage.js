@@ -155,10 +155,14 @@ export function requireBoundUploadSize(sizeBytes, maxUploadBytes) {
   return size;
 }
 
+// Marks a document that failed in an earlier job and was carried into its continuation so the gap stays visible.
+export const CARRIED_FAILURE = 'continuation_source_failed';
+
 export function validateChunkFinalizationStorage(chunk) {
   if (!chunk || chunk.uploadStatus !== 'uploaded') return { kind: 'not_uploaded', valid: true };
   if (chunk.splitParentChunkId) return { kind: 'split_child', valid: true };
   if (chunk.abstractionStatus === 'completed') return { kind: 'completed_abstract', valid: true };
+  if (chunk.abstractionErrorType === CARRIED_FAILURE) return { kind: 'carried_failure', valid: true };
   const objectRef = { jobId: chunk.jobId, chunkId: chunk.id, objectKey: chunk.blobKey, objectUrl: chunk.blobUrl };
   const valid = Boolean(chunk.blobUrl && typeof chunk.blobKey === 'string'
     && chunk.blobKey.startsWith(`jobs/${chunk.jobId}/chunks/${chunk.id}/`));

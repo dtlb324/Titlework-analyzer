@@ -1,4 +1,4 @@
-export const CURRENT_SCHEMA_VERSION = 3;
+export const CURRENT_SCHEMA_VERSION = 4;
 
 export const SCHEMA_ADVISORY_LOCK_ID = 741852963;
 const SCHEMA_ALREADY_CURRENT_CODE = 'TA001';
@@ -56,6 +56,7 @@ function buildDdlQueries(q) {
         completed_at timestamptz
       )
     `,
+    q`ALTER TABLE analysis_jobs ADD COLUMN IF NOT EXISTS job_name text`,
     q`ALTER TABLE analysis_jobs ADD COLUMN IF NOT EXISTS total_chunks integer NOT NULL DEFAULT 0 CHECK (total_chunks >= 0)`,
     q`ALTER TABLE analysis_jobs ADD COLUMN IF NOT EXISTS completed_chunks integer NOT NULL DEFAULT 0 CHECK (completed_chunks >= 0)`,
     q`ALTER TABLE analysis_jobs ADD COLUMN IF NOT EXISTS failed_chunks integer NOT NULL DEFAULT 0 CHECK (failed_chunks >= 0)`,
@@ -379,6 +380,7 @@ function buildDdlQueries(q) {
           AND NOT EXISTS (
             SELECT 1 FROM document_chunks WHERE job_id = job_key AND
             (upload_status <> 'uploaded' OR (split_parent_chunk_id IS NULL AND abstraction_status <> 'completed'
+              AND abstraction_error_type IS DISTINCT FROM 'continuation_source_failed'
               AND (COALESCE(blob_url, '') = '' OR NOT starts_with(blob_key, 'jobs/' || job_key || '/chunks/' || id || '/'))))
           ) RETURNING *;
       END $$

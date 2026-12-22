@@ -1,12 +1,12 @@
 import { createHash } from 'crypto';
-import { hasKeyIllegibleMarker, validateAbstractQuality } from '../../public/ocr-accuracy.js';
+import { hasKeyIllegibleMarker, reviewAbstractReread, validateAbstractQuality } from '../../public/ocr-accuracy.js';
 import { clampInt, createTimeoutSignal, parseSetting } from './config-utils.js';
 import { classifyProviderError } from './provider-error.js';
 import { abstractionApiKeyError, invokeModel, isGeminiModel, sanitizeModelClientError, shouldUseOpenRouter } from './model-client.js';
 import { callLeaseMs, chunkLeaseLostError, isChunkLeaseLostError, renewChunkLease } from './abstraction-lease.js';
 import { deleteGeminiFile, getGeminiFileApiConfig, shouldUseGeminiFileApi, uploadGeminiFile } from './gemini-files.js';
 import { HELIUM_ID, messagesHaveVisualMedia, resolveGeminiMediaResolution } from './gemini-request.js';
-import { estimatePdfPlanningPayloadBytes, resolvePdfTextDelivery } from './pdf-text.js';
+import { estimatePdfPlanningPayloadBytes, extractPdfFormText, resolvePdfTextDelivery } from './pdf-text.js';
 import { getStorageConfig, isAllowedStorageUrl, readObject, storageIsConfigured, writeObject } from './storage.js';
 
 const REQUEST_ENVELOPE_SAFE_BYTES = clampInt(process.env.REQUEST_ENVELOPE_SAFE_BYTES, 18_000_000, 100_000, 20_000_000);
@@ -377,10 +377,10 @@ function pdfDeliveryParts(bytes, delivery, docNum, name) {
       documentBlock: visualPdfDocumentBlock(delivery, bytes),
     };
   }
-  if (delivery?.mode === 'gemini_file' && delivery.fileUri) {
-    return { promptSuffix: '', documentBlock: visualPdfDocumentBlock(delivery, bytes) };
-  }
-  return { promptSuffix: '', documentBlock: visualPdfDocumentBlock(delivery, bytes) };
+  const promptSuffix = delivery?.formText
+    ? `\n\nDOCUMENT #${docNum} (${name}) - TEXT TYPED INTO THE ATTACHED PDF (it may not show in the attached page images; treat it as part of the document):\n${delivery.formText}`
+    : '';
+  return { promptSuffix, documentBlock: visualPdfDocumentBlock(delivery, bytes) };
 }
 
 export function buildAbstractMessagesForChunks(items, globalStartIdx = 0) {
@@ -696,6 +696,7 @@ export async function enrichVisualDeliveryForModel(delivery, chunk, payloadBytes
       };
     }
     return {
+      ...(delivery.formText ? { formText: delivery.formText } : {}),
       mode: 'gemini_file',
       fileUri: uploaded.uri,
       geminiFileName: uploaded.name,
@@ -810,6 +811,29 @@ export function buildEscalationQualityContext(chunk, delivery = null) {
   };
 }
 
+// Decides which of the two reads is saved, and notes on the abstract anything neither read could settle.
+export function settleEscalation({ chunk = null, initialText, reread = null, reasons, model, context }) {
+  const review = reviewAbstractReread({
+    initialText,
+    initialReasons: reasons,
+    rereadText: reread?.text ?? null,
+    stopReason: reread?.stopReason ?? null,
+    documentText: context?.documentText ?? null,
+    textCoverage: context?.textCoverage ?? 'full',
+    isCsv: Boolean(context?.isCsv),
+  });
+  if (reread && !review.usedReread) {
+    logEscalationFailure({
+      chunk,
+      model,
+      reasons,
+      errorType: 'unusable_reread',
+      message: 'Escalated model reply was refused or left out required fields; keeping the first abstract.',
+    });
+  }
+  return review;
+}
+
 export async function buildEscalationRequestForChunk({
   chunk,
   payloadBytes,
@@ -819,7 +843,14 @@ export async function buildEscalationRequestForChunk({
   options = {},
 }) {
   const rawBytes = normalizeBytes(payloadBytes);
-  const delivery = await enrichVisualDeliveryForModel({ mode: 'visual' }, chunk, rawBytes, escalationModel, options);
+  const formText = isPdfChunk(chunk) ? await extractPdfFormText(rawBytes, chunk.pageStart) : '';
+  const delivery = await enrichVisualDeliveryForModel(
+    { mode: 'visual', ...(formText ? { formText } : {}) },
+    chunk,
+    rawBytes,
+    escalationModel,
+    options,
+  );
   try {
     assertInlineVisualCanFit(chunk, rawBytes, delivery);
     const messages = buildAbstractMessagesForChunk(chunk, rawBytes, sequenceIndex, delivery);
@@ -1006,6 +1037,7 @@ export async function runModelAbstraction({
     ? evaluateAbstractEscalation(response.text, usage, maxTokens, escalationContext)
     : { shouldEscalate: false, reasons: [], quality: null };
   let escalated = false;
+  const initialResponse = response;
 
   if (escalationEnabled && assessment.shouldEscalate) {
     if (chunk && rawPayloadBytes != null) {
@@ -1097,8 +1129,25 @@ export async function runModelAbstraction({
     err.code = 'output_truncated';
     throw err;
   }
+  let text = response.text || '';
+  if (escalationEnabled && assessment.shouldEscalate) {
+    const settled = settleEscalation({
+      chunk,
+      initialText: initialResponse.text,
+      reread: escalated ? response : null,
+      reasons: assessment.reasons,
+      model: escalationModel,
+      context: escalationContext,
+    });
+    text = settled.text;
+    if (escalated && !settled.usedReread) {
+      escalated = false;
+      response = initialResponse;
+      finalPayloadBytes = payloadBytes;
+    }
+  }
   return {
-    text: response.text || '',
+    text,
     model: response.model || model,
     usage,
     escalated,

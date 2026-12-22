@@ -28,6 +28,7 @@ import {
   runModelAbstraction,
   getBlobLoader,
   sanitizeErrorMessage,
+  settleEscalation,
   splitPdfChunk,
   stripDocumentLabel,
   tryReuseExistingAbstract,
@@ -410,10 +411,20 @@ export async function processMultiChunkAbstraction(chunks, options = {}) {
             if (escalated.usage) {
               finalUsage = addUsage(perChunkUsage, escalated.usage);
             }
-            if (escalated.ok) {
-              finalText = escalated.text;
-              finalModel = escalated.model;
-              finalPayloadBytes = escalated.payloadBytes ?? finalPayloadBytes;
+            if (!escalated.truncated) {
+              const settled = settleEscalation({
+                chunk: item.chunk,
+                initialText: text,
+                reread: escalated.ok ? escalated : null,
+                reasons: assessment.reasons,
+                model: escalationModel,
+                context: buildEscalationQualityContext(item.chunk, item.delivery),
+              });
+              finalText = settled.text;
+              if (settled.usedReread) {
+                finalModel = escalated.model;
+                finalPayloadBytes = escalated.payloadBytes ?? finalPayloadBytes;
+              }
             } else if (escalated.truncated) {
               const split = item.payloadBytes
                 ? await splitPdfChunk(item.chunk, item.payloadBytes, 'output_truncated', { ...options, store, workerId }).catch(() => false)

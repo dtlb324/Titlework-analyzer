@@ -52,6 +52,84 @@ function normalizeBytes(payload) {
   return Buffer.from(String(payload || ''), 'utf8');
 }
 
+const HIDDEN_ANNOTATION_FLAGS = 2 | 32;
+
+function printedLabelNear(rect, items, side) {
+  const midY = (rect[1] + rect[3]) / 2;
+  const reach = Math.max(6, (rect[3] - rect[1]) / 2);
+  const line = items.filter(item => item.str.trim() && Math.abs(item.y + 4 - midY) <= reach);
+  const left = line.filter(item => item.x < rect[0]).sort((a, b) => b.x - a.x)[0];
+  const right = line.filter(item => item.x >= rect[2] - 2).sort((a, b) => a.x - b.x)[0];
+  return ((side === 'right' ? right || left : left)?.str || '').trim().slice(-80);
+}
+
+function describeFormAnnotation(annotation, items) {
+  if (annotation.hidden || (Number(annotation.annotationFlags) & HIDDEN_ANNOTATION_FLAGS)) return null;
+  const text = value => String(value ?? '').replace(/\r\n?/g, '\n').trim();
+  if (annotation.subtype === 'FreeText') {
+    const note = text(annotation.contentsObj?.str) || text((annotation.textContent || []).join('\n'));
+    return note ? { filled: true, line: `- Text added on the page: ${note}` } : null;
+  }
+  if (annotation.subtype !== 'Widget' || annotation.password) return null;
+  const isButton = annotation.checkBox || annotation.radioButton;
+  const label = printedLabelNear(annotation.rect, items, isButton ? 'right' : 'left');
+  const where = [label && `"${label}"`, annotation.fieldName && `[${annotation.fieldName}]`].filter(Boolean).join(' ') || 'Field';
+  if (isButton) {
+    const value = annotation.fieldValue;
+    const on = annotation.checkBox ? annotation.exportValue : annotation.buttonValue;
+    const checked = Boolean(value) && value !== 'Off' && (on == null || value === on);
+    return { filled: checked, line: `- ${where}: ${checked ? 'CHECKED' : 'not checked'}` };
+  }
+  if (annotation.fieldType !== 'Tx' && annotation.fieldType !== 'Ch') return null;
+  const value = text(Array.isArray(annotation.fieldValue) ? annotation.fieldValue.join(', ') : annotation.fieldValue);
+  return value ? { filled: true, line: `- ${where}: ${value}` } : null;
+}
+
+// Page text extraction skips form widgets and typed-on notes, so their values are listed separately in reading order.
+async function readPageFormText(pdf, pageNumber) {
+  const page = await pdf.getPage(pageNumber);
+  const annotations = (await page.getAnnotations())
+    .filter(item => Array.isArray(item.rect) && (item.subtype === 'Widget' || item.subtype === 'FreeText'));
+  if (!annotations.length) return '';
+  const items = (await page.getTextContent()).items
+    .filter(item => typeof item.str === 'string')
+    .map(item => ({ str: item.str, x: item.transform[4], y: item.transform[5] }));
+  const described = annotations
+    .sort((a, b) => (b.rect[3] - a.rect[3]) || (a.rect[0] - b.rect[0]))
+    .map(item => describeFormAnnotation(item, items))
+    .filter(Boolean);
+  if (!described.some(item => item.filled)) return '';
+  return `FILLED-IN FORM FIELDS ON THIS PAGE (typed into the document; each value belongs at the printed label shown):\n${described.map(item => item.line).join('\n')}`;
+}
+
+async function readFormTexts(pdf) {
+  const texts = [];
+  for (let page = 1; page <= pdf.numPages; page++) texts.push(await readPageFormText(pdf, page));
+  return texts;
+}
+
+function labeledFormText(formTexts, pageStart) {
+  const start = Math.max(1, Number(pageStart) || 1);
+  return (formTexts || [])
+    .map((text, index) => (text ? `----- PAGE ${start + index} -----\n${text}` : ''))
+    .filter(Boolean)
+    .join('\n\n');
+}
+
+export async function extractPdfFormText(payloadBytes, pageStart = 1) {
+  try {
+    const { getDocumentProxy } = await import('unpdf');
+    const pdf = await getDocumentProxy(new Uint8Array(normalizeBytes(payloadBytes)));
+    try {
+      return labeledFormText(await readFormTexts(pdf), pageStart);
+    } finally {
+      await pdf.loadingTask.destroy().catch(() => {});
+    }
+  } catch {
+    return '';
+  }
+}
+
 export async function extractPdfText(payloadBytes) {
   const bytes = normalizeBytes(payloadBytes);
   if (!bytes.length) {
@@ -61,16 +139,18 @@ export async function extractPdfText(payloadBytes) {
     const { extractText, getDocumentProxy, inspectPages } = await import('unpdf');
     const pdf = await getDocumentProxy(new Uint8Array(bytes));
     try {
-      const [extracted, inspected] = await Promise.all([
+      const [extracted, inspected, forms] = await Promise.all([
         extractText(pdf, { mergePages: false }),
         inspectPages(pdf).catch(err => ({ error: err?.message || String(err) })),
+        readFormTexts(pdf).catch(err => ({ error: err?.message || String(err) })),
       ]);
       const pageTexts = (Array.isArray(extracted.text) ? extracted.text : [extracted.text]).map(page => String(page || '').trim());
       return {
         text: pageTexts.filter(Boolean).join('\n\n'),
         pageTexts,
         pageInspections: Array.isArray(inspected?.pages) ? inspected.pages : null,
-        ...(inspected?.error ? { inspectionError: inspected.error } : {}),
+        pageFormTexts: Array.isArray(forms) ? forms : [],
+        ...(inspected?.error || forms?.error ? { inspectionError: inspected?.error || forms.error } : {}),
         totalPages: Math.max(0, Number(extracted.totalPages) || pageTexts.length || 0),
       };
     } finally {
@@ -347,6 +427,9 @@ export async function resolvePdfTextDelivery(payloadBytes, options = {}) {
       totalPages: extracted.totalPages,
     };
   }
+  const formTexts = extracted.pageFormTexts;
+  const withFormText = pageTexts => pageTexts.map((page, index) => [page, formTexts[index]].filter(Boolean).join('\n\n'));
+  const formText = labeledFormText(formTexts, options.pageStart);
   const quality = assessExtractedPdfText({
     text: extracted.text,
     pageCount: extracted.totalPages || 1,
@@ -357,7 +440,7 @@ export async function resolvePdfTextDelivery(payloadBytes, options = {}) {
   if (quality.suitable) {
     return {
       mode: 'text',
-      extractedText: extracted.text,
+      extractedText: formText ? withFormText(extracted.pageTexts).filter(Boolean).join('\n\n') : extracted.text,
       totalPages: extracted.totalPages,
       quality,
     };
@@ -373,7 +456,10 @@ export async function resolvePdfTextDelivery(payloadBytes, options = {}) {
       return {
         mode: 'hybrid',
         reason: quality.reason,
-        extractedText: labeledExtractedPages(extracted.pageTexts, densePageIndexes, pageStart),
+        extractedText: [
+          labeledExtractedPages(withFormText(extracted.pageTexts), densePageIndexes, pageStart),
+          labeledFormText(formTexts.map((text, index) => (visualPageIndexes.includes(index) ? text : '')), pageStart),
+        ].filter(Boolean).join('\n\n'),
         visualBytes,
         visualPages,
         sparsePages: visualPages,
@@ -388,6 +474,7 @@ export async function resolvePdfTextDelivery(payloadBytes, options = {}) {
         error: err?.message || String(err),
         quality,
         totalPages: extracted.totalPages,
+        ...(formText ? { formText } : {}),
       };
     }
   }
@@ -397,5 +484,6 @@ export async function resolvePdfTextDelivery(payloadBytes, options = {}) {
     reason: quality.reason,
     quality,
     totalPages: extracted.totalPages,
+    ...(formText ? { formText } : {}),
   };
 }

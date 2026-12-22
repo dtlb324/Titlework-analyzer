@@ -41,7 +41,7 @@ import {
   isInvalidJobStatusTransition,
 } from './validators.js';
 import { createSchemaEnsurer } from './schema.js';
-import { validateChunkFinalizationStorage } from './storage.js';
+import { CARRIED_FAILURE, validateChunkFinalizationStorage } from './storage.js';
 
 let cachedStore = null;
 
@@ -87,6 +87,7 @@ function rowToJob(row) {
   return {
     id: row.id,
     status: row.status,
+    name: row.job_name ?? null,
     subjectTract: row.subject_tract,
     contextNotes: row.context_notes,
     totalDocuments: row.total_documents,
@@ -481,6 +482,41 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
     return rowToJob(rows[0]);
   }
 
+  // A carried failure is resolved once the same file (by checksum) has been uploaded to this job.
+  async function dropReuploadedFailures(jobId) {
+    const rows = await sql`
+      WITH dropped AS (
+        DELETE FROM document_chunks c
+        USING job_documents d
+        WHERE c.job_id = ${jobId}
+          AND d.id = c.document_id
+          AND c.abstraction_error_type = ${CARRIED_FAILURE}
+          AND EXISTS (SELECT 1 FROM analysis_jobs WHERE id = ${jobId} AND status IN ('created', 'uploading'))
+          AND EXISTS (
+            SELECT 1
+            FROM job_documents again
+            JOIN document_chunks uploaded ON uploaded.document_id = again.id AND uploaded.upload_status = 'uploaded'
+            WHERE again.job_id = ${jobId}
+              AND again.id <> d.id
+              AND again.checksum_sha256 = d.checksum_sha256
+          )
+        RETURNING c.id, c.document_id
+      )
+      UPDATE analysis_jobs
+      SET total_documents = total_documents - (
+        SELECT COUNT(DISTINCT dropped.document_id)::integer
+        FROM dropped
+        WHERE NOT EXISTS (
+          SELECT 1 FROM document_chunks kept
+          WHERE kept.document_id = dropped.document_id AND kept.id NOT IN (SELECT id FROM dropped)
+        )
+      )
+      WHERE id = ${jobId} AND EXISTS (SELECT 1 FROM dropped)
+      RETURNING id
+    `;
+    return rows.length > 0;
+  }
+
   async function resetChunksForRetry(jobId, chunkId = null) {
     const reset = q => q`
       WITH reset AS (
@@ -499,6 +535,7 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
         WHERE job_id = ${jobId}
           AND (${chunkId}::text IS NULL OR id = ${chunkId}::text)
           AND abstraction_status IN ('failed', 'retry_wait')
+          AND abstraction_error_type IS DISTINCT FROM ${CARRIED_FAILURE}
           AND EXISTS (
             SELECT 1 FROM analysis_jobs j
             WHERE j.id = document_chunks.job_id
@@ -569,7 +606,7 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
         ? await sql`SELECT * FROM analysis_jobs WHERE id = ${id} LIMIT 1`
         : await sql`
           SELECT
-            id, status, subject_tract, context_notes,
+            id, status, job_name, subject_tract, context_notes,
             total_documents, total_chunks, completed_documents, failed_documents,
             completed_chunks, failed_chunks,
             abstract_chunk_total, abstract_chunk_completed, abstract_chunk_failed,
@@ -602,6 +639,7 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
         const rows = await sql`
           UPDATE analysis_jobs
           SET
+            job_name = ${patch.name === undefined ? base.name ?? null : patch.name},
             subject_tract = ${patch.subjectTract === undefined ? base.subjectTract : patch.subjectTract},
             status = ${nextStatus},
             completed_documents = ${patch.completedDocuments ?? base.completedDocuments},
@@ -2455,6 +2493,59 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
         });
       }
 
+      const sourceFailures = await sql`
+        SELECT
+          dc.id, dc.document_id, dc.original_filename, dc.page_start, dc.page_end, dc.split_from,
+          dc.abstraction_error_type, dc.abstraction_error_message,
+          jd.original_filename AS source_filename, jd.media_type AS source_media_type, jd.checksum_sha256 AS source_checksum
+        FROM document_chunks dc
+        LEFT JOIN job_documents jd ON jd.id = dc.document_id
+        WHERE dc.job_id = ${sourceJobId}
+          AND dc.abstraction_status = 'failed'
+        ORDER BY dc.chunk_order ASC
+      `;
+      const failedChunkIds = [];
+      for (const row of sourceFailures) {
+        const sourceDocumentKey = `continuation:${sourceJobId}:${row.document_id || row.id}`;
+        const existingDoc = docsToInsert.find(doc => doc.fingerprint === sourceDocumentKey);
+        if (existingDoc) {
+          existingDoc.checksum_sha256 = row.source_checksum;
+        } else {
+          seenDocKeys.add(sourceDocumentKey);
+          docsToInsert.push({
+            id: `doc_${randomUUID()}`,
+            original_filename: row.source_filename || row.original_filename,
+            media_type: row.source_media_type || 'application/pdf',
+            size_bytes: 0,
+            page_start: null,
+            page_end: null,
+            split_from: null,
+            fingerprint: sourceDocumentKey,
+            checksum_sha256: row.source_checksum,
+            upload_status: 'uploaded',
+          });
+        }
+        const chunkId = `chk_${randomUUID()}`;
+        failedChunkIds.push(chunkId);
+        chunksToInsert.push({
+          seq: chunksToInsert.length,
+          id: chunkId,
+          source_doc_fingerprint: sourceDocumentKey,
+          original_filename: row.original_filename,
+          blob_key: buildChunkBlobKey(targetJobId, chunkId, row.original_filename),
+          blob_url: null,
+          page_start: row.page_start ?? null,
+          page_end: row.page_end ?? null,
+          split_from: row.split_from ?? null,
+          fingerprint: `continuation:${sourceJobId}:${row.id}`,
+          model_used: null,
+          error_type: CARRIED_FAILURE,
+          error_message: row.abstraction_error_type === CARRIED_FAILURE
+            ? row.abstraction_error_message
+            : 'Could not be read in the earlier job. Add the file again to include it.',
+        });
+      }
+
       const sourceDocumentKeys = [...seenDocKeys];
 
       const buildWriteQueries = q => [
@@ -2511,11 +2602,11 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
           candidates AS (
             SELECT
               c.seq, c.id, rd.id AS document_id, c.original_filename, c.blob_key, c.blob_url,
-              c.page_start, c.page_end, c.split_from, c.fingerprint, c.model_used
+              c.page_start, c.page_end, c.split_from, c.fingerprint, c.model_used, c.error_type, c.error_message
             FROM jsonb_to_recordset(${JSON.stringify(chunksToInsert)}::jsonb) AS c(
               seq integer, id text, source_doc_fingerprint text, original_filename text,
               blob_key text, blob_url text, page_start integer, page_end integer,
-              split_from text, fingerprint text, model_used text
+              split_from text, fingerprint text, model_used text, error_type text, error_message text
             )
             JOIN resolved_docs rd ON rd.fingerprint = c.source_doc_fingerprint
             WHERE EXISTS (
@@ -2534,16 +2625,19 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
             id, job_id, document_id, chunk_order, original_filename, blob_key,
             blob_url, media_type, size_bytes, page_start, page_end, split_from,
             fingerprint, checksum_sha256, upload_status, abstraction_status,
-            abstraction_completed_at, model_used
+            abstraction_completed_at, model_used, abstraction_error_type, abstraction_error_message
           )
           SELECT
             cand.id, ${targetJobId}, cand.document_id,
             (SELECT max_order FROM base_order) + (ROW_NUMBER() OVER (ORDER BY cand.seq))::integer,
             cand.original_filename, cand.blob_key, cand.blob_url, 'application/pdf', 0,
             cand.page_start, cand.page_end, cand.split_from,
-            cand.fingerprint, NULL, 'uploaded', 'completed', now(), cand.model_used
+            cand.fingerprint, NULL, 'uploaded',
+            CASE WHEN cand.error_type IS NULL THEN 'completed' ELSE 'failed' END,
+            CASE WHEN cand.error_type IS NULL THEN now() END,
+            cand.model_used, cand.error_type, cand.error_message
           FROM candidates cand
-          RETURNING id, document_id, chunk_order
+          RETURNING id, document_id, chunk_order, abstraction_status
         `,
         q`
           INSERT INTO document_abstracts (
@@ -2573,6 +2667,23 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
           FROM document_chunks
           WHERE job_id = ${targetJobId}
         `,
+        // The page counts only documents it has abstracts for, so wholly failed ones are added to the total here.
+        q`
+          UPDATE analysis_jobs
+          SET total_documents = total_documents + (
+            SELECT COUNT(DISTINCT failed.document_id)::integer
+            FROM document_chunks failed
+            WHERE failed.job_id = ${targetJobId}
+              AND failed.id = ANY(${failedChunkIds}::text[])
+              AND NOT EXISTS (
+                SELECT 1 FROM document_chunks ok
+                WHERE ok.document_id = failed.document_id AND ok.abstraction_status = 'completed'
+              )
+          )
+          WHERE id = ${targetJobId}
+            AND status IN ('created', 'uploading')
+          RETURNING total_documents
+        `,
       ];
 
       let results;
@@ -2597,24 +2708,30 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
       }
 
       const insertedChunks = results[3] || [];
-      const imported = insertedChunks.length;
+      const carriedFailures = insertedChunks.filter(row => row.abstraction_status === 'failed').length;
+      const imported = insertedChunks.length - carriedFailures;
       const touchedDocumentIds = [...new Set(insertedChunks.map(row => row.document_id).filter(Boolean))];
       const nextChunkOrder = Number(results[5]?.[0]?.max_order ?? -1) + 1;
 
       if (touchedDocumentIds.length) {
         await refreshDocumentCountsBatch(targetJobId, touchedDocumentIds);
       }
-      if (imported > 0) {
+      if (insertedChunks.length > 0) {
         await refreshUploadCounts(targetJobId);
       }
-      return { imported, sourceJobId, targetJobId, nextChunkOrder };
+      const totalDocuments = results[6]?.[0]?.total_documents;
+      return { imported, carriedFailures, totalDocuments, sourceJobId, targetJobId, nextChunkOrder };
     },
 
     async finalizeUploads(jobId) {
       await ensureSchema();
       const existing = await this.getJob(jobId);
       if (!existing) return null;
-      const chunks = await this.listChunks(jobId);
+      let chunks = await this.listChunks(jobId);
+      if (chunks.some(chunk => validateChunkFinalizationStorage(chunk).kind === 'carried_failure') && await dropReuploadedFailures(jobId)) {
+        await refreshUploadCounts(jobId);
+        chunks = await this.listChunks(jobId);
+      }
       const invalidUploaded = chunks.filter(chunk => !validateChunkFinalizationStorage(chunk).valid);
       if (invalidUploaded.length) {
         throw new JobApiError('Uploaded chunks must include valid durable storage metadata before finalization.', 409);
