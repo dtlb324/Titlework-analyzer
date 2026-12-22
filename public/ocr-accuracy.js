@@ -844,14 +844,14 @@ const NO_CONTENT_REPLY = /^\W*no abstractable content\b/i;
 const CHECK_LABEL = 'AUTOMATIC CHECK';
 const CHECK_LINE = new RegExp(`^${CHECK_LABEL}: (.+)$`, 'gm');
 
-const UNREADABLE_REPLY = /\b(?:unable to|cannot|can't|could not|couldn't)\s+(?:be\s+)?(?:read|determine|make out|identif|view|see|access|open)/i;
+const FAILED_CLAUSE = /\b(?:illegible|unreadable|indecipherable|verify manually|unable to|cannot|can['’]t|could not|couldn['’]t|too faint|obscured|no text|not (?:visible|legible|readable|decipherable|discernible|determinable|stated|shown|given|provided|specified|available|found))\b/i;
 
-function unansweredFields(text) {
-  const fields = parseAbstractFields(text);
-  const unanswered = validateAbstractQuality(text).reasons
-    .map(reason => /^(?:missing|abstained)_required_field:(.+)$/.exec(reason)?.[1])
-    .filter(Boolean);
-  return REQUIRED_IDENTITY_FIELDS.filter(field => unanswered.includes(field) || UNREADABLE_REPLY.test(fields[field] || ''));
+// A field is answered when something is left after its remarks and failed clauses are removed: a number, or a
+// capitalized word that is not just the start of the sentence.
+function isAnswered(value) {
+  const rest = String(value || '').replace(/\([^)]*\)|\[[^\]]*\]/g, ' ').split(/[;,\n]|\s[-—–]\s/)
+    .filter(clause => clause.trim() && !FAILED_CLAUSE.test(clause)).join(', ');
+  return /\d/.test(rest) || /\S\s+\W*\p{Lu}/u.test(rest);
 }
 
 function readsAgree(field, first, second) {
@@ -885,7 +885,8 @@ function describeCheckReason(reason) {
 }
 
 // Chooses between a first abstract that failed its checks and the second read of the same document. ILLEGIBLE and
-// low-confidence findings are already visible in the abstract, so only silent problems get a note. A value both
+// low-confidence findings are already visible in the abstract, so only silent problems get a note. A second read that
+// loses two answers, or most of them, is dropped; if it loses one, its corrections are kept and the note gives both values. A value both
 // reads give independently counts as confirmed, because the text checks also reject some correct wording.
 export function reviewAbstractReread({
   initialText, initialReasons = [], rereadText = null, stopReason = null, documentText = null, textCoverage = 'full', isCsv = false,
@@ -896,24 +897,29 @@ export function reviewAbstractReread({
   const isAbstract = fields => 'DOC TYPE' in fields || hasFields(fields);
   const received = Boolean(String(rereadText || '').trim());
   const refused = !received || REFUSED_STOP_REASON.test(String(stopReason || ''));
-  // The second read may leave a field unanswered only where the first did too, or where the first answer was doubted.
-  const excused = new Set([...unansweredFields(initialText), ...initialReasons.flatMap(reason => describeCheckReason(reason)?.[0] || [])]);
-  const unanswered = refused || isCsv ? [] : unansweredFields(rereadText);
-  const lost = unanswered.filter(field => !excused.has(field));
-  const answersNothing = unanswered.length === REQUIRED_IDENTITY_FIELDS.length;
+  const doubted = new Set(initialReasons.flatMap(reason => describeCheckReason(reason)?.[0] || []));
+  const answeredAtFirst = REQUIRED_IDENTITY_FIELDS.filter(field => isAnswered(initial[field]));
+  const answeredAgain = REQUIRED_IDENTITY_FIELDS.filter(field => isAnswered(reread[field]) || readsAgree(field, initial, reread));
+  const lost = refused || isCsv ? [] : answeredAtFirst.filter(field => !answeredAgain.includes(field) && !doubted.has(field));
   const readable = isCsv
-    ? isAbstract(reread) || !UNREADABLE_REPLY.test(String(rereadText || '').slice(0, 300))
-    : isAbstract(reread) || (!isAbstract(initial) && NO_CONTENT_REPLY.test(rereadText));
-  const usedReread = !refused && readable && !lost.length;
+    ? isAbstract(reread) || !FAILED_CLAUSE.test(String(rereadText || '').slice(0, 300))
+    : (isAbstract(reread) || (!isAbstract(initial) && NO_CONTENT_REPLY.test(rereadText)))
+      && lost.length < 2 && answeredAgain.length * 2 >= answeredAtFirst.length;
+  const usedReread = !refused && readable;
   const text = String((usedReread ? rereadText : initialText) || '');
   if (isCsv || !hasFields(usedReread ? reread : initial)) return { text, usedReread, note: null };
 
-  const reasons = usedReread ? validateAbstractQuality(text, { documentText, textCoverage }).reasons : initialReasons;
+  // A field that says it has no answer cannot be looked up in the text.
+  const reasons = usedReread
+    ? validateAbstractQuality(text, { documentText, textCoverage }).reasons
+      .filter(reason => !reason.startsWith('identity_field_mismatch:') || isAnswered(reread[reason.split(/:(.*)/)[1]]))
+    : initialReasons;
   const open = reasons
     .map(describeCheckReason)
     .filter(item => item && !(usedReread && item[0].every(field => readsAgree(field, initial, reread))))
     .map(item => item[1]);
-  if (isAbstract(reread) && !answersNothing) open.push(...lost.map(field => `${field} (the second read could not make it out)`));
+  const quote = value => (value ? `"${String(value).replace(/\s+/g, ' ').slice(0, 120)}"` : 'nothing');
+  if (answeredAgain.length) open.push(...lost.map(field => `${field} (first read: ${quote(initial[field])}; second read: ${quote(reread[field])})`));
   if (!open.length) return { text, usedReread, note: null };
   const why = usedReread
     ? 'A second read did not settle this.'

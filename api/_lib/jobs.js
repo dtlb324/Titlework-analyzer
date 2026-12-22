@@ -504,7 +504,8 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
             WHERE again.job_id = ${jobId}
               AND again.id <> d.id
               AND again.checksum_sha256 = d.checksum_sha256
-              AND uploaded.abstraction_error_type IS DISTINCT FROM ${CARRIED_FAILURE}
+              -- Another copy carried over from the earlier job is not a new upload.
+              AND COALESCE(again.fingerprint, '') NOT LIKE 'continuation:%'
           )
         RETURNING d.id
       )

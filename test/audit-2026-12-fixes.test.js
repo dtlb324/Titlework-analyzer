@@ -265,8 +265,8 @@ test('H2: uploading the failed file again resolves the carried failure', async (
   assert.deepEqual(result.failedDocuments, []);
 });
 
-async function continueInPage({ synthesisDriver, failed, failedDocuments = [], hooks = {} }) {
-  const server = makeJobServer({ hooks });
+async function continueInPage({ synthesisDriver, failed, failedDocuments = [], ready = false, hooks = {} }) {
+  const server = makeJobServer({ hooks, ...(ready ? { abstractionReadyAfter: 0, synthesisReadyAfter: 0 } : {}) });
   const app = loadIndex({ fetchImpl: server.fetch });
   app.ctx.newFile = pngFile('new.png');
   app.ctx.exportCtx = { job: { id: 'job_0', totalDocuments: 1 + failed, failedDocuments: failed }, result: { warnings: [], failedDocuments, synthesisDriver } };
@@ -368,8 +368,14 @@ test('review: a second read that answers less than the first is not used', async
   const { saved } = await readDeed(doubtful, async () => ({ text: blank }));
   assert.equal(saved.modelUsed, 'gemini-helium');
   assert.match(saved.abstractText, /GRANTOR: John A\. Smith/);
-  const lost = await readDeed(doubtful, async () => ({ text: abstractOf({ GRANTOR: 'not stated' }) }));
-  assert.match(lost.saved.abstractText, /GRANTOR: John A\. Smith[\s\S]*AUTOMATIC CHECK: .*GRANTOR \(the second read could not make it out\).*could not be used/);
+  for (const useless of ['Not readable', 'Too faint to read', 'Indecipherable', 'Obscured by stamp', 'No text visible', 'See image', 'NOT STATED', 'ILLEGIBLE - VERIFY MANUALLY']) {
+    const all = abstractOf(Object.fromEntries(['GRANTOR', 'GRANTEE', 'DATE EXECUTED', 'RECORDING REF', 'LEGAL DESC'].map(k => [k, useless])));
+    for (const initialReasons of [['low_confidence'], ['low_text_match']]) {
+      assert.equal(reviewAbstractReread({ initialText: abstractOf(), initialReasons, rereadText: all }).usedReread, false, useless);
+    }
+  }
+  const lost = await readDeed(doubtful, async () => ({ text: abstractOf({ GRANTOR: 'not stated', GRANTEE: 'not stated' }) }));
+  assert.match(lost.saved.abstractText, /GRANTOR: John A\. Smith[\s\S]*AUTOMATIC CHECK: .*GRANTOR \(first read: "John A\. Smith"; second read: "not stated"\).*could not be used/);
 });
 
 test('review: the second read may withdraw a doubted value, and may be a table for a CSV', () => {
@@ -387,8 +393,8 @@ test('review: the browser judges each document of a batch on its own', () => {
   const app = loadIndex({ fetchImpl: async () => jsonResponse(404, {}) });
   const batch = docs => docs.map((d, i) => `DOCUMENT #${i + 1}:\n${d}`).join('\n\n');
   app.ctx.first = batch([abstractOf(), abstractOf(), abstractOf({ GRANTOR: 'ILLEGIBLE - VERIFY MANUALLY' })]);
-  app.ctx.second = batch([abstractOf({ GRANTOR: 'not stated' }), 'No abstractable content.', abstractOf({ GRANTOR: 'Robert Brown' })]);
-  const sections = app.run('[...documentSections(mergeReread(first, second, false)).values()]');
+  app.ctx.second = batch([abstractOf({ GRANTOR: 'not stated', GRANTEE: 'not stated' }), 'No abstractable content.', abstractOf({ GRANTOR: 'Robert Brown' })]);
+  const sections = app.run('[1, 2, 3].map(n => batchSection(mergeReread(first, second, false, [1, 2, 3]), n))');
   assert.equal(sections.length, 3);
   assert.match(sections[0], /GRANTOR: John A\. Smith/);
   assert.match(sections[1], /GRANTOR: John A\. Smith/);
@@ -460,6 +466,92 @@ test('review: a document with failed pages in a failed segment is subtracted onc
   ] };
   assert.equal(app.run('rdDocumentsAnalyzedLine({ totalDocuments: 3, completedDocuments: 2 }, result)'), 'Documents analyzed: 1 of 3');
   disposeAll();
+});
+
+// ---------- second review ----------
+test('review 2: a correction is kept when the second read only adds a remark or loses one answer', () => {
+  const first = abstractOf({ 'FRACTION CONVEYED': 'an undivided one-fourth (1/4)' });
+  const review = over => reviewAbstractReread({ initialText: first, initialReasons: ['fraction_mismatch'], rereadText: abstractOf(over), documentText: DEED });
+  for (const over of [
+    { 'LEGAL DESC': `${FIELDS['LEGAL DESC']} (acreage not stated)` }, { 'LEGAL DESC': `${FIELDS['LEGAL DESC']}, acreage not stated` },
+    { GRANTEE: 'Mary B. Jones (address not shown)' }, { GRANTOR: 'John A. Smith (middle initial unclear)' },
+  ]) {
+    const result = review(over);
+    assert.deepEqual([result.usedReread, result.note], [true, null], JSON.stringify(over));
+  }
+  const undated = review({ 'DATE EXECUTED': 'Not stated' });
+  assert.equal(undated.usedReread, true);
+  assert.match(undated.text, /FRACTION CONVEYED: an undivided one-half/);
+  assert.match(undated.note, /DATE EXECUTED \(first read: "March 5, 1952"; second read: "Not stated"\)/);
+  const release = reviewAbstractReread({
+    initialText: abstractOf({ 'DOC TYPE': 'Release of Oil and Gas Lease', GRANTEE: 'N/A' }), initialReasons: ['low_confidence'],
+    rereadText: abstractOf({ 'DOC TYPE': 'Release of Oil and Gas Lease', GRANTEE: 'Not stated (a release has no grantee)' }),
+  });
+  assert.deepEqual([release.usedReread, release.note], [true, null]);
+});
+
+test('review 2: a batch survives cross-references and repeated headers, and a refusal leaves it untouched', () => {
+  const app = loadIndex({ fetchImpl: async () => jsonResponse(404, {}) });
+  const low = abstractOf({ CONFIDENCE: 'low' });
+  const texts = [
+    `DOCUMENT #1:\n${low}\n\nDOCUMENT #2:\n${abstractOf()}\nNOTES:\nDocument #1 is the deed this instrument corrects.\nTERM: none`,
+    `DOCUMENT #1:\n${low}\nNOTES:\nDocument #2 later corrects this deed.\nTERM: none\n\nDOCUMENT #2:\n${abstractOf()}`,
+    `DOCUMENT #1 (deed.pdf):\n${low}\n\nDOCUMENT #1 (deed.pdf), second instrument:\n${abstractOf()}\n\nDOCUMENT #2:\n${abstractOf()}`,
+  ];
+  app.ctx.fixed = `DOCUMENT #1:\n${abstractOf({ GRANTOR: 'Fixed Name' })}\n\nDOCUMENT #2:\nNo abstractable content.`;
+  for (const text of texts) {
+    app.ctx.text = text;
+    assert.equal(app.run("mergeReread(text, 'I am unable to read these documents.', false, [1, 2])"), text);
+    const parsed = app.run("parseBatchResult(mergeReread(text, fixed, false, [1, 2]), [{ name: 'a' }, { name: 'b' }], 0).map(p => p.abstract)");
+    assert.match(parsed[0], /Fixed Name/);
+    assert.equal(parsed[1], app.run('batchSection(text, 2)'));
+  }
+  app.ctx.second = abstractOf({ GRANTOR: 'not stated' });
+  app.ctx.text = low;
+  assert.match(app.run('mergeReread(text, second, false, [1])'), /AUTOMATIC CHECK: Unconfirmed: GRANTOR \(first read: "John A\. Smith"/);
+  disposeAll();
+});
+
+test('review 2: two carried copies of one file never count as each other\'s new upload', async () => {
+  const checksum = 'e'.repeat(64);
+  const half = name => ({ pages: [1, 3], name, checksum });
+  const rest = (sameAs, name) => ({ sameAs, failed: true, pages: [4, 8], name });
+  const source = await sourceJob([half('deed.pdf'), rest(0, 'deed.pdf'), half('copy.pdf'), rest(2, 'copy.pdf')], 2);
+  const target = await store.createJob({ subjectTract: 'x', contextNotes: '', totalDocuments: 3 });
+  const { nextChunkOrder } = await store.importContinuationAbstracts(target.id, source.id);
+  await addDocument(target.id, nextChunkOrder, { name: 'unrelated.pdf' });
+  assert.equal((await store.finalizeUploads(target.id)).job.totalDocuments, 3);
+  assert.equal((await store.listDocumentAbstracts(target.id)).length, 2);
+});
+
+test('review 2: the page uses the total the server returns once uploads are finalized', async () => {
+  const { last } = await continueInPage({ synthesisDriver: 'server', failed: 1, ready: true, hooks: {
+    'POST /api/jobs/job_1/import-continuation': async () => jsonResponse(200, { imported: 1, carriedFailures: 1, totalDocuments: 3, nextChunkOrder: 2 }),
+    'POST /api/jobs/job_1/finalize-uploads': async () => jsonResponse(200, { job: { id: 'job_1', status: 'ready', totalDocuments: 2 } }),
+  } });
+  assert.equal(last.content, 'SERVER OPINION');
+  assert.equal(last.exportContext.job.totalDocuments, 2);
+});
+
+test('review 2: a row of check boxes is labeled by its order, at any spacing, and never by a guess', async () => {
+  const row = async (parts, gap) => {
+    const bytes = await textPdf(DEED, async (doc, page) => {
+      const form = doc.getForm();
+      let x = 60;
+      for (const part of parts) {
+        if (part.startsWith('#')) { form.createCheckBox(part.slice(1)).addToPage(page, { x, y: 498, width: 10, height: 10 }); x += 10 + gap; }
+        else { page.drawText(part, { x, y: 500, size: 9 }); x += part.length * 4.5 + gap; }
+      }
+      form.getCheckBox('b').check();
+    });
+    return (await resolvePdfTextDelivery(bytes)).extractedText;
+  };
+  for (const gap of [2, 5, 12, 30]) {
+    assert.match(await row(['#a', 'Yes', '#b', 'No'], gap), /"Yes" \[a\]: not checked\n- "No" \[b\]: CHECKED/, `after, ${gap}`);
+    assert.match(await row(['Yes', '#a', 'No', '#b'], gap), /"Yes" \[a\]: not checked\n- "No" \[b\]: CHECKED/, `before, ${gap}`);
+    assert.match(await row(['#a', 'Oil', '#b', 'Gas', '#c', 'Other'], gap), /"Oil" \[a\]: not checked\n- "Gas" \[b\]: CHECKED\n- "Other" \[c\]: not checked/);
+    assert.match(await row(['Surface included?', '#a', 'Yes', '#b', 'No'], gap), /between "Yes" on its left and "No" on its right \[b\]: CHECKED/);
+  }
 });
 
 let failed = 0;

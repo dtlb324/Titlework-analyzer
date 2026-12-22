@@ -55,41 +55,51 @@ function normalizeBytes(payload) {
 const HIDDEN_ANNOTATION_FLAGS = 2 | 32;
 
 // One text run can hold several labels ("Grantor: ____ Grantee: ____"), so it is cut at the field and at its blanks.
-function printedLabelsBeside(rect, items) {
+// A label on the far side of another check box belongs to that box.
+function printedLabelsBeside(rect, items, otherBoxes = []) {
   const midY = (rect[1] + rect[3]) / 2;
   const reach = Math.max(6, (rect[3] - rect[1]) / 2);
   const blanks = /_{2,}|\.{4,}|\s{3,}/;
+  const line = items.filter(item => item.str.trim() && Math.abs(item.y + 4 - midY) <= reach);
+  const boxes = otherBoxes.filter(box => Math.abs((box[1] + box[3]) / 2 - midY) <= reach);
+  const boxBetween = (from, to) => boxes.some(box => (box[0] + box[2]) / 2 > from && (box[0] + box[2]) / 2 < to);
   const left = [];
   const right = [];
-  for (const { str, x, y, width } of items) {
-    if (!str.trim() || Math.abs(y + 4 - midY) > reach) continue;
+  for (const { str, x, width } of line) {
+    const end = x + width;
     const at = edge => Math.max(0, Math.min(str.length, Math.round(((edge - x) / (width || 1)) * str.length)));
-    if (x < rect[0]) {
-      const end = x + width;
+    if (x < rect[0] && !boxBetween(end, rect[0])) {
       const label = str.slice(0, end <= rect[0] + 2 ? str.length : at(rect[0])).split(blanks).map(part => part.trim()).filter(Boolean).pop();
       if (label) left.push({ label, gap: Math.max(0, rect[0] - end) });
     }
-    if (x + width > rect[2]) {
+    if (end > rect[2] && !boxBetween(rect[2], x)) {
       const label = str.slice(x >= rect[2] - 2 ? 0 : at(rect[2])).split(blanks).map(part => part.trim()).filter(Boolean)[0];
       if (label) right.push({ label, gap: Math.max(0, x - rect[2]) });
     }
   }
-  const nearest = list => list.sort((a, b) => a.gap - b.gap)[0] || null;
-  return { left: nearest(left), right: nearest(right) };
+  const nearest = list => list.sort((p, q) => p.gap - q.gap)[0] || null;
+  const row = [rect, ...boxes];
+  return {
+    left: nearest(left),
+    right: nearest(right),
+    startsWithBox: line.every(item => row.some(box => box[0] < item.x)),
+    endsWithBox: line.every(item => row.some(box => box[2] > item.x + item.width)),
+  };
 }
 
-function describeLabel({ left, right }, isButton) {
-  const quote = item => `"${item.label.slice(-80)}"`;
-  if (!isButton) return left ? quote(left) : '';
-  // A box can sit on either side of its label. Unless one is clearly closer, both are given rather than guessing.
+function describeLabel({ left, right, startsWithBox, endsWithBox }, isButton) {
+  const quote = item => (item ? `"${item.label.slice(-80)}"` : '');
+  if (!isButton) return quote(left);
+  // A row that starts with a box has its labels after the boxes; one that ends with a box has them before.
+  if (startsWithBox !== endsWithBox) return quote(startsWithBox ? right : left);
+  // Otherwise the closer label counts only if it is clearly closer; if not, both are given rather than guessing.
   if (left && right && Math.max(left.gap, right.gap) < 2 * Math.min(left.gap, right.gap) + 4) {
     return `box between ${quote(left)} on its left and ${quote(right)} on its right`;
   }
-  const label = !left || (right && right.gap < left.gap) ? right : left;
-  return label ? quote(label) : '';
+  return quote(!left || (right && right.gap < left.gap) ? right : left);
 }
 
-function describeFormAnnotation(annotation, items) {
+function describeFormAnnotation(annotation, items, boxes) {
   if (annotation.hidden || (Number(annotation.annotationFlags) & HIDDEN_ANNOTATION_FLAGS)) return null;
   const text = value => String(value ?? '').replace(/\r\n?/g, '\n').trim();
   if (annotation.subtype === 'FreeText') {
@@ -98,7 +108,7 @@ function describeFormAnnotation(annotation, items) {
   }
   if (annotation.subtype !== 'Widget' || annotation.password) return null;
   const isButton = annotation.checkBox || annotation.radioButton;
-  const where = [describeLabel(printedLabelsBeside(annotation.rect, items), isButton), annotation.fieldName && `[${annotation.fieldName}]`].filter(Boolean).join(' ') || 'Field';
+  const where = [describeLabel(printedLabelsBeside(annotation.rect, items, isButton ? boxes.filter(box => box !== annotation.rect) : []), isButton), annotation.fieldName && `[${annotation.fieldName}]`].filter(Boolean).join(' ') || 'Field';
   if (isButton) {
     const value = annotation.fieldValue;
     const on = annotation.checkBox ? annotation.exportValue : annotation.buttonValue;
@@ -119,9 +129,10 @@ async function readPageFormText(pdf, pageNumber) {
   const items = (await page.getTextContent()).items
     .filter(item => typeof item.str === 'string')
     .map(item => ({ str: item.str, x: item.transform[4], y: item.transform[5], width: Number(item.width) || 0 }));
+  const boxes = annotations.filter(item => item.checkBox || item.radioButton).map(item => item.rect);
   const described = annotations
     .sort((a, b) => (b.rect[3] - a.rect[3]) || (a.rect[0] - b.rect[0]))
-    .map(item => describeFormAnnotation(item, items))
+    .map(item => describeFormAnnotation(item, items, boxes))
     .filter(Boolean);
   if (!described.some(item => item.filled)) return '';
   return `FILLED-IN FORM FIELDS ON THIS PAGE (typed into the document; each value is listed with the text printed beside it):\n${described.map(item => item.line).join('\n')}`;

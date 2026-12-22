@@ -5381,37 +5381,50 @@ function shouldEscalateAbstractText(text, options = {}) {
 }
 
 const KEY_FIELD_LABELS = ['GRANTOR', 'GRANTEE', 'DATE EXECUTED', 'RECORDING REF', 'LEGAL DESC'];
-const UNANSWERED_VALUE = /\b(?:illegible|unreadable|not (?:visible|legible|stated|shown|given)|verify manually|unclear|unknown|unable to|cannot|could not)\b/i;
+const FAILED_CLAUSE = /\b(?:illegible|unreadable|indecipherable|verify manually|unable to|cannot|can['’]t|could not|couldn['’]t|too faint|obscured|no text|not (?:visible|legible|readable|decipherable|discernible|determinable|stated|shown|given|provided|specified|available|found))\b/i;
 
-function answeredKeyFields(text) {
-  return KEY_FIELD_LABELS.filter(label => {
-    const value = String(text || '').match(new RegExp(`^\\W*${label}\\W*?:[ \\t*]*(.*)$`, 'im'))?.[1]?.trim();
-    return Boolean(value) && !UNANSWERED_VALUE.test(value);
+// Same rule as isAnswered in ocr-accuracy.js. A field is answered when something is left after its remarks and failed clauses are removed: a number, or a
+// capitalized word that is not just the start of the sentence.
+function isAnswered(value) {
+  const rest = String(value || '').replace(/\([^)]*\)|\[[^\]]*\]/g, ' ').split(/[;,\n]|\s[-—–]\s/)
+    .filter(clause => clause.trim() && !FAILED_CLAUSE.test(clause)).join(', ');
+  return /\d/.test(rest) || /\S\s+\W*\p{Lu}/u.test(rest);
+}
+
+function keyFieldValues(text) {
+  return new Map(KEY_FIELD_LABELS.map(label => [
+    label,
+    String(text || '').match(new RegExp(`^\\W*${label}\\W*?:[ \\t*]*(.*)$`, 'im'))?.[1]?.trim() || '',
+  ]));
+}
+
+function pickRead(first, second, isCsv) {
+  if (!String(second || '').trim()) return first;
+  const before = keyFieldValues(first);
+  const after = keyFieldValues(second);
+  const answered = KEY_FIELD_LABELS.filter(label => isAnswered(before.get(label)));
+  const again = KEY_FIELD_LABELS.filter(label => isAnswered(after.get(label)) || (after.get(label) && after.get(label) === before.get(label)));
+  if (isCsv) return FAILED_CLAUSE.test(second.slice(0, 300)) && !again.length ? first : second;
+  const lost = answered.filter(label => !again.includes(label));
+  if (lost.length > 1 || again.length * 2 < answered.length) return first;
+  if (!lost.length) return second;
+  const [label] = lost;
+  return `${second.trimEnd()}\nAUTOMATIC CHECK: Unconfirmed: ${label} (first read: "${before.get(label).slice(0, 120)}"; second read: "${after.get(label).slice(0, 120)}"). Compare with the original document.`;
+}
+
+// Each document of a batch is judged on its own. The first reply is returned untouched when nothing better was read.
+function mergeReread(initial, reread, isCsv, docNums = []) {
+  if (docNums.length < 2) return pickRead(initial, reread, isCsv);
+  const picks = docNums.map(num => {
+    const first = batchSection(initial, num);
+    return { num, first, text: pickRead(first, batchSection(reread, num), isCsv) };
   });
-}
-
-function documentSections(text) {
-  const parts = String(text || '').split(/^(?=[ \t]*(?:#{1,6}[ \t]*)?(?:\*\*|__)?DOCUMENT\s*#\d+)/im);
-  return new Map(parts.map(part => [Number(part.match(/^\W*DOCUMENT\s*#(\d+)/i)?.[1]), part.trim()]).filter(([num]) => num));
-}
-
-// Uses the second read for each document unless it lost a key field the first read had answered.
-function mergeReread(initial, reread, isCsv) {
-  const pick = (first, second) => {
-    if (!String(second || '').trim()) return first;
-    if (isCsv) return UNANSWERED_VALUE.test(second.slice(0, 300)) && !answeredKeyFields(second).length ? first : second;
-    const answered = answeredKeyFields(second);
-    return answeredKeyFields(first).every(label => answered.includes(label)) ? second : first;
-  };
-  const before = documentSections(initial);
-  if (before.size < 2) return pick(initial, reread);
-  const after = documentSections(reread);
-  const numbers = [...new Set([...before.keys(), ...after.keys()])].sort((a, b) => a - b);
-  return numbers.map(num => pick(before.get(num) || '', after.get(num) || '')).join('\n\n');
+  if (picks.every(pick => pick.text === pick.first)) return initial;
+  return picks.filter(pick => pick.text).map(pick => `DOCUMENT #${pick.num}:\n${pick.text}`).join('\n\n');
 }
 
 async function callAbstractionWithEscalation(messages, options) {
-  const { isCsv = false, run = null, ...requestOptions } = options || {};
+  const { isCsv = false, run = null, docNums = [], ...requestOptions } = options || {};
   if (run && isAnalysisCanceled(run)) return '';
   const initial = await callBackend(messages, ABSTRACT_PROMPT, {
     ...requestOptions,
@@ -5431,7 +5444,7 @@ async function callAbstractionWithEscalation(messages, options) {
       phase: `${requestOptions.phase || 'abstraction'}-escalation`,
       label: `${requestOptions.label || 'Abstraction'} escalation`,
     });
-    return mergeReread(initial, reread, isCsv);
+    return mergeReread(initial, reread, isCsv, docNums);
   } catch (err) {
     console.warn('Abstraction escalation failed; keeping initial abstract.', err);
     return initial;
@@ -6407,6 +6420,7 @@ async function abstractBatch(batchFiles, globalStartIdx, allowSplit = true, run 
       docCount: batchFiles.length,
       label: 'Abstraction batch',
       isCsv: batchFiles.length > 0 && batchFiles.every(isCsvFile),
+      docNums: batchFiles.map((_, i) => globalStartIdx + i + 1),
       run,
     });
     recordBatchLatency(batchFiles, Date.now() - startedAt);
@@ -6433,18 +6447,21 @@ function batchHeaderPattern(docNum) {
     + `(?=[ \\t]*(?:\\([^)\\n]*\\))?[ \\t]*(?:\\*\\*|__)?[ \\t]*(?::|\\r?\\n|$))`;
 }
 
+function batchSection(text, docNum) {
+  const regex = new RegExp(`${batchHeaderPattern(docNum)}\\s*:?([\\s\\S]*?)(?=\\n${batchHeaderPattern(docNum + 1)}|$)`, 'i');
+  return String(text || '').trim().match(regex)?.[1].trim() || '';
+}
+
 function parseBatchResult(result, batchFiles, globalStartIdx) {
   const trimmed = String(result || '').trim();
   const missing = [];
   const parsed = batchFiles.map((f, j) => {
     const docNum = globalStartIdx + j + 1;
-    const nextDocNum = docNum + 1;
-    const regex = new RegExp(`${batchHeaderPattern(docNum)}\\s*:?([\\s\\S]*?)(?=\\n${batchHeaderPattern(nextDocNum)}|$)`, 'i');
-    const match = trimmed.match(regex);
+    const hasHeader = new RegExp(batchHeaderPattern(docNum), 'i').test(trimmed);
     const pageRange = f.pageRange || [];
     let abstract = '';
-    if (match) {
-      abstract = match[1].trim();
+    if (hasHeader) {
+      abstract = batchSection(trimmed, docNum);
     } else if (batchFiles.length === 1) {
       abstract = trimmed;
     }
