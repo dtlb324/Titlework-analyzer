@@ -222,6 +222,7 @@ test('Anthropic requests send anthropic-version 2026-10-21 and no sampling param
   assertStrict.equal(sent.length, 2);
   for (const { headers, body } of sent) {
     assertStrict.equal(headers['anthropic-version'], '2026-10-21');
+    assertStrict.deepEqual(body.output_config, { effort: 'medium' });
     for (const key of ['temperature', 'top_p', 'top_k']) {
       assert(!(key in body), `2026-10-21 rejects ${key}`);
     }

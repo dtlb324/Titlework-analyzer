@@ -84,9 +84,9 @@ in `README.md` — follow it; this file is a pointer, not a copy.
 - Claude request bodies are `model`, `max_tokens`, `system`, and `messages`
   (`buildMessagesRequestBody` in `api/_lib/anthropic-request.js`). Sonnet 5
   and Sonnet 5.6 reject thinking budgets, `temperature`, `top_p`, and `top_k`.
-  Sonnet 5.6 cannot turn thinking off, and its default effort is `medium`.
-  Only the OCR lab adds an optional `output_config.effort` (Haiku 5.5 runs at
-  `medium`); production calls never set it.
+  Sonnet 5.6 cannot turn thinking off. Both request builders send it at `medium`
+  effort (`defaultClaudeEffort`). The OCR lab can pass its own effort (Haiku 5.5
+  runs at `medium`).
 
 ### Safety
 

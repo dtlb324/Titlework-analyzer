@@ -258,9 +258,9 @@ test('direct mode (unset or "direct") is unchanged: Gemini and Anthropic URLs an
   }
 });
 
-test('buildOpenRouterRequestBody: reasoningEffort is opt-in and existing callers get the same body', () => {
+test('buildOpenRouterRequestBody: Sonnet 5.6 defaults to medium effort and an explicit effort wins', () => {
   const input = { model: 'claude-sonnet-5-6', maxTokens: 2000, system: 'sys', messages: [{ role: 'user', content: 'hi' }] };
-  const before = { model: 'anthropic/claude-sonnet-5.6', max_tokens: 2000, messages: [{ role: 'system', content: 'sys' }, { role: 'user', content: 'hi' }] };
+  const before = { model: 'anthropic/claude-sonnet-5.6', max_tokens: 2000, messages: [{ role: 'system', content: 'sys' }, { role: 'user', content: 'hi' }], reasoning: { effort: 'medium' } };
   assert.deepEqual(buildOpenRouterRequestBody(input), before);
   assert.deepEqual(buildOpenRouterRequestBody({ ...input, reasoningEffort: undefined }), before);
   assert.deepEqual(buildOpenRouterRequestBody({ ...input, reasoningEffort: '' }), before);
@@ -277,13 +277,14 @@ test('OpenRouter slugs: Haiku 5.5 uses the dotted slug, Sonnet 5.6 is unchanged,
   assert.equal(slug('gemini-3.8-flash'), 'google/gemini-3.8-flash');
 });
 
-test('invokeOpenRouterModel (production path) still sends no reasoning field and returns the same result shape', async () => {
+test('invokeOpenRouterModel (production path) sends medium effort for Sonnet 5.6 and returns the same result shape', async () => {
   const calls = [];
   const result = await withLab({}, async (url, init) => {
     calls.push(JSON.parse(init.body));
     return completion('anthropic/claude-sonnet-5.6', { prompt_tokens: 5, completion_tokens: 3, completion_tokens_details: { reasoning_tokens: 1 }, cost: 0.01 }, 'ok');
   }, () => invokeOpenRouterModel({ model: 'claude-sonnet-5-6', maxTokens: 100, system: 'sys', messages: [{ role: 'user', content: 'hi' }] }));
-  assert.deepEqual(Object.keys(calls[0]).sort(), ['max_tokens', 'messages', 'model']);
+  assert.deepEqual(Object.keys(calls[0]).sort(), ['max_tokens', 'messages', 'model', 'reasoning']);
+  assert.deepEqual(calls[0].reasoning, { effort: 'medium' });
   assert.deepEqual(result, { text: 'ok', model: 'anthropic/claude-sonnet-5.6', usage: { input_tokens: 5, output_tokens: 3 }, stopReason: 'stop' });
 });
 
