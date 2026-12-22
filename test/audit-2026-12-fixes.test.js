@@ -265,11 +265,11 @@ test('H2: uploading the failed file again resolves the carried failure', async (
   assert.deepEqual(result.failedDocuments, []);
 });
 
-async function continueInPage({ synthesisDriver, failed, hooks = {} }) {
+async function continueInPage({ synthesisDriver, failed, failedDocuments = [], hooks = {} }) {
   const server = makeJobServer({ hooks });
   const app = loadIndex({ fetchImpl: server.fetch });
   app.ctx.newFile = pngFile('new.png');
-  app.ctx.exportCtx = { job: { id: 'job_0', totalDocuments: 1 + failed, failedDocuments: failed }, result: { warnings: [], failedDocuments: [], synthesisDriver } };
+  app.ctx.exportCtx = { job: { id: 'job_0', totalDocuments: 1 + failed, failedDocuments: failed }, result: { warnings: [], failedDocuments, synthesisDriver } };
   await app.run(`(async () => {
     documentAbstracts = [{ filename: 'old.pdf', documentId: 'doc_old', abstract: 'DOC TYPE: Deed\\nRE-READ TEXT' }];
     conversationHistory = [{ role: 'user', content: 'x' }, { role: 'assistant', kind: 'title-opinion', content: 'OLD', sourceJobId: 'job_0', exportContext: exportCtx }];
@@ -359,6 +359,107 @@ test('H4: a version 3 database gains the name column without losing jobs', async
   const job = await upgraded.getJob(rows[0].id);
   assert.deepEqual([job.name, job.subjectTract], ['New', 'Kept']);
   await old.db.close();
+});
+
+// ---------- independent review of the fixes above ----------
+test('review: a second read that answers less than the first is not used', async () => {
+  const doubtful = abstractOf({ CONFIDENCE: 'low' });
+  const blank = Object.keys(FIELDS).map(k => `${k}: Unable to read`).join('\n');
+  const { saved } = await readDeed(doubtful, async () => ({ text: blank }));
+  assert.equal(saved.modelUsed, 'gemini-helium');
+  assert.match(saved.abstractText, /GRANTOR: John A\. Smith/);
+  const lost = await readDeed(doubtful, async () => ({ text: abstractOf({ GRANTOR: 'not stated' }) }));
+  assert.match(lost.saved.abstractText, /GRANTOR: John A\. Smith[\s\S]*AUTOMATIC CHECK: .*GRANTOR \(the second read could not make it out\).*could not be used/);
+});
+
+test('review: the second read may withdraw a doubted value, and may be a table for a CSV', () => {
+  const withdrawn = reviewAbstractReread({
+    initialText: abstractOf({ GRANTEE: 'Invented Person' }), initialReasons: ['identity_field_mismatch:GRANTEE'],
+    rereadText: abstractOf({ GRANTEE: 'ILLEGIBLE - VERIFY MANUALLY' }), documentText: DEED,
+  });
+  assert.equal(withdrawn.usedReread, true);
+  const csv = rereadText => reviewAbstractReread({ initialText: abstractOf(), rereadText, isCsv: true }).usedReread;
+  assert.equal(csv('| Date | Grantor |\n| 1952 | Smith |'), true);
+  assert.equal(csv('I am unable to read this file.'), false);
+});
+
+test('review: the browser judges each document of a batch on its own', () => {
+  const app = loadIndex({ fetchImpl: async () => jsonResponse(404, {}) });
+  const batch = docs => docs.map((d, i) => `DOCUMENT #${i + 1}:\n${d}`).join('\n\n');
+  app.ctx.first = batch([abstractOf(), abstractOf(), abstractOf({ GRANTOR: 'ILLEGIBLE - VERIFY MANUALLY' })]);
+  app.ctx.second = batch([abstractOf({ GRANTOR: 'not stated' }), 'No abstractable content.', abstractOf({ GRANTOR: 'Robert Brown' })]);
+  const sections = app.run('[...documentSections(mergeReread(first, second, false)).values()]');
+  assert.equal(sections.length, 3);
+  assert.match(sections[0], /GRANTOR: John A\. Smith/);
+  assert.match(sections[1], /GRANTOR: John A\. Smith/);
+  assert.match(sections[2], /GRANTOR: Robert Brown/);
+  disposeAll();
+});
+
+test('review: check boxes and shared text runs get the right printed label', async () => {
+  const bytes = await textPdf(DEED, async (doc, page) => {
+    const form = doc.getForm();
+    page.drawText('Yes', { x: 150, y: 500, size: 9 });
+    page.drawText('No', { x: 200, y: 500, size: 9 });
+    for (const [name, x] of [['yesBox', 172], ['noBox', 218]]) form.createCheckBox(name).addToPage(page, { x, y: 498, width: 10, height: 10 });
+    form.getCheckBox('yesBox').check();
+    page.drawText('Grantor: __________________ Grantee: __________________', { x: 40, y: 470, size: 9 });
+    for (const [name, x, value] of [['t1', 82, 'Ann'], ['t2', 220, 'Bob']]) {
+      const field = form.createTextField(name);
+      field.addToPage(page, { x, y: 466, width: 60, height: 14 });
+      field.setText(value);
+    }
+  });
+  const { extractedText } = await resolvePdfTextDelivery(bytes);
+  assert.doesNotMatch(extractedText, /- "No" \[yesBox\]/);
+  assert.match(extractedText, /"Yes".*\[yesBox\]: CHECKED/);
+  assert.match(extractedText, /"Grantor:" \[t1\]: Ann/);
+  assert.match(extractedText, /"Grantee:" \[t2\]: Bob/);
+});
+
+test('review: a continuation with carried failures is still finished by the worker when the tab closes', async () => {
+  const source = await sourceJob([{}, { failed: true }], 2);
+  const target = await store.createJob({ subjectTract: 'Section 14', contextNotes: '', totalDocuments: 2 });
+  const { nextChunkOrder } = await store.importContinuationAbstracts(target.id, source.id);
+  const added = await addDocument(target.id, nextChunkOrder);
+  await store.finalizeUploads(target.id);
+  await added.finish();
+  assert.equal((await store.getJob(target.id)).status, 'synthesizing');
+  assert.ok((await store.listRunnableSynthesisJobIds(100)).includes(target.id));
+  const own = await sourceJob([{}, { failed: true }], 2);
+  assert.equal(own.status, 'partial_failed', 'a failure in this job still waits for a retry decision');
+});
+
+test('review: re-adding a partly read file replaces its old pages instead of repeating them', async () => {
+  const checksum = 'd'.repeat(64);
+  const source = await sourceJob([{ pages: [1, 3], name: 'split.pdf', checksum }, { sameAs: 0, failed: true, pages: [4, 8], name: 'split.pdf' }], 1);
+  const target = await store.createJob({ subjectTract: 'Section 14', contextNotes: '', totalDocuments: 2 });
+  const { nextChunkOrder } = await store.importContinuationAbstracts(target.id, source.id);
+  const again = await addDocument(target.id, nextChunkOrder, { name: 'split.pdf', checksum });
+  assert.equal((await store.finalizeUploads(target.id)).job.totalDocuments, 1);
+  await again.finish();
+  assert.deepEqual((await store.listDocumentAbstracts(target.id)).map(a => a.chunkId), [again.chunk.id]);
+});
+
+test('review: totals include earlier failures when the import fails, and count a partly read file once', async () => {
+  const imported = await continueInPage({ failed: 1, hooks: { 'POST /api/jobs/job_1/import-continuation': async () => jsonResponse(500, { error: 'down' }), 'GET /api/blob/upload': async () => jsonResponse(200, { available: false }) } });
+  assert.equal(imported.last.exportContext.job.totalDocuments, 3);
+  assert.ok(imported.server.state.patches.some(p => p.totalDocuments === 3));
+  const partial = await continueInPage({ synthesisDriver: 'browser', failed: 1, failedDocuments: [{ documentId: 'doc_old', filename: 'old.pdf' }] });
+  assert.equal(partial.last.exportContext.job.totalDocuments, 2);
+  assert.equal(partial.server.state.resultSaves.at(-1).status, 'partial_failed');
+  const job = await store.createJob({ subjectTract: 'x', contextNotes: '', totalDocuments: 2 });
+  assert.equal((await store.updateJob(job.id, validatePatchJobInput({ totalDocuments: 3 }, job).patch)).totalDocuments, 3);
+  assert.equal(validatePatchJobInput({ totalDocuments: 1 }, job).valid, false);
+});
+
+test('review: a document with failed pages in a failed segment is subtracted once', () => {
+  const app = loadIndex({ fetchImpl: async () => jsonResponse(404, {}) });
+  app.ctx.result = { failedDocuments: [
+    { documentId: 'a', errorType: 'provider_error' }, { documentId: 'a', errorType: 'synthesis_segment_failed' }, { documentId: 'b', errorType: 'synthesis_segment_failed' },
+  ] };
+  assert.equal(app.run('rdDocumentsAnalyzedLine({ totalDocuments: 3, completedDocuments: 2 }, result)'), 'Documents analyzed: 1 of 3');
+  disposeAll();
 });
 
 let failed = 0;

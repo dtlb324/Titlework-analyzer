@@ -54,13 +54,39 @@ function normalizeBytes(payload) {
 
 const HIDDEN_ANNOTATION_FLAGS = 2 | 32;
 
-function printedLabelNear(rect, items, side) {
+// One text run can hold several labels ("Grantor: ____ Grantee: ____"), so it is cut at the field and at its blanks.
+function printedLabelsBeside(rect, items) {
   const midY = (rect[1] + rect[3]) / 2;
   const reach = Math.max(6, (rect[3] - rect[1]) / 2);
-  const line = items.filter(item => item.str.trim() && Math.abs(item.y + 4 - midY) <= reach);
-  const left = line.filter(item => item.x < rect[0]).sort((a, b) => b.x - a.x)[0];
-  const right = line.filter(item => item.x >= rect[2] - 2).sort((a, b) => a.x - b.x)[0];
-  return ((side === 'right' ? right || left : left)?.str || '').trim().slice(-80);
+  const blanks = /_{2,}|\.{4,}|\s{3,}/;
+  const left = [];
+  const right = [];
+  for (const { str, x, y, width } of items) {
+    if (!str.trim() || Math.abs(y + 4 - midY) > reach) continue;
+    const at = edge => Math.max(0, Math.min(str.length, Math.round(((edge - x) / (width || 1)) * str.length)));
+    if (x < rect[0]) {
+      const end = x + width;
+      const label = str.slice(0, end <= rect[0] + 2 ? str.length : at(rect[0])).split(blanks).map(part => part.trim()).filter(Boolean).pop();
+      if (label) left.push({ label, gap: Math.max(0, rect[0] - end) });
+    }
+    if (x + width > rect[2]) {
+      const label = str.slice(x >= rect[2] - 2 ? 0 : at(rect[2])).split(blanks).map(part => part.trim()).filter(Boolean)[0];
+      if (label) right.push({ label, gap: Math.max(0, x - rect[2]) });
+    }
+  }
+  const nearest = list => list.sort((a, b) => a.gap - b.gap)[0] || null;
+  return { left: nearest(left), right: nearest(right) };
+}
+
+function describeLabel({ left, right }, isButton) {
+  const quote = item => `"${item.label.slice(-80)}"`;
+  if (!isButton) return left ? quote(left) : '';
+  // A box can sit on either side of its label. Unless one is clearly closer, both are given rather than guessing.
+  if (left && right && Math.max(left.gap, right.gap) < 2 * Math.min(left.gap, right.gap) + 4) {
+    return `box between ${quote(left)} on its left and ${quote(right)} on its right`;
+  }
+  const label = !left || (right && right.gap < left.gap) ? right : left;
+  return label ? quote(label) : '';
 }
 
 function describeFormAnnotation(annotation, items) {
@@ -72,8 +98,7 @@ function describeFormAnnotation(annotation, items) {
   }
   if (annotation.subtype !== 'Widget' || annotation.password) return null;
   const isButton = annotation.checkBox || annotation.radioButton;
-  const label = printedLabelNear(annotation.rect, items, isButton ? 'right' : 'left');
-  const where = [label && `"${label}"`, annotation.fieldName && `[${annotation.fieldName}]`].filter(Boolean).join(' ') || 'Field';
+  const where = [describeLabel(printedLabelsBeside(annotation.rect, items), isButton), annotation.fieldName && `[${annotation.fieldName}]`].filter(Boolean).join(' ') || 'Field';
   if (isButton) {
     const value = annotation.fieldValue;
     const on = annotation.checkBox ? annotation.exportValue : annotation.buttonValue;
@@ -93,13 +118,13 @@ async function readPageFormText(pdf, pageNumber) {
   if (!annotations.length) return '';
   const items = (await page.getTextContent()).items
     .filter(item => typeof item.str === 'string')
-    .map(item => ({ str: item.str, x: item.transform[4], y: item.transform[5] }));
+    .map(item => ({ str: item.str, x: item.transform[4], y: item.transform[5], width: Number(item.width) || 0 }));
   const described = annotations
     .sort((a, b) => (b.rect[3] - a.rect[3]) || (a.rect[0] - b.rect[0]))
     .map(item => describeFormAnnotation(item, items))
     .filter(Boolean);
   if (!described.some(item => item.filled)) return '';
-  return `FILLED-IN FORM FIELDS ON THIS PAGE (typed into the document; each value belongs at the printed label shown):\n${described.map(item => item.line).join('\n')}`;
+  return `FILLED-IN FORM FIELDS ON THIS PAGE (typed into the document; each value is listed with the text printed beside it):\n${described.map(item => item.line).join('\n')}`;
 }
 
 async function readFormTexts(pdf) {

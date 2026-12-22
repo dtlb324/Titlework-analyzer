@@ -369,8 +369,12 @@ function documentsInFailedSegments(failedSegments) {
 function coveragePhrase(totalAbstracts, options = {}) {
   const missing = options.missingFilenames || [];
   if (!missing.length) return `covering all ${totalAbstracts} documents`;
+  return `covering only ${totalAbstracts} of ${totalAbstracts + missing.length} documents. ${missingDocumentsNote(missing)}`;
+}
+
+function missingDocumentsNote(missing) {
   const named = missing.slice(0, 50).join('; ') + (missing.length > 50 ? `; and ${missing.length - 50} more` : '');
-  return `covering only ${totalAbstracts} of ${totalAbstracts + missing.length} documents. These documents are missing from the segments because processing failed: ${named}. State prominently in the opinion that it does not cover them, and do not treat a gap they may explain as a break in title`;
+  return `These documents are missing from the segments because processing failed: ${named}. State prominently in the opinion that it does not cover them, and do not treat a gap they may explain as a break in title`;
 }
 
 export function totalAbstractsFromSegments(segments) {
@@ -822,7 +826,7 @@ async function synthesizeWithBinarySplit({
     abstracts: mergeAbstracts,
     tract,
     contextNotes,
-    preamble: `Merge these partial chain-of-title syntheses into ${recombineGoal}. Preserve all caveats, gaps, curative requirements, and fractional calculations.`,
+    preamble: `Merge these partial chain-of-title syntheses into ${recombineGoal}. Preserve all caveats, gaps, curative requirements, and fractional calculations.${options?.missingFilenames?.length ? ` ${missingDocumentsNote(options.missingFilenames)}.` : ''}`,
     systemPrompt,
     config,
     options,

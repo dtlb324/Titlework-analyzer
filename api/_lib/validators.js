@@ -286,6 +286,15 @@ export function validatePatchJobInput(input, existingJob) {
     }
   }
 
+  // Only ever raised: a continuation learns of documents that failed in the earlier job after it was created.
+  if (input.totalDocuments !== undefined) {
+    const total = toInteger(input.totalDocuments);
+    if (!Number.isInteger(total) || total < existingJob.totalDocuments || total > MAX_TOTAL_DOCUMENTS) {
+      return { valid: false, statusCode: 400, reason: `totalDocuments can only be raised, up to ${MAX_TOTAL_DOCUMENTS}.` };
+    }
+    patch.totalDocuments = total;
+  }
+
   const completedDocuments = patch.completedDocuments ?? existingJob.completedDocuments;
   const failedDocuments = patch.failedDocuments ?? existingJob.failedDocuments;
   const writesCounts = patch.completedDocuments !== undefined || patch.failedDocuments !== undefined;
@@ -296,7 +305,7 @@ export function validatePatchJobInput(input, existingJob) {
   if (input.subjectTract !== undefined || input.tractDescription !== undefined) {
     patch.subjectTract = truncateText(input.subjectTract ?? input.tractDescription, 500);
   }
-  if (input.name !== undefined) patch.name = truncateText(input.name, 200);
+  if (input.name !== undefined) patch.name = truncateText(input.name, 500);
   if (input.currentPhase !== undefined) patch.currentPhase = truncateText(input.currentPhase, 200) || existingJob.currentPhase;
   if (input.errorMessage !== undefined) patch.errorMessage = truncateText(input.errorMessage, 1000);
   return { valid: true, patch };

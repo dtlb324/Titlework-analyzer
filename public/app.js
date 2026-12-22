@@ -2870,8 +2870,10 @@ function rdIsLeftOut(doc) {
 }
 
 function rdLeftOutCount(result) {
-  const docs = Array.isArray(result?.failedDocuments) ? result.failedDocuments.filter(rdIsLeftOut) : [];
-  return new Set(docs.map(d => d.documentId || d.filename)).size;
+  const docs = Array.isArray(result?.failedDocuments) ? result.failedDocuments : [];
+  const key = d => d.documentId || d.filename;
+  const unread = new Set(docs.filter(d => !rdIsLeftOut(d)).map(key));
+  return new Set(docs.filter(d => rdIsLeftOut(d) && !unread.has(key(d))).map(key)).size;
 }
 
 function rdDocumentsAnalyzedLine(job, result = null) {
@@ -4517,7 +4519,17 @@ function priorUnreadCount(sourceJobId) {
   if (rereadJobFailures.has(sourceJobId)) return rereadJobFailures.get(sourceJobId);
   const context = lastOpinionExportContext();
   const failed = failedDocumentList(context?.result?.failedDocuments).filter(d => !rdIsLeftOut(d));
-  return Math.max(new Set(failed.map((d, i) => d.documentId || d.filename || i)).size, failedDocumentCount(context?.job?.failedDocuments));
+  return failed.length
+    ? new Set(failed.map((d, i) => d.documentId || d.filename || i)).size
+    : failedDocumentCount(context?.job?.failedDocuments);
+}
+
+// Documents that failed only in part already have an abstract, so they are already in the prior document count.
+function priorPartlyReadCount(sourceJobId, priorAbstracts) {
+  if (rereadJobFailures.has(sourceJobId)) return 0;
+  const read = new Set(priorAbstracts.map(a => a.documentId).filter(Boolean));
+  const failed = failedDocumentList(lastOpinionExportContext()?.result?.failedDocuments).filter(d => !rdIsLeftOut(d) && read.has(d.documentId));
+  return new Set(failed.map(d => d.documentId)).size;
 }
 
 async function resolvePriorAbstractsForContinuation() {
@@ -5368,8 +5380,34 @@ function shouldEscalateAbstractText(text, options = {}) {
   return /CONFIDENCE:\s*(low|limited|poor|unclear|uncertain)/i.test(value);
 }
 
-function countKeyFieldLabels(text) {
-  return (String(text || '').match(/^\W*(?:GRANTOR|GRANTEE|DATE EXECUTED|RECORDING REF|LEGAL DESC)\W*:/gim) || []).length;
+const KEY_FIELD_LABELS = ['GRANTOR', 'GRANTEE', 'DATE EXECUTED', 'RECORDING REF', 'LEGAL DESC'];
+const UNANSWERED_VALUE = /\b(?:illegible|unreadable|not (?:visible|legible|stated|shown|given)|verify manually|unclear|unknown|unable to|cannot|could not)\b/i;
+
+function answeredKeyFields(text) {
+  return KEY_FIELD_LABELS.filter(label => {
+    const value = String(text || '').match(new RegExp(`^\\W*${label}\\W*?:[ \\t*]*(.*)$`, 'im'))?.[1]?.trim();
+    return Boolean(value) && !UNANSWERED_VALUE.test(value);
+  });
+}
+
+function documentSections(text) {
+  const parts = String(text || '').split(/^(?=[ \t]*(?:#{1,6}[ \t]*)?(?:\*\*|__)?DOCUMENT\s*#\d+)/im);
+  return new Map(parts.map(part => [Number(part.match(/^\W*DOCUMENT\s*#(\d+)/i)?.[1]), part.trim()]).filter(([num]) => num));
+}
+
+// Uses the second read for each document unless it lost a key field the first read had answered.
+function mergeReread(initial, reread, isCsv) {
+  const pick = (first, second) => {
+    if (!String(second || '').trim()) return first;
+    if (isCsv) return UNANSWERED_VALUE.test(second.slice(0, 300)) && !answeredKeyFields(second).length ? first : second;
+    const answered = answeredKeyFields(second);
+    return answeredKeyFields(first).every(label => answered.includes(label)) ? second : first;
+  };
+  const before = documentSections(initial);
+  if (before.size < 2) return pick(initial, reread);
+  const after = documentSections(reread);
+  const numbers = [...new Set([...before.keys(), ...after.keys()])].sort((a, b) => a - b);
+  return numbers.map(num => pick(before.get(num) || '', after.get(num) || '')).join('\n\n');
 }
 
 async function callAbstractionWithEscalation(messages, options) {
@@ -5393,9 +5431,7 @@ async function callAbstractionWithEscalation(messages, options) {
       phase: `${requestOptions.phase || 'abstraction'}-escalation`,
       label: `${requestOptions.label || 'Abstraction'} escalation`,
     });
-    if (countKeyFieldLabels(reread) >= countKeyFieldLabels(initial)) return reread;
-    console.warn('Abstraction escalation left out required fields; keeping initial abstract.');
-    return initial;
+    return mergeReread(initial, reread, isCsv);
   } catch (err) {
     console.warn('Abstraction escalation failed; keeping initial abstract.', err);
     return initial;
@@ -7020,7 +7056,8 @@ async function analyzeAdditional(additionalOptions = {}) {
   let totalAfter = priorCount + newFiles.length;
   const hasRenderedPages = newFiles.some(f => Array.isArray(f.renderedPages) && f.renderedPages.length);
   const skipDurableUpload = Boolean(additionalOptions.skipDurableUpload || hasRenderedPages || useTabAbstracts);
-  if (skipDurableUpload) totalAfter += priorUnread;
+  const priorMissing = Math.max(0, priorUnread - priorPartlyReadCount(sourceJobId, priorAbstracts));
+  if (skipDurableUpload) totalAfter += priorMissing;
 
   const showAllProgress = newFiles.length <= 50;
   const items = showAllProgress
@@ -7072,6 +7109,10 @@ async function analyzeAdditional(additionalOptions = {}) {
     } catch (importErr) {
       showError(`Could not import prior job abstracts (${importErr.message}); combining in-browser for synthesis.`);
     }
+  }
+  if (!skipDurableUpload && !importedContinuation && priorMissing) {
+    totalAfter += priorMissing;
+    await safePatchAnalysisJob(job.id, { totalDocuments: totalAfter });
   }
   const uploadRegistration = skipDurableUpload
     ? { durable: false }

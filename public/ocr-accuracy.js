@@ -844,8 +844,14 @@ const NO_CONTENT_REPLY = /^\W*no abstractable content\b/i;
 const CHECK_LABEL = 'AUTOMATIC CHECK';
 const CHECK_LINE = new RegExp(`^${CHECK_LABEL}: (.+)$`, 'gm');
 
-function missingRequiredFields(fields) {
-  return REQUIRED_IDENTITY_FIELDS.filter(field => !String(fields[field] || '').trim());
+const UNREADABLE_REPLY = /\b(?:unable to|cannot|can't|could not|couldn't)\s+(?:be\s+)?(?:read|determine|make out|identif|view|see|access|open)/i;
+
+function unansweredFields(text) {
+  const fields = parseAbstractFields(text);
+  const unanswered = validateAbstractQuality(text).reasons
+    .map(reason => /^(?:missing|abstained)_required_field:(.+)$/.exec(reason)?.[1])
+    .filter(Boolean);
+  return REQUIRED_IDENTITY_FIELDS.filter(field => unanswered.includes(field) || UNREADABLE_REPLY.test(fields[field] || ''));
 }
 
 function readsAgree(field, first, second) {
@@ -888,11 +894,17 @@ export function reviewAbstractReread({
   const reread = parseAbstractFields(rereadText);
   const hasFields = fields => REQUIRED_IDENTITY_FIELDS.some(field => field in fields);
   const isAbstract = fields => 'DOC TYPE' in fields || hasFields(fields);
-  const missingAtFirst = missingRequiredFields(initial);
-  const usedReread = Boolean(String(rereadText || '').trim())
-    && !REFUSED_STOP_REASON.test(String(stopReason || ''))
-    && (isAbstract(reread) || (!isAbstract(initial) && (isCsv || NO_CONTENT_REPLY.test(rereadText))))
-    && missingRequiredFields(reread).every(field => missingAtFirst.includes(field));
+  const received = Boolean(String(rereadText || '').trim());
+  const refused = !received || REFUSED_STOP_REASON.test(String(stopReason || ''));
+  // The second read may leave a field unanswered only where the first did too, or where the first answer was doubted.
+  const excused = new Set([...unansweredFields(initialText), ...initialReasons.flatMap(reason => describeCheckReason(reason)?.[0] || [])]);
+  const unanswered = refused || isCsv ? [] : unansweredFields(rereadText);
+  const lost = unanswered.filter(field => !excused.has(field));
+  const answersNothing = unanswered.length === REQUIRED_IDENTITY_FIELDS.length;
+  const readable = isCsv
+    ? isAbstract(reread) || !UNREADABLE_REPLY.test(String(rereadText || '').slice(0, 300))
+    : isAbstract(reread) || (!isAbstract(initial) && NO_CONTENT_REPLY.test(rereadText));
+  const usedReread = !refused && readable && !lost.length;
   const text = String((usedReread ? rereadText : initialText) || '');
   if (isCsv || !hasFields(usedReread ? reread : initial)) return { text, usedReread, note: null };
 
@@ -901,8 +913,11 @@ export function reviewAbstractReread({
     .map(describeCheckReason)
     .filter(item => item && !(usedReread && item[0].every(field => readsAgree(field, initial, reread))))
     .map(item => item[1]);
+  if (isAbstract(reread) && !answersNothing) open.push(...lost.map(field => `${field} (the second read could not make it out)`));
   if (!open.length) return { text, usedReread, note: null };
-  const why = usedReread ? 'A second read did not settle this.' : 'A second read was not available.';
+  const why = usedReread
+    ? 'A second read did not settle this.'
+    : received ? 'A second read could not be used.' : 'A second read was not available.';
   const note = `Unconfirmed: ${[...new Set(open)].join('; ')}. ${why} Compare with the original document.`;
   return { text: `${text.trimEnd()}\n${CHECK_LABEL}: ${note}`, usedReread, note };
 }

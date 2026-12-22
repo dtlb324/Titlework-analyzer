@@ -392,6 +392,8 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
           COUNT(*) FILTER (WHERE upload_status = 'uploaded' AND abstraction_status <> 'split_superseded')::integer AS total,
           COUNT(*) FILTER (WHERE upload_status = 'uploaded' AND abstraction_status = 'completed')::integer AS completed,
           COUNT(*) FILTER (WHERE upload_status = 'uploaded' AND abstraction_status = 'failed')::integer AS failed,
+          COUNT(*) FILTER (WHERE upload_status = 'uploaded' AND abstraction_status = 'failed'
+            AND abstraction_error_type = ${CARRIED_FAILURE})::integer AS carried,
           COUNT(*) FILTER (WHERE upload_status = 'uploaded' AND abstraction_status = 'retry_wait')::integer AS retry_wait,
           COUNT(*) FILTER (WHERE upload_status = 'uploaded' AND abstraction_status = 'processing')::integer AS processing,
           COUNT(*) FILTER (WHERE upload_status = 'uploaded' AND abstraction_status = 'pending')::integer AS pending,
@@ -447,7 +449,8 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
           WHEN status IN ('synthesizing', 'failed', 'partial_failed')
             AND counts.processing + counts.pending + counts.retry_wait = 0
             THEN completed_at
-          WHEN counts.total > 0 AND counts.completed + counts.failed = counts.total AND counts.failed > 0
+          WHEN counts.total > 0 AND counts.completed + counts.failed = counts.total
+            AND (counts.failed > counts.carried OR counts.completed = 0)
             THEN COALESCE(completed_at, now())
           -- Every other branch leaves the job running (abstracting or synthesizing), so a finish time from an
           -- earlier failure must not survive a retry and become the final completion time.
@@ -458,7 +461,8 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
           WHEN status IN ('synthesizing', 'failed', 'partial_failed')
             AND counts.processing + counts.pending + counts.retry_wait = 0
             THEN status
-          WHEN counts.total > 0 AND counts.completed + counts.failed = counts.total AND counts.completed > 0 AND counts.failed > 0 THEN 'partial_failed'
+          -- Failures carried from an earlier job cannot be retried here, so they do not hold up synthesis; its result reports them.
+          WHEN counts.total > 0 AND counts.completed + counts.failed = counts.total AND counts.completed > 0 AND counts.failed > counts.carried THEN 'partial_failed'
           WHEN counts.total > 0 AND counts.completed + counts.failed = counts.total AND counts.completed > 0 THEN 'synthesizing'
           WHEN counts.total > 0 AND counts.completed + counts.failed = counts.total AND counts.completed = 0 THEN 'failed'
           ELSE 'abstracting'
@@ -482,16 +486,17 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
     return rowToJob(rows[0]);
   }
 
-  // A carried failure is resolved once the same file (by checksum) has been uploaded to this job.
+  // Uploading the same file again (by checksum) replaces everything carried over for it, including pages that were read.
   async function dropReuploadedFailures(jobId) {
     const rows = await sql`
       WITH dropped AS (
-        DELETE FROM document_chunks c
-        USING job_documents d
-        WHERE c.job_id = ${jobId}
-          AND d.id = c.document_id
-          AND c.abstraction_error_type = ${CARRIED_FAILURE}
+        DELETE FROM job_documents d
+        WHERE d.job_id = ${jobId}
           AND EXISTS (SELECT 1 FROM analysis_jobs WHERE id = ${jobId} AND status IN ('created', 'uploading'))
+          AND EXISTS (
+            SELECT 1 FROM document_chunks c
+            WHERE c.document_id = d.id AND c.abstraction_error_type = ${CARRIED_FAILURE}
+          )
           AND EXISTS (
             SELECT 1
             FROM job_documents again
@@ -499,18 +504,12 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
             WHERE again.job_id = ${jobId}
               AND again.id <> d.id
               AND again.checksum_sha256 = d.checksum_sha256
+              AND uploaded.abstraction_error_type IS DISTINCT FROM ${CARRIED_FAILURE}
           )
-        RETURNING c.id, c.document_id
+        RETURNING d.id
       )
       UPDATE analysis_jobs
-      SET total_documents = total_documents - (
-        SELECT COUNT(DISTINCT dropped.document_id)::integer
-        FROM dropped
-        WHERE NOT EXISTS (
-          SELECT 1 FROM document_chunks kept
-          WHERE kept.document_id = dropped.document_id AND kept.id NOT IN (SELECT id FROM dropped)
-        )
-      )
+      SET total_documents = GREATEST(0, total_documents - (SELECT COUNT(*)::integer FROM dropped))
       WHERE id = ${jobId} AND EXISTS (SELECT 1 FROM dropped)
       RETURNING id
     `;
@@ -642,6 +641,7 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
             job_name = ${patch.name === undefined ? base.name ?? null : patch.name},
             subject_tract = ${patch.subjectTract === undefined ? base.subjectTract : patch.subjectTract},
             status = ${nextStatus},
+            total_documents = GREATEST(total_documents, ${patch.totalDocuments ?? 0}::integer),
             completed_documents = ${patch.completedDocuments ?? base.completedDocuments},
             failed_documents = ${patch.failedDocuments ?? base.failedDocuments},
             current_phase = ${patch.currentPhase ?? base.currentPhase},
