@@ -88,6 +88,11 @@ test('UI copy reflects 400-file limit', () => {
   assert(indexHtml.includes('up to 400 files'), 'Upload hint should mention 400 files');
 });
 
+test('home tract field is a textarea so pasted line breaks stay', () => {
+  assert(/<textarea[^>]*id="tractDescription"/.test(indexHtml), 'Subject tract must be a textarea so pasted line breaks stay');
+  assert(!/<input[^>]*id="tractDescription"/.test(indexHtml), 'Subject tract must not be a single-line input');
+});
+
 test('UI accepted file copy matches backend-supported image types', () => {
   assert(!indexHtml.includes('TIFF'), 'Upload hint should not advertise TIFF when backend rejects image/tiff');
   assert(indexHtml.includes('accept=".pdf,.csv,.jpg,.jpeg,.png,.gif,.webp"'), 'File input accept list should match supported image types');
