@@ -180,6 +180,16 @@ export function hasRawPayloadFields(value) {
   return false;
 }
 
+export const MAX_SUBJECT_TRACT_CHARS = 20_000;
+export const MAX_CONTEXT_NOTES_CHARS = 10_000;
+
+function tooLongReason(value, maxLength, label) {
+  const length = typeof value === 'string' ? value.trim().length : 0;
+  return length > maxLength
+    ? `${label} is ${length} characters. The limit is ${maxLength}. Shorten it and try again.`
+    : null;
+}
+
 function truncateText(value, maxLength) {
   if (typeof value !== 'string') return null;
   const trimmed = value.trim();
@@ -241,11 +251,15 @@ export function validateCreateJobInput(input) {
   if (!Number.isInteger(totalDocuments) || totalDocuments < 0 || totalDocuments > MAX_TOTAL_DOCUMENTS) {
     return { valid: false, reason: `totalDocuments must be an integer from 0 to ${MAX_TOTAL_DOCUMENTS}.` };
   }
+  const subjectTract = input.subjectTract ?? input.tractDescription;
+  const tooLong = tooLongReason(subjectTract, MAX_SUBJECT_TRACT_CHARS, 'Subject tract')
+    || tooLongReason(input.contextNotes, MAX_CONTEXT_NOTES_CHARS, 'Additional context');
+  if (tooLong) return { valid: false, reason: tooLong };
   return {
     valid: true,
     value: {
-      subjectTract: truncateText(input.subjectTract ?? input.tractDescription, 500),
-      contextNotes: truncateText(input.contextNotes, 2000),
+      subjectTract: truncateText(subjectTract, MAX_SUBJECT_TRACT_CHARS),
+      contextNotes: truncateText(input.contextNotes, MAX_CONTEXT_NOTES_CHARS),
       totalDocuments,
     },
   };

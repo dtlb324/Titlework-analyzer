@@ -76,6 +76,18 @@ const goodDocs = count => Array.from({ length: count }, (_, i) => ({ name: `deed
 
 // --- tests ---
 
+test('a long legal description is stored whole or refused, never cut', () => {
+  const tract = `${'THENCE North 100 varas to a stake; '.repeat(40)}SAVE AND EXCEPT the NE/4`;
+  const accepted = validateCreateJobInput({ subjectTract: tract, contextNotes: 'n'.repeat(5000), totalDocuments: 1 });
+  assert.equal(accepted.valid, true);
+  assert.equal(accepted.value.subjectTract, tract);
+  assert.equal(accepted.value.contextNotes.length, 5000);
+  const longTract = validateCreateJobInput({ subjectTract: 'x'.repeat(20_001), totalDocuments: 1 });
+  assert.equal(longTract.valid, false);
+  assert.match(longTract.reason, /Subject tract is 20001 characters\. The limit is 20000\./);
+  assert.equal(validateCreateJobInput({ contextNotes: 'x'.repeat(10_001), totalDocuments: 1 }).valid, false);
+});
+
 // --- run ---
 for (const { name, fn } of tests) {
   try {
