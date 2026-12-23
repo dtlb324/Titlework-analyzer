@@ -129,6 +129,19 @@ test('both reading prompts ask for the full legal description', async () => {
   }
 });
 
+test('a long tract is shortened in the title but shown in full below it', () => {
+  const app = loadIndex({ fetchImpl: offline });
+  const tract = `${'THENCE North 100 varas; '.repeat(50)}SAVE AND EXCEPT the NE/4`;
+  app.ctx.renderJobHeader({ id: 'job_n', status: 'complete', subjectTract: tract });
+  const html = app.getEl('jobHeader').innerHTML;
+  const title = html.match(/id="jobTitleText"[^>]*>([^<]*)</)[1];
+  assert.equal(title.length, 160);
+  assert.ok(title.endsWith('…'));
+  assert.ok(html.includes(`Subject tract: ${tract}`));
+  app.ctx.rememberRecentJob({ id: 'job_n', status: 'complete', subjectTract: tract });
+  assert.equal(app.run('loadRecentJobs()[0].tractDescription'), title);
+});
+
 // --- run ---
 for (const { name, fn } of tests) {
   try {

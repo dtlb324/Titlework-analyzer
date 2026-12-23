@@ -1262,6 +1262,13 @@ function formatRelative(iso) {
   return `${Math.round(diffSec / 86400)}d ago`;
 }
 
+const JOB_TITLE_MAX_CHARS = 160;
+
+function jobDisplayName(job) {
+  const name = job.jobName || job.subjectTract || job.tractDescription || '';
+  return name.length > JOB_TITLE_MAX_CHARS ? `${name.slice(0, JOB_TITLE_MAX_CHARS - 1)}…` : name;
+}
+
 function renderJobHeader(job) {
   const el = document.getElementById('jobHeader');
   if (!el || !job) return;
@@ -1270,7 +1277,7 @@ function renderJobHeader(job) {
   if (jobNameEditor.jobId) jobNameEditor = { jobId: null };
   const info = statusInfo(job.status);
   const tractText = job.subjectTract || job.tractDescription || '';
-  const title = job.jobName || tractText || `Job ${shortJobId(job.id)}`;
+  const title = jobDisplayName(job) || `Job ${shortJobId(job.id)}`;
   const hasDownloadableResult = job.status === 'complete' || job.status === 'partial_failed';
   const pdf = hasDownloadableResult ? jobPdfAvailability(job) : { ok: false, why: '' };
   el.innerHTML = `
@@ -1285,7 +1292,7 @@ function renderJobHeader(job) {
             Job <code>${esc(shortJobId(job.id))}</code> · created ${esc(formatRelative(job.createdAt))} ·
             updated ${esc(formatRelative(job.updatedAt))}
           </div>
-          ${job.jobName && tractText ? `<div style="color:#64748b;font-size:.85rem;margin-top:.3rem">Subject tract: ${esc(tractText)}</div>` : ''}
+          ${tractText && tractText !== title ? `<div style="color:#64748b;font-size:.85rem;margin-top:.3rem">Subject tract: ${esc(tractText)}</div>` : ''}
         </div>
         <span class="status-badge ${info.badge}">${esc(info.label)}</span>
       </div>
@@ -2924,7 +2931,7 @@ function renderJobResults(job, result) {
     if (bar && animate && rdMotionAllowed()) bar.classList.add('rd-animate');
     const barDownload = document.getElementById('jobBarDownloadBtn');
     if (barDownload) {
-      const title = job.jobName || job.subjectTract || job.tractDescription || `Job ${shortJobId(job.id)}`;
+      const title = jobDisplayName(job) || `Job ${shortJobId(job.id)}`;
       barDownload.onclick = () => downloadPDF({ rootElement: document.getElementById('jobResults'), tractOverride: title });
     }
     renderJobFollowupHistory(job.id, opinionText);
@@ -3299,7 +3306,7 @@ function rememberRecentJob(job) {
   const list = loadRecentJobs().filter(entry => entry.id !== job.id);
   list.unshift({
     id: job.id,
-    tractDescription: job.jobName || job.subjectTract || job.tractDescription || '',
+    tractDescription: jobDisplayName(job),
     status: job.status || '',
     documentCount: job.totalDocuments || 0,
     lastViewedAt: Date.now(),
@@ -3826,7 +3833,7 @@ function renderResumeNotice(kind, job) {
   if (!kind || !job?.id) { el.innerHTML = ''; return; }
   const href = `#/job/${encodeURIComponent(job.id)}`;
   const total = Number(job.totalDocuments) || 0;
-  const details = [statusInfo(job.status).label, total ? `${total} document${total === 1 ? '' : 's'}` : '', job.jobName || job.subjectTract || '']
+  const details = [statusInfo(job.status).label, total ? `${total} document${total === 1 ? '' : 's'}` : '', jobDisplayName(job)]
     .filter(Boolean).map(esc).join(' · ');
   const dismiss = `<button type="button" class="btn-secondary" data-action="dismiss-resume-notice">Dismiss</button>`;
   if (kind === 'finished') {
