@@ -120,6 +120,15 @@ test('the page saves a new name as jobName and still shows the tract', async () 
   assert.ok(html.includes('Subject tract: SE/4 Section 14'));
 });
 
+test('both reading prompts ask for the full legal description', async () => {
+  const { ABSTRACTION_PROMPT } = await import('../api/_lib/abstraction.js');
+  const browserPrompt = loadIndex({ fetchImpl: offline }).run('ABSTRACT_PROMPT');
+  for (const prompt of [ABSTRACTION_PROMPT, browserPrompt]) {
+    assert.ok(!prompt.includes('abbreviated if long'));
+    assert.match(prompt, /LEGAL DESC: \[full description quoted word for word/);
+  }
+});
+
 // --- run ---
 for (const { name, fn } of tests) {
   try {
