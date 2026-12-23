@@ -88,6 +88,7 @@ function rowToJob(row) {
     id: row.id,
     status: row.status,
     subjectTract: row.subject_tract,
+    jobName: row.job_name || null,
     contextNotes: row.context_notes,
     totalDocuments: row.total_documents,
     totalChunks: row.total_chunks ?? 0,
@@ -569,7 +570,7 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
         ? await sql`SELECT * FROM analysis_jobs WHERE id = ${id} LIMIT 1`
         : await sql`
           SELECT
-            id, status, subject_tract, context_notes,
+            id, status, subject_tract, job_name, context_notes,
             total_documents, total_chunks, completed_documents, failed_documents,
             completed_chunks, failed_chunks,
             abstract_chunk_total, abstract_chunk_completed, abstract_chunk_failed,
@@ -602,7 +603,7 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
         const rows = await sql`
           UPDATE analysis_jobs
           SET
-            subject_tract = ${patch.subjectTract === undefined ? base.subjectTract : patch.subjectTract},
+            job_name = ${patch.jobName === undefined ? base.jobName : patch.jobName},
             status = ${nextStatus},
             completed_documents = ${patch.completedDocuments ?? base.completedDocuments},
             failed_documents = ${patch.failedDocuments ?? base.failedDocuments},

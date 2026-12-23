@@ -88,6 +88,24 @@ test('a long legal description is stored whole or refused, never cut', () => {
   assert.equal(validateCreateJobInput({ contextNotes: 'x'.repeat(10_001), totalDocuments: 1 }).valid, false);
 });
 
+test('renaming a job never changes the tract the model reads', async () => {
+  const { id } = await seedJob(goodDocs(1), { tract: 'SE/4 Section 14' });
+  const job = await store.getJob(id);
+  const patch = validatePatchJobInput({ jobName: 'Smith Ranch' }, job);
+  assert.equal(patch.valid, true);
+  await store.updateJob(id, patch.patch);
+  let prompt = '';
+  await processSynthesisJob(id, { store, modelClient: async request => { prompt = JSON.stringify(request.messages); return reply(opinionCiting(1)); } });
+  const renamed = await store.getJob(id, { includePreview: false });
+  assert.equal(renamed.jobName, 'Smith Ranch');
+  assert.equal(renamed.subjectTract, 'SE/4 Section 14');
+  assert.ok(prompt.includes('SE/4 Section 14'));
+  assert.ok(!prompt.includes('Smith Ranch'));
+  const refused = validatePatchJobInput({ subjectTract: 'Smith Ranch' }, job);
+  assert.equal(refused.valid, false);
+  assert.equal(refused.statusCode, 400);
+});
+
 // --- run ---
 for (const { name, fn } of tests) {
   try {

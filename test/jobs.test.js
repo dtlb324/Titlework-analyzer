@@ -276,15 +276,16 @@ test('PATCH /api/jobs/:id renames the job for recent-job display', async () => {
 
   const patchRes = mockRes();
   await jobHandler(mockReq('PATCH', {
-    subjectTract: 'Smith Ranch title run',
+    jobName: 'Smith Ranch title run',
   }, {}, { id: 'job_test_1' }), patchRes);
 
   assert(patchRes.statusCode === 200, `Expected 200, got ${patchRes.statusCode}`);
-  assert(patchRes.body.job.subjectTract === 'Smith Ranch title run', 'Expected renamed subject tract');
+  assert(patchRes.body.job.jobName === 'Smith Ranch title run', 'Expected the new job name');
+  assert(patchRes.body.job.subjectTract === 'Original tract', 'Expected renaming to leave the subject tract alone');
 
   const getRes = mockRes();
   await jobHandler(mockReq('GET', null, {}, { id: 'job_test_1' }), getRes);
-  assert(getRes.body.job.subjectTract === 'Smith Ranch title run', 'Expected renamed job title to persist');
+  assert(getRes.body.job.jobName === 'Smith Ranch title run', 'Expected the job name to persist');
 });
 
 test('PATCH /api/jobs/:id rejects invalid status transitions', async () => {
