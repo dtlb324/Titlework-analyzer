@@ -11,8 +11,8 @@ Follow-up questions lets a user ask about the opinion that was just written. The
 
 ## How to get to it (user POV)
 
-- Finish **Build Chain of Title** on the home page. The sticky ask bar appears under the result (screen-reader label **Ask a follow-up**; there is no visible Follow-up Question heading).
-- Open a completed job at `#/job/<id>`. The sticky ask bar appears under the opinion.
+- Finish a home-page opinion without leaving `#/`. The sticky ask bar appears under the result (screen-reader label **Ask a follow-up**; there is no visible Follow-up Question heading). A durable **Build Chain of Title** navigates to `#/job/<id>` before that opinion exists.
+- Open a job at `#/job/<id>` whose stored result includes a final opinion, including `partial_failed`. The sticky ask bar appears under the opinion.
 
 ## Driving it with verify.mjs
 
@@ -23,7 +23,7 @@ Preconditions:
 - `followup-home`, `followup-job`, and `followup-ask` need a completed opinion. Skip them when `isolated` is true. Do not send a question against production keys.
 
 - **Hidden on a fresh home page.** Open `$BASE_URL/` and wait until `#mainApp` is visible. Run `node .cursor/skills/verify-titlework/verify.mjs browser snapshot --run-dir "$RUN_DIR" --path "$ARTIFACTS/follow-up/hidden.json"`. `followupVisible` is false and `jobFollowupVisible` is false. `#followupSection` and `#jobFollowup` stay in the page with `display: none`.
-- **Hidden proof.** Run `node .cursor/skills/verify-titlework/verify.mjs browser screenshot --run-dir "$RUN_DIR" --selector "#uploadSection" --path "$ARTIFACTS/follow-up/hidden.png"`. The shot shows the upload card and does not show Follow-up Question.
+- **Hidden proof.** Run `node .cursor/skills/verify-titlework/verify.mjs browser screenshot --run-dir "$RUN_DIR" --selector "#uploadSection" --path "$ARTIFACTS/follow-up/hidden.png"`. The shot shows the upload card. The snapshot `followupVisible` and `jobFollowupVisible` flags are the hidden-state proof; the page has no visible Follow-up Question heading.
 - **Home box after an opinion.** Skip unless an opinion is actually on the page. The input is `#followupInput`. **Ask** is `#followupAskBtn` in `#followupSection`. **+ Add Documents** opens `#addDocsSection`. **Download PDF** downloads from the result text.
 - **Job box after an opinion.** Skip unless `#jobResults` contains the opinion. The input is `#jobFollowupInput` and the button is `#jobFollowupBtn`. History is `#jobFollowupHistory`. When the bar is visible, sticky **Download PDF** is `#jobBarDownloadBtn` (CSS hides `#jobDownloadPdfBtn`).
 - **Ask.** Skip on an isolated server. Asking is a billable model call. When it is authorized on a disposable job, type into the visible input, click **Ask**, and wait until the history contains the question text and a reply. Capture that history in `$ARTIFACTS/follow-up/answer.json` and a screenshot. Do not retry a failed ask automatically.

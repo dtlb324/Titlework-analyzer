@@ -39,5 +39,5 @@ Each feature file starts with an H1 and one paragraph, then four H2 sections: `S
 - [Start an analysis](./start-analysis.md) covers the home upload form, the enabled **Build Chain of Title** button, and the isolated server's refusal to create a job.
 - [Password gate](./password-gate.md) covers the access prompt when `APP_PASSWORD` is set.
 - [Recent jobs](./recent-jobs.md) covers the empty history list and the disabled toolbar link on a fresh browser.
-- [Job view](./job-view.md) covers opening `#/job/<id>` and the error shown when the job cannot be loaded.
+- [Job view](./job-view.md) covers opening `#/job/<id>`, the error shown when the job cannot be loaded, and the live status, cancel, and download controls when a disposable job exists.
 - [Follow-up questions](./follow-up.md) covers the question box that appears only after an opinion exists.

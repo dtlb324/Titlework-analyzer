@@ -86,8 +86,18 @@ function cmdline(pid) {
   try {
     return readFileSync(`/proc/${pid}/cmdline`, 'utf8').replace(/\0/g, ' ');
   } catch {
+  }
+  try {
+    return execFileSync('ps', ['-p', String(pid), '-o', 'command='], { encoding: 'utf8' }).trim();
+  } catch {
     return '';
   }
+}
+
+function cmdlineMatches(cmd, marker) {
+  const lower = String(cmd || '').toLowerCase();
+  if (marker === 'chrome') return lower.includes('chrome') || lower.includes('chromium');
+  return lower.includes(String(marker).toLowerCase());
 }
 
 function alive(pid) {
@@ -100,13 +110,15 @@ function alive(pid) {
   }
 }
 
-function listenerPids(port) {
+function listenerPidsFromProc(port) {
   const hex = Number(port).toString(16).toUpperCase().padStart(4, '0');
   const inodes = new Set();
+  let sawProcNet = false;
   for (const file of ['/proc/net/tcp', '/proc/net/tcp6']) {
     let text = '';
     try {
       text = readFileSync(file, 'utf8');
+      sawProcNet = true;
     } catch {
       continue;
     }
@@ -117,6 +129,7 @@ function listenerPids(port) {
       if (parts[3] === '0A' && portHex === hex) inodes.add(parts[9]);
     }
   }
+  if (!sawProcNet) return null;
   if (!inodes.size) return { ok: true, pids: [] };
   const pids = [];
   for (const entry of readdirSync('/proc')) {
@@ -143,6 +156,21 @@ function listenerPids(port) {
   return { ok: true, pids: [...new Set(pids)] };
 }
 
+function listenerPidsFromLsof(port) {
+  try {
+    const out = execFileSync('lsof', ['-nP', `-iTCP:${port}`, '-sTCP:LISTEN', '-t'], { encoding: 'utf8' });
+    const pids = out.split('\n').map(line => Number(line.trim())).filter(pid => Number.isInteger(pid) && pid > 0);
+    return { ok: true, pids: [...new Set(pids)] };
+  } catch (err) {
+    if (err.status === 1) return { ok: true, pids: [] };
+    return { ok: false, error: err.message || String(err), pids: [] };
+  }
+}
+
+function listenerPids(port) {
+  return listenerPidsFromProc(port) || listenerPidsFromLsof(port);
+}
+
 function portFree(port) {
   return new Promise(resolveFree => {
     const server = net.createServer();
@@ -159,15 +187,24 @@ function packageVersion() {
 }
 
 function chromeBinary() {
-  const candidates = [process.env.CHROME_PATH, 'google-chrome', 'google-chrome-stable', 'chromium', 'chromium-browser'].filter(Boolean);
+  const candidates = [
+    process.env.CHROME_PATH,
+    'google-chrome',
+    'google-chrome-stable',
+    'chromium',
+    'chromium-browser',
+    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+    '/Applications/Chromium.app/Contents/MacOS/Chromium',
+  ].filter(Boolean);
   for (const candidate of candidates) {
+    if (candidate.includes('/') && existsSync(candidate)) return candidate;
     try {
       const found = execFileSync('bash', ['-lc', `command -v ${JSON.stringify(candidate)}`], { encoding: 'utf8' }).trim();
       if (found) return found;
     } catch {
     }
   }
-  fail('Chrome is not on PATH. Set CHROME_PATH.');
+  fail('Chrome is not on PATH and no known Chrome app path exists. Set CHROME_PATH.');
   return '';
 }
 
@@ -175,13 +212,13 @@ async function killRecorded(pid, marker) {
   if (!pid) return { pid, killed: false, reason: 'no pid' };
   if (!alive(pid)) return { pid, killed: false, reason: 'already exited' };
   const cmd = cmdline(pid);
-  if (!cmd.includes(marker)) return { pid, killed: false, reason: 'cmdline mismatch', cmd };
+  if (!cmdlineMatches(cmd, marker)) return { pid, killed: false, reason: 'cmdline mismatch', cmd };
   process.kill(pid, 'SIGTERM');
   for (let i = 0; i < 25; i += 1) {
     if (!alive(pid)) return { pid, killed: true, signal: 'SIGTERM' };
     await delay(100);
   }
-  if (alive(pid) && cmdline(pid).includes(marker)) process.kill(pid, 'SIGKILL');
+  if (alive(pid) && cmdlineMatches(cmdline(pid), marker)) process.kill(pid, 'SIGKILL');
   return { pid, killed: true, signal: 'SIGKILL' };
 }
 

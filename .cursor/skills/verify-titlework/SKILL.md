@@ -67,11 +67,11 @@ Doctor is the instance worth driving only when every line below is true:
 - `version` equals `expectedVersion` (`v` plus `package.json` `version`)
 - `baseUrl` is the URL this run launched, not `http://localhost:8080`
 
-Read `isolated` and `passwordRequired` before choosing a feature. An isolated server has no durable jobs. A server with `passwordRequired: true` shows **Access Required** until the password is entered. Doctor does not send the password. When launch used `--password`, doctor does not ping `/api/analyze`, because a wrong or missing password counts toward the five-failure lockout.
+Read `isolated` and `passwordRequired` before choosing a feature. An isolated server has no durable jobs. A server with `passwordRequired: true` shows **Access Required** until the password is entered. Doctor does not send the password. When launch used `--password`, doctor does not ping `/api/analyze`. A wrong password counts toward the five-failure lockout. A missing or empty password returns 401 and does not count.
 
 ## Drive
 
-The harness is `.cursor/skills/verify-titlework/verify.mjs`. Chrome runs headless with its own user-data directory inside the run directory. There is no Playwright suite in this repo. Stable handles are element ids and the hash routes. Visible labels are not wired with `for` attributes, so role-and-name lookups are the wrong handle here.
+The harness is `.cursor/skills/verify-titlework/verify.mjs`. Chrome runs headless with its own user-data directory inside the run directory. Discovery uses `CHROME_PATH`, then PATH names (`google-chrome`, `chromium`), then the macOS app binaries under `/Applications`. There is no Playwright suite in this repo. Stable handles are element ids and the hash routes. Visible labels are not wired with `for` attributes, so role-and-name lookups are the wrong handle here.
 
 Every browser or http command takes `--run-dir "$RUN_DIR"`. Commands print one JSON object on stdout. A missing selector, a disabled click, or a doctor problem exits non-zero and prints JSON on stderr.
 
@@ -121,7 +121,7 @@ Proof standards:
 
 ## Cleanup
 
-Kill only the server and Chrome pids recorded in the run directory, and only when `/proc/<pid>/cmdline` still contains `server.js` or `chrome`. Then delete the run directory. Proof files under `/opt/cursor/artifacts/verify-titlework/` stay.
+Kill only the server and Chrome pids recorded in the run directory, and only when that pid's command line still contains `server.js` or Chrome/Chromium. The harness reads `/proc/<pid>/cmdline` when `/proc` exists and `ps` otherwise. Then delete the run directory. Proof files under `/opt/cursor/artifacts/verify-titlework/` stay.
 
 ```bash
 node .cursor/skills/verify-titlework/verify.mjs cleanup --run-dir "$RUN_DIR"

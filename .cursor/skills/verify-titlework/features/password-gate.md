@@ -1,10 +1,10 @@
 # Password gate
 
-The password gate asks for the shared application password before showing the upload form. It appears when the server answers the home page's password probe with HTTP 401.
+The password gate asks for the shared application password before showing the upload form. It appears when the home page's password probe does not succeed. On a local launch with `APP_PASSWORD` set, that first probe is HTTP 401.
 
 ## Sub-features
 
-- `gate-show` shows **Access Required** and hides `#mainApp` (the whole app shell, not only the upload form).
+- `gate-show` shows **Access Required** and hides `#mainApp`. The page header stays visible.
 - `gate-reject` shows **Incorrect password.** and stays on the gate.
 - `gate-accept` hides the gate and shows the home form after the right password.
 
@@ -28,8 +28,8 @@ Preconditions:
 
 ## Gotchas
 
-- The home page probes `POST /api/analyze` with `{ "ping": true }` on load. A wrong or empty password counts as a failed attempt. The limit is five failures, then HTTP 429 for 60 seconds. One page load plus one wrong password uses two of the five. Do not reload the gate in a loop.
-- `doctor` on a `--password` launch does not send that probe. Extra unauthenticated probes still count if something else sends them.
+- The home page probes `POST /api/analyze` with `{ "ping": true }` on load. A missing or empty password returns 401 and does not count as a strike. A wrong password does. The limit is five wrong passwords, then HTTP 429 for 60 seconds. One page load plus one wrong password uses one of the five. An empty **Enter** click never leaves the page. Do not submit wrong passwords in a loop.
+- `doctor` on a `--password` launch does not send that probe. Extra probes with a wrong password still count if something else sends them. Empty probes do not.
 - `verify-local` is a throwaway for this harness. Do not copy a real `APP_PASSWORD` into the feature file, the proof JSON, or a commit.
 - With no `APP_PASSWORD`, and with `NODE_ENV` and `K_SERVICE` unset, the probe returns 200 and the gate never appears. The default `launch` is that case.
 - A production-mode server (`NODE_ENV=production` or `K_SERVICE` set) with no password returns 401 forever. The default launch strips those variables so the gate is not stuck.
