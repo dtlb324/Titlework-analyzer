@@ -14,7 +14,7 @@ Phase 2 assumes Phase 1 exposes a **job-centric** API backed by a small relation
 |----------|---------|
 | `POST /api/jobs` | Create job → `{ jobId, status: "draft" }` |
 | `GET /api/jobs/:jobId` | Job + document/chunk summary, progress |
-| `PATCH /api/jobs/:jobId` | Update tract description, labels |
+| `PATCH /api/jobs/:jobId` | Update progress or `jobName`. `subjectTract` cannot change after create and returns 400 |
 | `POST /api/jobs/:jobId/documents` | Register a logical document (pre-upload) |
 | `PATCH /api/jobs/:jobId/documents/:documentId` | Attach metadata after blob upload |
 | `POST /api/jobs/:jobId/documents/:documentId/chunks` | Register a processing chunk |

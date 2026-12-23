@@ -67,8 +67,8 @@ jobs:recent                    → capped list for GET /api/jobs (optional)
 
 | Field | Type | Notes |
 |-------|------|-------|
-| `tractDescription` | `string \| null` | Optional; truncate stored copy (e.g. 500 chars) |
-| `contextNotes` | `string \| null` | Optional; truncate (e.g. 2000 chars) |
+| `tractDescription` | `string \| null` | Optional; over 20,000 characters is refused, never truncated |
+| `contextNotes` | `string \| null` | Optional; over 10,000 characters is refused, never truncated |
 | `clientFingerprint` | `string \| null` | Optional hash of file manifest for idempotency (phase 2+) |
 
 **Operational counters (optional, useful for workers):**

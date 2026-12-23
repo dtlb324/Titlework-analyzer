@@ -1263,6 +1263,7 @@ function formatRelative(iso) {
 }
 
 const JOB_TITLE_MAX_CHARS = 160;
+const JOB_NAME_MAX_CHARS = 500;
 
 function jobDisplayName(job) {
   const name = job.jobName || job.subjectTract || job.tractDescription || '';
@@ -1303,7 +1304,8 @@ function renderJobHeader(job) {
     </div>`;
   const renameBtn = document.getElementById('jobRenameBtn');
   if (renameBtn) {
-    renameBtn.onclick = () => renderJobNameEditor(job, title);
+    const editable = job.jobName || tractText || title;
+    renameBtn.onclick = () => renderJobNameEditor(job, editable.length <= JOB_NAME_MAX_CHARS ? editable : '');
   }
   const downloadBtn = document.getElementById('jobDownloadPdfBtn');
   if (downloadBtn && pdf.ok) {
@@ -1343,7 +1345,7 @@ function renderJobNameEditor(job, currentTitle) {
   block.innerHTML = `
     <label class="field-label job-name-label" for="jobNameInput">Job name</label>
     <div style="display:flex;align-items:center;gap:.5rem;flex-wrap:wrap">
-      <input id="jobNameInput" type="text" value="${esc(currentTitle)}" maxlength="500" aria-describedby="jobNameError" style="font-size:1.25rem;font-weight:700;padding:.42rem .55rem;border:1px solid #cbd5e1;border-radius:8px;min-width:min(420px, 80vw)" />
+      <input id="jobNameInput" type="text" value="${esc(currentTitle)}" maxlength="${JOB_NAME_MAX_CHARS}" aria-describedby="jobNameError" style="font-size:1.25rem;font-weight:700;padding:.42rem .55rem;border:1px solid #cbd5e1;border-radius:8px;min-width:min(420px, 80vw)" />
       <button class="btn-primary" id="jobNameSaveBtn" type="button" style="padding:.35rem .75rem;font-size:.82rem">Save</button>
       <button class="btn-secondary" id="jobNameCancelBtn" type="button" style="padding:.35rem .75rem;font-size:.82rem">Cancel</button>
     </div>
@@ -6001,8 +6003,9 @@ async function rereadFlaggedPdfsAsHighDpi() {
       };
     }
     if (jobId) sessionAbstractsByJob.set(jobId, documentAbstracts.slice());
-    const tract = document.getElementById('tractDescription')?.value || '';
-    const ctx = document.getElementById('contextNotes')?.value || '';
+    // Use the job's own details, even when blank: the form may already hold another job's draft.
+    const tract = (jobId ? currentJobData.subjectTract : document.getElementById('tractDescription')?.value) || '';
+    const ctx = (jobId ? currentJobData.contextNotes : document.getElementById('contextNotes')?.value) || '';
     updateProgress(88, 'Re-synthesizing chain of title after high-DPI re-read...', null);
     const synthesis = await hierarchicalSynthesis(documentAbstracts, tract, ctx, status => {
       updateProgress(92, status, null);
@@ -6143,8 +6146,8 @@ async function rereadJobPdfsAsHighDpi(job) {
     if (isHomeRunJob(job.id)) {
       documentAbstracts = mergedAbstracts.slice();
     }
-    const tract = job.subjectTract || job.tractDescription || document.getElementById('tractDescription')?.value || '';
-    const ctx = job.contextNotes || document.getElementById('contextNotes')?.value || '';
+    const tract = job.subjectTract || job.tractDescription || '';
+    const ctx = job.contextNotes || '';
     const synthesis = await hierarchicalSynthesis(mergedAbstracts, tract, ctx, () => {});
     const totalDocs = job.totalDocuments || sourceFiles.length || mergedAbstracts.length;
     const remainingFailed = Math.max(0, totalDocs - mergedAbstracts.length);

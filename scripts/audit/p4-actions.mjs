@@ -169,7 +169,7 @@ await runProbe('p4-actions', async ({ rec, step, srv, browser }) => {
     if (req.method() !== 'PATCH') return r.fallback();
     const body = JSON.parse(req.postData() || '{}');
     store.push(body);
-    if (mode === 'ok') return json(r, 200, { job: { id: 'job_complete', status: 'complete', subjectTract: body.subjectTract, totalDocuments: 400, completedDocuments: 400 } });
+    if (mode === 'ok') return json(r, 200, { job: { id: 'job_complete', status: 'complete', subjectTract: 'NW/4 Sec. 22, Block C-9, Larkspur Rail Survey', jobName: body.jobName, totalDocuments: 400, completedDocuments: 400 } });
     if (mode === '409') return json(r, 409, { error: 'Name already used.' });
     if (mode === '500html') return r.fulfill({ status: 500, contentType: 'text/html', body: '<h1>x</h1>' });
     if (mode === 'abort') return r.abort('connectionreset');

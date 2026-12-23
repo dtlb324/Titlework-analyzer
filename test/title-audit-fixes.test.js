@@ -142,6 +142,70 @@ test('a long tract is shortened in the title but shown in full below it', () => 
   assert.equal(app.run('loadRecentJobs()[0].tractDescription'), title);
 });
 
+test('a progress update never erases a new job name, or the other way round', async () => {
+  const job = await store.createJob({ subjectTract: 'SE/4 Section 14', contextNotes: '', totalDocuments: 5 });
+  await store.updateJob(job.id, { status: 'uploading' });
+  for (let i = 1; i <= 5; i++) {
+    await Promise.all([
+      store.updateJob(job.id, { jobName: `Name ${i}` }),
+      store.updateJob(job.id, { completedDocuments: i, currentPhase: `Phase ${i}` }),
+    ]);
+    const saved = await store.getJob(job.id);
+    assert.deepEqual([saved.jobName, saved.completedDocuments, saved.currentPhase], [`Name ${i}`, i, `Phase ${i}`]);
+  }
+});
+
+test('an over-long job name is refused, not cut', () => {
+  const refused = validatePatchJobInput({ jobName: 'x'.repeat(501) }, { status: 'complete', totalDocuments: 1 });
+  assert.equal(refused.valid, false);
+  assert.match(refused.reason, /Job name is 501 characters/);
+});
+
+test('the rename box holds the whole name, never the shortened title', () => {
+  const app = loadIndex({ fetchImpl: offline });
+  const boxValue = job => {
+    app.run('jobNameEditor = { jobId: null }');
+    app.ctx.renderJobHeader({ id: 'job_n', status: 'complete', ...job });
+    app.getEl('jobRenameBtn').onclick();
+    return app.getEl('jobTitleBlock').innerHTML.match(/id="jobNameInput" type="text" value="([^"]*)"/)[1];
+  };
+  const longName = 'Smith Ranch '.repeat(20).trim();
+  assert.equal(boxValue({ jobName: longName, subjectTract: 'SE/4' }), longName);
+  assert.equal(boxValue({ subjectTract: 'SE/4 Section 14' }), 'SE/4 Section 14');
+  assert.equal(boxValue({ subjectTract: 'THENCE North; '.repeat(60) }), '', 'a tract too long to be a name is not offered as one');
+});
+
+for (const surface of ['home', 'job page']) {
+  for (const [label, stored, expected] of [
+    ['saved details', { subjectTract: 'TRACT A', contextNotes: 'NOTES A' }, ['TRACT A', 'NOTES A']],
+    ['blank details', { subjectTract: null, contextNotes: null }, ['', '']],
+  ]) {
+    test(`a high-DPI re-read uses the job's own ${label}, not the home form (${surface})`, async () => {
+      const job = { id: 'job_A', status: 'partial_failed', totalDocuments: 1, failedDocuments: 1, ...stored };
+      const app = loadIndex({ fetchImpl: async url => (
+        String(url) === '/api/jobs/job_A' ? jsonResponse(200, { job }) : jsonResponse(404, {})
+      ) });
+      const used = [];
+      app.ctx.abstractPdfAsHighDpiImages = async () => ({ abstract: 'DOC TYPE: Deed' });
+      app.ctx.hierarchicalSynthesis = async (docs, tract, ctx) => { used.push([tract, ctx]); return 'opinion'; };
+      app.getEl('tractDescription').value = 'TRACT B';
+      app.getEl('contextNotes').value = 'NOTES B';
+      const files = "[{ name: 'a.pdf', type: 'application/pdf', sourceFile: {} }]";
+      if (surface === 'home') {
+        app.run(`documentAbstracts = [{ filename: 'a.pdf', abstract: 'GRANTOR: ILLEGIBLE - VERIFY MANUALLY' }];
+          lastCompletedSourceFiles = ${files};
+          conversationHistory = [{ role: 'user', content: 'x' }, { role: 'assistant', kind: 'title-opinion', content: 'o',
+            exportContext: { job: { id: 'job_A', status: 'partial_failed', failedDocuments: 1 }, result: {} } }];`);
+        await app.run('rereadFlaggedPdfsAsHighDpi()');
+      } else {
+        app.run(`sessionSourceFilesByJob.set('job_A', ${files})`);
+        await app.ctx.rereadJobPdfsAsHighDpi(job);
+      }
+      assert.deepEqual(used, [expected]);
+    });
+  }
+}
+
 // --- run ---
 for (const { name, fn } of tests) {
   try {

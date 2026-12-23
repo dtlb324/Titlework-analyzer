@@ -182,6 +182,7 @@ export function hasRawPayloadFields(value) {
 
 export const MAX_SUBJECT_TRACT_CHARS = 20_000;
 export const MAX_CONTEXT_NOTES_CHARS = 10_000;
+export const MAX_JOB_NAME_CHARS = 500;
 
 function tooLongReason(value, maxLength, label) {
   const length = typeof value === 'string' ? value.trim().length : 0;
@@ -310,7 +311,11 @@ export function validatePatchJobInput(input, existingJob) {
   if (input.subjectTract !== undefined || input.tractDescription !== undefined) {
     return { valid: false, statusCode: 400, reason: 'The subject tract cannot change after a job starts. Send jobName to rename the job.' };
   }
-  if (input.jobName !== undefined) patch.jobName = truncateText(input.jobName, 500);
+  if (input.jobName !== undefined) {
+    const tooLong = tooLongReason(input.jobName, MAX_JOB_NAME_CHARS, 'Job name');
+    if (tooLong) return { valid: false, statusCode: 400, reason: tooLong };
+    patch.jobName = truncateText(input.jobName, MAX_JOB_NAME_CHARS);
+  }
   if (input.currentPhase !== undefined) patch.currentPhase = truncateText(input.currentPhase, 200) || existingJob.currentPhase;
   if (input.errorMessage !== undefined) patch.errorMessage = truncateText(input.errorMessage, 1000);
   return { valid: true, patch };

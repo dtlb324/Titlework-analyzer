@@ -600,15 +600,16 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
           ? (base.completedAt || new Date().toISOString())
           : null;
         const startedAt = base.startedAt || (nextStatus !== 'created' ? new Date().toISOString() : null);
+        // Write only the fields in the patch: another request may have changed the rest since the read.
         const rows = await sql`
           UPDATE analysis_jobs
           SET
-            job_name = ${patch.jobName === undefined ? base.jobName : patch.jobName},
+            job_name = CASE WHEN ${patch.jobName !== undefined}::boolean THEN ${patch.jobName ?? null}::text ELSE job_name END,
             status = ${nextStatus},
-            completed_documents = ${patch.completedDocuments ?? base.completedDocuments},
-            failed_documents = ${patch.failedDocuments ?? base.failedDocuments},
-            current_phase = ${patch.currentPhase ?? base.currentPhase},
-            error_message = ${patch.errorMessage === undefined ? base.errorMessage : patch.errorMessage},
+            completed_documents = COALESCE(${patch.completedDocuments ?? null}::integer, completed_documents),
+            failed_documents = COALESCE(${patch.failedDocuments ?? null}::integer, failed_documents),
+            current_phase = COALESCE(${patch.currentPhase ?? null}::text, current_phase),
+            error_message = CASE WHEN ${patch.errorMessage !== undefined}::boolean THEN ${patch.errorMessage ?? null}::text ELSE error_message END,
             started_at = ${startedAt},
             completed_at = ${completedAt},
             updated_at = now()
