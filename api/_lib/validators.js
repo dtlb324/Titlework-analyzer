@@ -314,9 +314,10 @@ export function validatePatchJobInput(input, existingJob) {
   if (input.jobName !== undefined) {
     const tooLong = tooLongReason(input.jobName, MAX_JOB_NAME_CHARS, 'Job name');
     if (tooLong) return { valid: false, statusCode: 400, reason: tooLong };
-    patch.jobName = truncateText(input.jobName, MAX_JOB_NAME_CHARS);
+    patch.jobName = truncateText(input.jobName, MAX_JOB_NAME_CHARS)?.replace(/[\r\n]+/g, ' ') ?? null;
   }
-  if (input.currentPhase !== undefined) patch.currentPhase = truncateText(input.currentPhase, 200) || existingJob.currentPhase;
+  const currentPhase = truncateText(input.currentPhase, 200);
+  if (currentPhase) patch.currentPhase = currentPhase;
   if (input.errorMessage !== undefined) patch.errorMessage = truncateText(input.errorMessage, 1000);
   return { valid: true, patch };
 }

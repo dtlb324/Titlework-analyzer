@@ -206,6 +206,34 @@ for (const surface of ['home', 'job page']) {
   }
 }
 
+test('simultaneous count updates cannot total more documents than the job has', async () => {
+  const job = await store.createJob({ subjectTract: 'SE/4 Section 14', contextNotes: '', totalDocuments: 5 });
+  const results = await Promise.allSettled([
+    store.updateJob(job.id, { completedDocuments: 5 }),
+    store.updateJob(job.id, { failedDocuments: 5 }),
+  ]);
+  const refused = results.filter(result => result.status === 'rejected');
+  assert.equal(refused.length, 1);
+  assert.equal(refused[0].reason.statusCode, 409);
+  assert.match(refused[0].reason.message, /cannot exceed totalDocuments/);
+  const saved = await store.getJob(job.id);
+  assert.equal(saved.completedDocuments + saved.failedDocuments, 5);
+
+  const second = await store.createJob({ subjectTract: 'SE/4 Section 14', contextNotes: '', totalDocuments: 5 });
+  await Promise.all([
+    store.updateJob(second.id, { completedDocuments: 3 }),
+    store.updateJob(second.id, { failedDocuments: 2 }),
+  ]);
+  const both = await store.getJob(second.id);
+  assert.deepEqual([both.completedDocuments, both.failedDocuments], [3, 2], 'updates that fit are both kept');
+});
+
+test('job names are one line, and a blank phase is not sent on as an old one', () => {
+  const existing = { status: 'abstracting', totalDocuments: 1, currentPhase: 'Old phase' };
+  assert.equal(validatePatchJobInput({ jobName: 'North\r\nRanch' }, existing).patch.jobName, 'North Ranch');
+  assert.equal('currentPhase' in validatePatchJobInput({ currentPhase: ' ' }, existing).patch, false);
+});
+
 // --- run ---
 for (const { name, fn } of tests) {
   try {

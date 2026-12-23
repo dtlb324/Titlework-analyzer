@@ -311,7 +311,7 @@ test('C01 a Build 401 routes to the shared handler and keeps the staged files', 
 test('R03 rename: polling keeps the editor; Escape, Cancel and a successful Save close it and return focus', async () => {
   let fail = false;
   const app = loadIndex({ fetchImpl: async (url, options = {}) => {
-    if (options.method === 'PATCH') return fail ? jsonResponse(500, { error: 'db down' }) : jsonResponse(200, { job: { id: 'job_n', status: 'complete', subjectTract: JSON.parse(options.body).subjectTract } });
+    if (options.method === 'PATCH') return fail ? jsonResponse(500, { error: 'db down' }) : jsonResponse(200, { job: { id: 'job_n', status: 'complete', subjectTract: 'Old name', jobName: JSON.parse(options.body).jobName } });
     return jsonResponse(404, {});
   } });
   const focused = [];
@@ -336,8 +336,8 @@ test('R03 rename: polling keeps the editor; Escape, Cancel and a successful Save
   assert.equal(app.log.filter(l => l.startsWith('ALERT')).length, 0, 'no alert');
   fail = false;
   await app.ctx.saveJobName(job, 'New name');
-  app.ctx.renderJobHeader({ ...job, subjectTract: 'New name' });
-  assert.match(app.getEl('jobHeader').innerHTML, /New name/, 'Save closes the editor; later renders show the new name');
+  assert.match(app.getEl('jobHeader').innerHTML, /id="jobTitleText"[^>]*>New name</, 'Save closes the editor and shows the new name');
+  assert.match(app.getEl('jobHeader').innerHTML, /Subject tract: Old name/, 'the tract is unchanged');
 });
 
 test('R10 canceling a different job keeps the staged home file and shows the canceled job', async () => {
@@ -666,7 +666,7 @@ test('R2 R01 a very long unbroken recording reference exports in full with finit
 test('R2 R03 a late rename for job A updates A in Recent Jobs but leaves job B header, editor and focus alone', async () => {
   const patch = deferred();
   const { app } = pollApp(async (url, options = {}) => {
-    if (options.method === 'PATCH') { await patch.promise; return jsonResponse(200, { job: { id: 'job_a', status: 'abstracting', subjectTract: 'LATE A NAME' } }); }
+    if (options.method === 'PATCH') { await patch.promise; return jsonResponse(200, { job: { id: 'job_a', status: 'abstracting', subjectTract: 'A name', jobName: 'LATE A NAME' } }); }
     if (url === '/api/jobs/job_a') return jsonResponse(200, { job: { id: 'job_a', status: 'abstracting', subjectTract: 'A name' } });
     if (url === '/api/jobs/job_b') return jsonResponse(200, { job: { id: 'job_b', status: 'abstracting', subjectTract: 'B name' } });
     return jsonResponse(404, {});
@@ -697,7 +697,7 @@ test('R2 R03 a late rename for job A updates A in Recent Jobs but leaves job B h
 
 test('R2 R03 renaming another job while home runs a browser job keeps the last-job record and its driver', async () => {
   const app = loadIndex({ fetchImpl: async (url, options = {}) => (options.method === 'PATCH'
-    ? jsonResponse(200, { job: { id: 'job_complete', status: 'complete', subjectTract: 'renamed other' } })
+    ? jsonResponse(200, { job: { id: 'job_complete', status: 'complete', subjectTract: 'Other job', jobName: 'renamed other' } })
     : jsonResponse(404, {})) });
   app.run("activeJobId = 'job_running'; beginAnalysisRun('job_running'); saveActiveJob({ id: 'job_running' }, 'browser');");
   const before = app.ctx.localStorage.getItem('title-analyzer:last-job');
@@ -714,7 +714,7 @@ test('R2 R03 pressing Enter twice while Save is pending sends one PATCH', async 
   const gate = deferred();
   let patches = 0;
   const app = loadIndex({ fetchImpl: async (url, options = {}) => {
-    if (options.method === 'PATCH') { patches++; await gate.promise; return jsonResponse(200, { job: { id: 'job_n', status: 'complete', subjectTract: 'Saved name' } }); }
+    if (options.method === 'PATCH') { patches++; await gate.promise; return jsonResponse(200, { job: { id: 'job_n', status: 'complete', subjectTract: 'Old', jobName: 'Saved name' } }); }
     return jsonResponse(404, {});
   } });
   const job = { id: 'job_n', status: 'complete', subjectTract: 'Old' };

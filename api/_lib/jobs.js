@@ -595,6 +595,7 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
         throw new JobApiError(`Job status changed concurrently from ${options.expectedStatus} to ${existing.status}.`, 409);
       }
       assertValidStatusTransition(existing.status, nextStatus);
+      const writesCounts = patch.completedDocuments != null || patch.failedDocuments != null;
       const writePatch = async base => {
         const completedAt = TERMINAL_STATUSES.has(nextStatus)
           ? (base.completedAt || new Date().toISOString())
@@ -615,6 +616,9 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
             updated_at = now()
           WHERE id = ${id}
             AND status = ${base.status}
+            AND (NOT ${writesCounts}::boolean OR
+              COALESCE(${patch.completedDocuments ?? null}::integer, completed_documents)
+              + COALESCE(${patch.failedDocuments ?? null}::integer, failed_documents) <= total_documents)
           RETURNING *
         `;
         return rows[0] || null;
@@ -627,6 +631,9 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
         if (!row) {
           if (!isValidStatusTransition(latest.status, nextStatus)) {
             assertValidStatusTransition(latest.status, nextStatus);
+          }
+          if (writesCounts && latest.status === nextStatus) {
+            throw new JobApiError('Document counts changed at the same time: completedDocuments plus failedDocuments cannot exceed totalDocuments.', 409);
           }
           throw new JobApiError(`Job status changed concurrently from ${existing.status} to ${latest.status}.`, 409);
         }
