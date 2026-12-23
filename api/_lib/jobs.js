@@ -632,8 +632,8 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
           if (!isValidStatusTransition(latest.status, nextStatus)) {
             assertValidStatusTransition(latest.status, nextStatus);
           }
-          if (writesCounts && latest.status === nextStatus) {
-            throw new JobApiError('Document counts changed at the same time: completedDocuments plus failedDocuments cannot exceed totalDocuments.', 409);
+          if (writesCounts) {
+            throw new JobApiError('The job changed while this update was being saved, and its status or document counts no longer allow it. Reload the job and try again.', 409);
           }
           throw new JobApiError(`Job status changed concurrently from ${existing.status} to ${latest.status}.`, 409);
         }

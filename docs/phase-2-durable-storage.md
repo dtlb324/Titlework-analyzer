@@ -14,7 +14,7 @@ Phase 2 assumes Phase 1 exposes a **job-centric** API backed by a small relation
 |----------|---------|
 | `POST /api/jobs` | Create job → `{ jobId, status: "draft" }` |
 | `GET /api/jobs/:jobId` | Job + document/chunk summary, progress |
-| `PATCH /api/jobs/:jobId` | Update progress or `jobName` (over 500 characters returns 400). The tract cannot change after create: `subjectTract` or `tractDescription` returns 400 |
+| `PATCH /api/jobs/:jobId` | Update progress or `jobName` (trimmed, line breaks become spaces, over 500 characters returns 400). A blank `currentPhase` is ignored. Returns 409 if a simultaneous change to the status or document counts rules the update out. The tract cannot change after create: `subjectTract` or `tractDescription` returns 400 |
 | `POST /api/jobs/:jobId/documents` | Register a logical document (pre-upload) |
 | `PATCH /api/jobs/:jobId/documents/:documentId` | Attach metadata after blob upload |
 | `POST /api/jobs/:jobId/documents/:documentId/chunks` | Register a processing chunk |

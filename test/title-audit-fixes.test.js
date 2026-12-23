@@ -215,9 +215,15 @@ test('simultaneous count updates cannot total more documents than the job has', 
   const refused = results.filter(result => result.status === 'rejected');
   assert.equal(refused.length, 1);
   assert.equal(refused[0].reason.statusCode, 409);
-  assert.match(refused[0].reason.message, /cannot exceed totalDocuments/);
+  assert.match(refused[0].reason.message, /status or document counts/);
   const saved = await store.getJob(job.id);
   assert.equal(saved.completedDocuments + saved.failedDocuments, 5);
+
+  const mixed = await store.createJob({ subjectTract: 'SE/4 Section 14', contextNotes: '', totalDocuments: 5 });
+  const [statusWrite] = await Promise.allSettled([
+    store.updateJob(mixed.id, { failedDocuments: 5 }).then(() => store.updateJob(mixed.id, { status: 'uploading', completedDocuments: 5 })),
+  ]);
+  assert.match(statusWrite.reason.message, /status or document counts/, 'the message does not blame the status alone');
 
   const second = await store.createJob({ subjectTract: 'SE/4 Section 14', contextNotes: '', totalDocuments: 5 });
   await Promise.all([
@@ -230,7 +236,7 @@ test('simultaneous count updates cannot total more documents than the job has', 
 
 test('job names are one line, and a blank phase is not sent on as an old one', () => {
   const existing = { status: 'abstracting', totalDocuments: 1, currentPhase: 'Old phase' };
-  assert.equal(validatePatchJobInput({ jobName: 'North\r\nRanch' }, existing).patch.jobName, 'North Ranch');
+  assert.equal(validatePatchJobInput({ jobName: 'North\r\n\u2028Ranch' }, existing).patch.jobName, 'North Ranch');
   assert.equal('currentPhase' in validatePatchJobInput({ currentPhase: ' ' }, existing).patch, false);
 });
 
