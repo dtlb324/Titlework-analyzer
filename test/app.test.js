@@ -329,7 +329,7 @@ test('Phase 6: job header uses footer actions and editable job name', () => {
   assert(script.includes('id="jobRenameBtn"'), 'Job header should expose a Rename action');
   assert(script.includes('id="jobNameInput"'), 'Rename flow should render a job name input');
   assert(script.includes('async function saveJobName'), 'Missing saveJobName() helper');
-  assert(script.includes('subjectTract: nextName'), 'Rename should persist through subjectTract for recent jobs');
+  assert(script.includes('jobName: nextName'), 'Rename should save a job name, not the subject tract');
   assert(script.includes('rememberRecentJob(updated)'), 'Rename should refresh the recent jobs cache');
   assert(css.includes('#jobHeaderActionsFooter .btn-primary') &&
          css.includes('width:auto') &&

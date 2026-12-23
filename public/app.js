@@ -1269,7 +1269,8 @@ function renderJobHeader(job) {
   if (jobNameEditor.jobId === job.id) return;
   if (jobNameEditor.jobId) jobNameEditor = { jobId: null };
   const info = statusInfo(job.status);
-  const title = job.subjectTract || job.tractDescription || `Job ${shortJobId(job.id)}`;
+  const tractText = job.subjectTract || job.tractDescription || '';
+  const title = job.jobName || tractText || `Job ${shortJobId(job.id)}`;
   const hasDownloadableResult = job.status === 'complete' || job.status === 'partial_failed';
   const pdf = hasDownloadableResult ? jobPdfAvailability(job) : { ok: false, why: '' };
   el.innerHTML = `
@@ -1284,6 +1285,7 @@ function renderJobHeader(job) {
             Job <code>${esc(shortJobId(job.id))}</code> · created ${esc(formatRelative(job.createdAt))} ·
             updated ${esc(formatRelative(job.updatedAt))}
           </div>
+          ${job.jobName && tractText ? `<div style="color:#64748b;font-size:.85rem;margin-top:.3rem">Subject tract: ${esc(tractText)}</div>` : ''}
         </div>
         <span class="status-badge ${info.badge}">${esc(info.label)}</span>
       </div>
@@ -1384,7 +1386,7 @@ async function saveJobName(job, value) {
   const r = await fetchApiJson(`/api/jobs/${encodeURIComponent(job.id)}`, {
     method: 'PATCH',
     headers: getJobHeaders(),
-    body: JSON.stringify({ subjectTract: nextName }),
+    body: JSON.stringify({ jobName: nextName }),
   }, isJobPayloadFor(job.id));
   if (editor) editor.saving = false;
   if (r.kind === 'ok') {
@@ -2922,7 +2924,7 @@ function renderJobResults(job, result) {
     if (bar && animate && rdMotionAllowed()) bar.classList.add('rd-animate');
     const barDownload = document.getElementById('jobBarDownloadBtn');
     if (barDownload) {
-      const title = job.subjectTract || job.tractDescription || `Job ${shortJobId(job.id)}`;
+      const title = job.jobName || job.subjectTract || job.tractDescription || `Job ${shortJobId(job.id)}`;
       barDownload.onclick = () => downloadPDF({ rootElement: document.getElementById('jobResults'), tractOverride: title });
     }
     renderJobFollowupHistory(job.id, opinionText);
@@ -3297,7 +3299,7 @@ function rememberRecentJob(job) {
   const list = loadRecentJobs().filter(entry => entry.id !== job.id);
   list.unshift({
     id: job.id,
-    tractDescription: job.subjectTract || job.tractDescription || '',
+    tractDescription: job.jobName || job.subjectTract || job.tractDescription || '',
     status: job.status || '',
     documentCount: job.totalDocuments || 0,
     lastViewedAt: Date.now(),
@@ -3824,7 +3826,7 @@ function renderResumeNotice(kind, job) {
   if (!kind || !job?.id) { el.innerHTML = ''; return; }
   const href = `#/job/${encodeURIComponent(job.id)}`;
   const total = Number(job.totalDocuments) || 0;
-  const details = [statusInfo(job.status).label, total ? `${total} document${total === 1 ? '' : 's'}` : '', job.name || job.subjectTract || '']
+  const details = [statusInfo(job.status).label, total ? `${total} document${total === 1 ? '' : 's'}` : '', job.jobName || job.subjectTract || '']
     .filter(Boolean).map(esc).join(' · ');
   const dismiss = `<button type="button" class="btn-secondary" data-action="dismiss-resume-notice">Dismiss</button>`;
   if (kind === 'finished') {

@@ -106,6 +106,20 @@ test('renaming a job never changes the tract the model reads', async () => {
   assert.equal(refused.statusCode, 400);
 });
 
+test('the page saves a new name as jobName and still shows the tract', async () => {
+  const sent = [];
+  const app = loadIndex({ fetchImpl: async (url, options = {}) => {
+    if (options.method === 'PATCH') sent.push(JSON.parse(options.body));
+    return jsonResponse(200, { job: { id: 'job_n', status: 'complete', subjectTract: 'SE/4 Section 14', jobName: 'Smith Ranch' } });
+  } });
+  await app.ctx.saveJobName({ id: 'job_n', status: 'complete', subjectTract: 'SE/4 Section 14' }, 'Smith Ranch');
+  assert.deepEqual(sent, [{ jobName: 'Smith Ranch' }]);
+  app.ctx.renderJobHeader({ id: 'job_n', status: 'complete', subjectTract: 'SE/4 Section 14', jobName: 'Smith Ranch' });
+  const html = app.getEl('jobHeader').innerHTML;
+  assert.match(html, /id="jobTitleText"[^>]*>Smith Ranch</);
+  assert.ok(html.includes('Subject tract: SE/4 Section 14'));
+});
+
 // --- run ---
 for (const { name, fn } of tests) {
   try {
