@@ -146,7 +146,7 @@ async function escalationFixture() {
   const modelClient = async request => {
     if (request.escalation) {
       counts.escalations += 1;
-      return { text: batchAbstract('Bob Two'), model: 'claude-sonnet-5-5', usage: {} };
+      return { text: batchAbstract('Bob Two'), model: 'claude-sonnet-5-6', usage: {} };
     }
     if (request.responseSchema?.type === 'array') {
       return {

@@ -60,7 +60,7 @@ test('final-opinion arms: numbered Gemini 4 models reject budgets and minimal, H
     eq(resolveFinalOpinionThinking('gemini-2.5-pro', null), { thinkingBudget: -1 }, '2.5 dynamic budget');
     process.env.GEMINI_THINKING_BUDGET = '0';
     eq(resolveFinalOpinionThinking('gemini-2.5-pro', null), {}, '2.5 with env budget leaves it to the env');
-    eq(resolveFinalOpinionThinking('claude-sonnet-5-5', null), {}, 'non-Gemini');
+    eq(resolveFinalOpinionThinking('claude-sonnet-5-6', null), {}, 'non-Gemini');
   } finally {
     if (prev === undefined) delete process.env.GEMINI_THINKING_BUDGET; else process.env.GEMINI_THINKING_BUDGET = prev;
   }

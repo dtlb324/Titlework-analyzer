@@ -7,7 +7,7 @@ import { invokeModel, isAnthropicModel, isGeminiModel, geminiApiKeyError, modelA
 import { buildMergeUserMessageContent } from './anthropic-request.js';
 import { runWithConcurrency } from './concurrency.js';
 
-const DEFAULT_FINAL_SYNTHESIS_MODEL = 'claude-sonnet-5-5';
+const DEFAULT_FINAL_SYNTHESIS_MODEL = 'claude-sonnet-5-6';
 
 export function resolveFinalSynthesisModel() {
   const configured = String(process.env.SYNTHESIS_MODEL || DEFAULT_FINAL_SYNTHESIS_MODEL).trim();

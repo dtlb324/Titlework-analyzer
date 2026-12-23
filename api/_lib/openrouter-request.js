@@ -1,3 +1,4 @@
+import { defaultClaudeEffort } from './anthropic-request.js';
 import { HELIUM_ID, HELIUM_DEFAULT_LEVEL, resolveGeminiThinkingConfig } from './gemini-request.js';
 import { createTimeoutSignal } from './config-utils.js';
 
@@ -19,7 +20,7 @@ export function shouldUseOpenRouter(model) {
   return false;
 }
 
-// OpenRouter writes Claude minor versions with a dot: claude-sonnet-5-5 -> anthropic/claude-sonnet-5.5.
+// OpenRouter writes Claude minor versions with a dot: claude-sonnet-5-6 -> anthropic/claude-sonnet-5.6.
 function mapModelName(model) {
   const modelName = String(model || '').trim();
   if (modelName.includes('/')) return modelName;
@@ -114,7 +115,7 @@ export function buildOpenRouterRequestBody({ model, maxTokens, system, messages,
   const target = mapModelName(model);
   const effort = target.toLowerCase() === `google/${HELIUM_ID}`
     ? resolveGeminiThinkingConfig(HELIUM_ID, { thinkingLevel: reasoningEffort ?? thinkingLevel })?.thinkingLevel ?? HELIUM_DEFAULT_LEVEL
-    : reasoningEffort;
+    : reasoningEffort || defaultClaudeEffort(target);
   const isAnthropicTarget = target.startsWith('anthropic/');
 
   const sanitizedMessages = openaiMessages.map(msg => {

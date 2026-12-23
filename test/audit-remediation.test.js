@@ -91,9 +91,9 @@ test('Security: /api/analyze rejects claude-opus-*, slash models, bad system pro
     resetSharedRateLimits();
     const cases = [
       { model: 'claude-opus-4-7', messages: [{ role: 'user', content: 'hi' }] },
-      { model: 'anthropic/claude-sonnet-5.5', messages: [{ role: 'user', content: 'hi' }] },
-      { model: 'claude-sonnet-5-5', system: [{ type: 'image', text: 'nope' }], messages: [{ role: 'user', content: 'hi' }] },
-      { model: 'claude-sonnet-5-5', messages: [{ role: 'user', content: [{ type: 'text', text: 'hi', source: { type: 'base64' } }] }] },
+      { model: 'anthropic/claude-sonnet-5.6', messages: [{ role: 'user', content: 'hi' }] },
+      { model: 'claude-sonnet-5-6', system: [{ type: 'image', text: 'nope' }], messages: [{ role: 'user', content: 'hi' }] },
+      { model: 'claude-sonnet-5-6', messages: [{ role: 'user', content: [{ type: 'text', text: 'hi', source: { type: 'base64' } }] }] },
     ];
     for (const body of cases) {
       const req = {
@@ -509,7 +509,7 @@ test('Perf + Quality: atomic createDocument, preview degraded reset on saveDocum
       complete: false,
       degraded: true,
       bytesReceived: 27,
-      modelUsed: 'claude-sonnet-5-5',
+      modelUsed: 'claude-sonnet-5-6',
     });
     const withoutPreview = await store.getJob(job.id, { includePreview: false });
     assert.equal(withoutPreview.synthesisPreviewText, null);
@@ -547,10 +547,10 @@ test('Perf: buildSynthesisChunks O(N) byte chunking matches exact request byte b
     requestEnvelopeSafeBytes: 120_000,
     maxTokens: 4000,
   });
-  const baseBytes = estimateRequestBytes('claude-sonnet-5-5', 4000, SYNTHESIS_PROMPT, [
+  const baseBytes = estimateRequestBytes('claude-sonnet-5-6', 4000, SYNTHESIS_PROMPT, [
     { role: 'user', content: buildAbstractInput([], 'Tract A', 'Ctx', preamble) },
   ]);
-  const singleEntryBytes = estimateRequestBytes('claude-sonnet-5-5', 4000, SYNTHESIS_PROMPT, [
+  const singleEntryBytes = estimateRequestBytes('claude-sonnet-5-6', 4000, SYNTHESIS_PROMPT, [
     { role: 'user', content: buildAbstractInput([abstracts[0]], 'Tract A', 'Ctx', preamble) },
   ]);
   const tightLimit = singleEntryBytes + 100;
@@ -561,7 +561,7 @@ test('Perf: buildSynthesisChunks O(N) byte chunking matches exact request byte b
   });
   assert(splitChunks.length > 1, 'Expected tight byte ceiling to split chunks');
   for (const ch of splitChunks) {
-    const exactBytes = estimateRequestBytes('claude-sonnet-5-5', 4000, SYNTHESIS_PROMPT, [
+    const exactBytes = estimateRequestBytes('claude-sonnet-5-6', 4000, SYNTHESIS_PROMPT, [
       { role: 'user', content: buildAbstractInput(ch, 'Tract A', 'Ctx', preamble) },
     ]);
     assert(exactBytes <= tightLimit, `Chunk exceeded exact byte budget: ${exactBytes} > ${tightLimit}`);

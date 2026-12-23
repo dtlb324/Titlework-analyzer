@@ -901,7 +901,7 @@ test('processMultiChunkAbstraction escalates only flagged text-mode item via vis
       }
       return {
         text: cleanBatchAbstract('Bob Two', 'Visual solo batch escalation verified.'),
-        model: 'claude-sonnet-5-5',
+        model: 'claude-sonnet-5-6',
         usage: { input_tokens: 50, output_tokens: 40 },
       };
     },
@@ -920,7 +920,7 @@ test('processMultiChunkAbstraction escalates only flagged text-mode item via vis
   assert(store.abstracts.get('chk_2').modelUsed === 'gemini-3.1-flash-lite');
 
   const abs1 = store.abstracts.get('chk_1');
-  assert(abs1.modelUsed === 'claude-sonnet-5-5', 'Flagged chunk must save escalated model');
+  assert(abs1.modelUsed === 'claude-sonnet-5-6', 'Flagged chunk must save escalated model');
   assert(abs1.abstractText.includes('Visual solo batch escalation verified.'), 'Flagged chunk must save escalated text');
   assert(abs1.inputTokens === 150 && abs1.outputTokens === 70, 'Flagged chunk must sum batch share + escalation tokens');
 });
@@ -960,7 +960,7 @@ test('processMultiChunkAbstraction escalates gemini_file batch item with base64 
       GEMINI_FILE_API_ENABLED: 'true',
       GEMINI_FILE_API_MIN_BYTES: '100000',
     }, async () => {
-      for (const targetModel of ['claude-sonnet-5-5', 'anthropic/claude-haiku-5.5']) {
+      for (const targetModel of ['claude-sonnet-5-6', 'anthropic/claude-haiku-5.5']) {
         const store = createMemoryBatchStore(chunks);
         const calls = [];
         await processMultiChunkAbstraction(chunks, {
@@ -1089,7 +1089,7 @@ test('processMultiChunkAbstraction bounds escalation to once, handles escalation
         if (calls === 2) {
           return {
             text: cleanBatchAbstract('Alice One').replace('GRANTOR: Alice One', 'GRANTOR: ILLEGIBLE - VERIFY MANUALLY'),
-            model: 'claude-sonnet-5-5',
+            model: 'claude-sonnet-5-6',
             usage: {},
           };
         }
@@ -1098,7 +1098,7 @@ test('processMultiChunkAbstraction bounds escalation to once, handles escalation
     });
     assert(resErr.every(r => r.status === 'completed'));
     assert(calls === 3, `Expected 1 batch + 2 bounded single escalations (no loops or fallbackToSingles), got ${calls}`);
-    assert(storeErr.abstracts.get('chk_0').modelUsed === 'claude-sonnet-5-5');
+    assert(storeErr.abstracts.get('chk_0').modelUsed === 'claude-sonnet-5-6');
     assert(storeErr.abstracts.get('chk_1').modelUsed === 'gemini-3.1-flash-lite', 'Failed escalation must preserve Tier 1 model');
     const parsedWarn = warnings.map(w => { try { return JSON.parse(w); } catch { return null; } }).find(e => e?.event === 'abstraction_escalation_failed');
     assert(parsedWarn && parsedWarn.chunkId === 'chk_1');
@@ -1123,7 +1123,7 @@ test('processMultiChunkAbstraction bounds escalation to once, handles escalation
       modelClient: async req => {
         if (req.escalation) {
           escCount += 1;
-          return { text: cleanBatchAbstract('Bob Two', 'Escalated once.'), model: 'claude-sonnet-5-5', usage: {} };
+          return { text: cleanBatchAbstract('Bob Two', 'Escalated once.'), model: 'claude-sonnet-5-6', usage: {} };
         }
         return {
           text: JSON.stringify([
@@ -1294,7 +1294,7 @@ async function runLeaseScenario({ count = 12, flagged = [1, 3, 5, 7, 8, 9, 10], 
       if (hook) await hook({ phase: 'sonnet', store, clock, chunkId });
       clock.t += sonnetMs;
       await workerBPoll();
-      return { text: cleanBatchAbstract('Sonnet Owner', 'Sonnet verified.'), model: 'claude-sonnet-5-5', usage: {} };
+      return { text: cleanBatchAbstract('Sonnet Owner', 'Sonnet verified.'), model: 'claude-sonnet-5-6', usage: {} };
     },
   });
   return { results, store, sonnetCalls, bClaims, chunks, clock };
@@ -1444,7 +1444,7 @@ async function runLeaseBatch({
         await onModelCall?.({ phase: 'sonnet', id, store, clock });
         clock.t += sonnetMs;
         await workerBPoll();
-        return { text: cleanBatchAbstract('Sonnet Owner', 'Sonnet verified.'), model: 'claude-sonnet-5-5', usage: {} };
+        return { text: cleanBatchAbstract('Sonnet Owner', 'Sonnet verified.'), model: 'claude-sonnet-5-6', usage: {} };
       }
       tier1Calls += 1;
       if (tier1Calls === 1) {
@@ -1519,7 +1519,7 @@ test('lease: some chunks lost before Tier-1 => batch paid once, lost chunks stal
   assert(status.chk_0 === 'completed' && status.chk_2 === 'completed', `Held chunks must complete, got ${JSON.stringify(status)}`);
   assert(status.chk_1 === 'stale' && status.chk_3 === 'stale', `Lost chunks must be stale, got ${JSON.stringify(status)}`);
   assert([...store.abstracts.keys()].sort().join(',') === 'chk_0,chk_2', `Only held chunks may be persisted, got ${[...store.abstracts.keys()]}`);
-  assert(store.abstracts.get('chk_2').modelUsed === 'claude-sonnet-5-5', 'Held flagged chunk must save the Sonnet abstract');
+  assert(store.abstracts.get('chk_2').modelUsed === 'claude-sonnet-5-6', 'Held flagged chunk must save the Sonnet abstract');
   assert(store.abstracts.get('chk_0').workerId === 'wkr_A' && store.abstracts.get('chk_2').workerId === 'wkr_A', 'Held chunks saved by A');
   assert(store.chunks.get('chk_1').abstractionWorkerId === 'wkr_B' && store.chunks.get('chk_3').abstractionWorkerId === 'wkr_B', 'B keeps the lost chunks');
 });
@@ -1531,7 +1531,7 @@ function assertEscalationSurvivedGetChunkFailure({ results, store, events, paidC
   assert(!paidCalls.some(e => e.startsWith('solo:')), `A getChunk failure must not push the chunk into a solo re-run, got ${paidCalls.join(',')}`);
   assert(results.length === 3 && results.every(r => r.status === 'completed'), `Expected all completed, got ${results.map(r => `${r.chunkId}:${r.status}`).join(',')}`);
   const saved = store.abstracts.get('chk_1');
-  assert(saved.modelUsed === 'claude-sonnet-5-5' && saved.abstractText.includes('Sonnet Owner'), `Saved abstract must be the Sonnet text, got ${saved.modelUsed}`);
+  assert(saved.modelUsed === 'claude-sonnet-5-6' && saved.abstractText.includes('Sonnet Owner'), `Saved abstract must be the Sonnet text, got ${saved.modelUsed}`);
 }
 
 function failGetChunkOnceFor(id) {
@@ -1688,7 +1688,7 @@ test('lease (#150 double-bill edge): persist-failed escalated chunk stays renewe
         events.push(`sonnet:${id}`);
         clock.t += 45_000;
         await workerBPoll();
-        return { text: cleanBatchAbstract('Sonnet Owner', 'Sonnet verified.'), model: 'claude-sonnet-5-5', usage: {} };
+        return { text: cleanBatchAbstract('Sonnet Owner', 'Sonnet verified.'), model: 'claude-sonnet-5-6', usage: {} };
       }
       tier1Calls += 1;
       if (tier1Calls === 1) {

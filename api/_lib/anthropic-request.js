@@ -71,12 +71,18 @@ export function buildMergeUserMessageContent({ preamble, tract, contextNotes, se
   ];
 }
 
+// Pinned so a provider default cannot change how hard the model works.
+export function defaultClaudeEffort(model) {
+  return /^(anthropic\/)?claude-sonnet-5[-.]6$/.test(String(model || '')) ? 'medium' : undefined;
+}
+
 export function buildMessagesRequestBody({ model, maxTokens, system, messages, effort }) {
+  const level = effort || defaultClaudeEffort(model);
   return {
     model,
     max_tokens: maxTokens,
     system: buildSystemParam(system),
     messages,
-    ...(effort ? { output_config: { effort } } : {}),
+    ...(level ? { output_config: { effort: level } } : {}),
   };
 }

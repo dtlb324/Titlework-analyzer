@@ -56,7 +56,7 @@ test('index.html shows deployed release version under the tagline', () => {
 test('uses Gemini Helium for abstraction and Sonnet for synthesis', () => {
   assert(script.includes("ABSTRACT_MODEL = 'gemini-helium'"), 'Expected Gemini Helium for abstraction');
   assert(script.includes("SYNTHESIS_PARTIAL_MODEL = 'gemini-helium'"), 'Expected Gemini Helium for partial synthesis segments');
-  assert(script.includes("SYNTHESIS_MODEL = 'claude-sonnet-5-5'"), 'Expected Sonnet 5.5 for final synthesis');
+  assert(script.includes("SYNTHESIS_MODEL = 'claude-sonnet-5-6'"), 'Expected Sonnet 5.6 for final synthesis');
   assert(!script.includes("'claude-opus-4-7'"), 'Opus 4.7 should not be hardcoded');
   assert(!script.includes('claude-haiku-4-5'), 'Haiku should not be used for abstraction or partial synthesis');
 });
@@ -145,7 +145,7 @@ test('API rejects unknown model', async () => {
   assert(String(res.body?.error).includes('model'), 'Should reject unknown model');
 });
 
-test('API accepts gemini-2.5-flash, claude-sonnet-5, and claude-sonnet-5-5', async () => {
+test('API accepts gemini-2.5-flash, claude-sonnet-5, claude-sonnet-5-5, and claude-sonnet-5-6', async () => {
   const prevAnthropic = process.env.ANTHROPIC_API_KEY;
   const prevGemini = process.env.GEMINI_API_KEY;
   const prevFetch = global.fetch;
@@ -169,7 +169,7 @@ test('API accepts gemini-2.5-flash, claude-sonnet-5, and claude-sonnet-5-5', asy
       json: async () => ({ content: [{ type: 'text', text: 'ok' }], model: 'test-model', stop_reason: 'end_turn', usage: {} }),
     };
   };
-  for (const model of ['gemini-2.5-flash', 'claude-sonnet-5', 'claude-sonnet-5-5']) {
+  for (const model of ['gemini-2.5-flash', 'claude-sonnet-5', 'claude-sonnet-5-5', 'claude-sonnet-5-6']) {
     const req = mockReq({ model, messages: [{ role: 'user', content: 'hello' }] });
     const res = mockRes();
     await handler(req, res);
@@ -596,7 +596,7 @@ test('/api/analyze sets mediaResolution on direct Gemini visual calls only and h
     await run({ model: 'gemini-3.1-flash-lite', messages: txtMsg }, '198.51.100.4');
     assert(!('mediaResolution' in calls.at(-1).body.generationConfig), 'Text-only Gemini call must omit mediaResolution');
 
-    await run({ model: 'claude-sonnet-5-5', messages: pdfMsg }, '198.51.100.5');
+    await run({ model: 'claude-sonnet-5-6', messages: pdfMsg }, '198.51.100.5');
     assert(!('mediaResolution' in calls.at(-1).body), 'Anthropic call must omit mediaResolution');
 
     process.env.MODEL_PROVIDER = 'openrouter';

@@ -628,7 +628,7 @@ test('browser abstraction fallback mirrors single-instrument prompt and token bu
   assert(appJs.includes("const ABSTRACT_MODEL = 'gemini-helium'"), 'Expected browser fallback to use Gemini Helium for abstraction');
   assert(appJs.includes("const SYNTHESIS_PARTIAL_MODEL = 'gemini-helium'"), 'Expected browser partial synthesis to use Gemini Helium');
   assert(!appJs.includes('claude-haiku-4-5'), 'Browser abstraction must not reference Claude Haiku');
-  assert(appJs.includes("const ABSTRACT_ESCALATION_MODEL = 'claude-sonnet-5-5'"), 'Expected browser fallback to define Sonnet 5.5 escalation model');
+  assert(appJs.includes("const ABSTRACT_ESCALATION_MODEL = 'claude-sonnet-5-6'"), 'Expected browser fallback to define Sonnet 5.6 escalation model');
   assert(appJs.includes('callAbstractionWithEscalation'), 'Expected browser fallback to use abstraction escalation helper');
 });
 
@@ -1485,10 +1485,10 @@ test('processChunkAbstraction escalates flagged abstracts to Sonnet and saves th
     blobLoader: async chunk => ({ bytes: Buffer.from(chunk.id), mediaType: chunk.mediaType }),
     modelClient: async request => {
       models.push(request.model);
-      if (request.model === 'claude-sonnet-5-5') {
+      if (request.model === 'claude-sonnet-5-6') {
         return {
           text: 'DOCUMENT #1:\nDOC TYPE: Warranty Deed\nCONFIDENCE: Sonnet verified the illegible text and low-confidence fields.',
-          model: 'claude-sonnet-5-5',
+          model: 'claude-sonnet-5-6',
           usage: { input_tokens: 20, output_tokens: 30 },
         };
       }
@@ -1502,8 +1502,8 @@ test('processChunkAbstraction escalates flagged abstracts to Sonnet and saves th
 
   const saved = store.abstracts.get('chk_flagged');
   assert(result.status === 'completed', `Expected completed escalation, got ${result.status}`);
-  assert(models.join(',') === 'gemini-helium,claude-sonnet-5-5', `Expected Gemini Helium then Sonnet 5.5, got ${models.join(',')}`);
-  assert(saved.modelUsed === 'claude-sonnet-5-5', `Expected Sonnet 5.5 saved, got ${saved.modelUsed}`);
+  assert(models.join(',') === 'gemini-helium,claude-sonnet-5-6', `Expected Gemini Helium then Sonnet 5.6, got ${models.join(',')}`);
+  assert(saved.modelUsed === 'claude-sonnet-5-6', `Expected Sonnet 5.6 saved, got ${saved.modelUsed}`);
   assert(saved.abstractText.includes('Sonnet verified'), 'Expected escalated abstract text saved');
   assert(saved.inputTokens === 30 && saved.outputTokens === 45, 'Expected token usage summed across Gemini Helium and Sonnet calls');
 });
@@ -1548,7 +1548,7 @@ test('processChunkAbstraction renews its own lease before each paid call (primar
     leaseMs: 1000,
     blobLoader: async chunk => ({ bytes: Buffer.from(chunk.id), mediaType: chunk.mediaType }),
     modelClient: async request => ({
-      text: request.model === 'claude-sonnet-5-5'
+      text: request.model === 'claude-sonnet-5-6'
         ? 'DOCUMENT #1:\nDOC TYPE: Warranty Deed\nCONFIDENCE: Sonnet verified.'
         : 'DOCUMENT #1:\nDOC TYPE: Warranty Deed\nISSUES: ILLEGIBLE - VERIFY MANUALLY\nCONFIDENCE: low',
       model: request.model,
@@ -1641,7 +1641,7 @@ test('processChunkAbstraction fails a max_tokens abstract instead of saving it a
   assert(result.failure.errorType === 'output_truncated', `Expected output_truncated, got ${result.failure.errorType}`);
   assert(!store.abstracts.has('chk_truncated'), 'A truncated abstract must not be saved');
   assert(store.chunks.get('chk_truncated').abstractionStatus === 'failed', 'Chunk must be failed, not completed');
-  assert(models.join(',') === 'gemini-helium,claude-sonnet-5-5', `Expected one escalation attempt, got ${models.join(',')}`);
+  assert(models.join(',') === 'gemini-helium,claude-sonnet-5-6', `Expected one escalation attempt, got ${models.join(',')}`);
 });
 
 test('processChunkAbstraction fails a truncated abstract when the escalation call errors', async () => {
@@ -1651,7 +1651,7 @@ test('processChunkAbstraction fails a truncated abstract when the escalation cal
     workerId: 'wkr_truncated',
     blobLoader: async chunk => ({ bytes: Buffer.from(chunk.id), mediaType: chunk.mediaType }),
     modelClient: async request => {
-      if (request.model === 'claude-sonnet-5-5') throw new Error('escalation provider down');
+      if (request.model === 'claude-sonnet-5-6') throw new Error('escalation provider down');
       return { text: 'DOC TYPE: Mineral Deed\nINTEREST CONVEYED: an undivided 1/', model: request.model, usage: { output_tokens: request.maxTokens }, stopReason: 'max_tokens' };
     },
   });
@@ -1666,7 +1666,7 @@ test('processChunkAbstraction keeps a finished escalation after a truncated firs
     store,
     workerId: 'wkr_truncated',
     blobLoader: async chunk => ({ bytes: Buffer.from(chunk.id), mediaType: chunk.mediaType }),
-    modelClient: async request => (request.model === 'claude-sonnet-5-5'
+    modelClient: async request => (request.model === 'claude-sonnet-5-6'
       ? { text: 'DOC TYPE: Mineral Deed\nINTEREST CONVEYED: an undivided 1/2 mineral interest', model: request.model, usage: { output_tokens: 40 }, stopReason: 'end_turn' }
       : { text: 'DOC TYPE: Mineral Deed\nINTEREST CONVEYED: an undivided 1/', model: request.model, usage: { output_tokens: request.maxTokens }, stopReason: 'max_tokens' }),
   });
@@ -2119,7 +2119,7 @@ test('Priority 4: text-mode PDF flagged for ILLEGIBLE or deterministic mismatch 
         }
         return {
           text: cleanAbstract('Visual escalation verified.'),
-          model: 'claude-sonnet-5-5',
+          model: 'claude-sonnet-5-6',
           usage: { input_tokens: 40, output_tokens: 35 },
         };
       },
@@ -2140,7 +2140,7 @@ test('Priority 4: text-mode PDF flagged for ILLEGIBLE or deterministic mismatch 
     assert(!escContent.at(-1).text.includes('EXTRACTED PDF TEXT'), 'Escalation must not be text-only');
 
     const saved = store.abstracts.get(`chk_text_${scenario}`);
-    assert(saved.modelUsed === 'claude-sonnet-5-5', 'Expected escalated model saved');
+    assert(saved.modelUsed === 'claude-sonnet-5-6', 'Expected escalated model saved');
     assert(saved.inputTokens === 55 && saved.outputTokens === 60, 'Expected summed input/output tokens');
   }
 });
@@ -2179,7 +2179,7 @@ test('Priority 4: gemini_file PDF escalates via base64 for Anthropic/OpenRouter 
       GEMINI_FILE_API_ENABLED: 'true',
       GEMINI_FILE_API_MIN_BYTES: '100000',
     }, async () => {
-      for (const targetModel of ['claude-sonnet-5-5', 'anthropic/claude-haiku-5.5']) {
+      for (const targetModel of ['claude-sonnet-5-6', 'anthropic/claude-haiku-5.5']) {
         const beforeUploads = uploadCounter;
         const store = createMemoryPhase3Store([makeChunk({ id: `chk_gf_${targetModel}`, sizeBytes: scannedPdfBytes.byteLength })]);
         const requests = [];
@@ -2262,7 +2262,7 @@ test('Priority 4: hybrid-mode PDF escalates with full visual PDF bytes', async (
           usage: {},
         };
       }
-      return { text: cleanAbstract('Full visual hybrid escalation.'), model: 'claude-sonnet-5-5', usage: {} };
+      return { text: cleanAbstract('Full visual hybrid escalation.'), model: 'claude-sonnet-5-6', usage: {} };
     },
   });
   assert(result.status === 'completed');
@@ -2365,7 +2365,7 @@ test('Priority 4: escalation never loops even when escalated abstract remains il
   });
   assert(result.status === 'completed');
   assert(calls === 2, `Expected exactly 2 calls (Tier 1 + 1 bounded escalation), got ${calls}`);
-  assert(store.abstracts.get('chk_no_loop').modelUsed === 'claude-sonnet-5-5');
+  assert(store.abstracts.get('chk_no_loop').modelUsed === 'claude-sonnet-5-6');
 });
 
 test('Priority 5: deterministic triggers fire via shouldEscalateAbstract/evaluateAbstractEscalation while clean and CSV skip false positives', async () => {
@@ -2498,7 +2498,7 @@ test('lease (solo): lease stolen before the escalation => no Sonnet call, stale,
         store.chunks.set('chk_solo_lost', { ...store.chunks.get('chk_solo_lost'), abstractionWorkerId: 'wkr_B' });
         return { text: FLAGGED_TIER1, model: 'gemini-3.1-flash-lite', usage: {} };
       }
-      return { text: cleanAbstract('Sonnet'), model: 'claude-sonnet-5-5', usage: {} };
+      return { text: cleanAbstract('Sonnet'), model: 'claude-sonnet-5-6', usage: {} };
     },
   });
   assert(result.status === 'stale', `Expected stale, got ${result.status}`);
@@ -2522,7 +2522,7 @@ test('lease (solo): an expired but unclaimed lease is renewed before the Sonnet 
         return { text: FLAGGED_TIER1, model: 'gemini-3.1-flash-lite', usage: {} };
       }
       leaseAtSonnet = Date.parse(store.chunks.get('chk_solo_expired').abstractionLeaseExpiresAt);
-      return { text: cleanAbstract('Sonnet'), model: 'claude-sonnet-5-5', usage: {} };
+      return { text: cleanAbstract('Sonnet'), model: 'claude-sonnet-5-6', usage: {} };
     },
   });
   assert(result.status === 'completed', `Expected completed, got ${result.status}`);
@@ -2545,7 +2545,7 @@ test('lease (solo): a renewal that throws is logged and the work proceeds', asyn
       modelClient: async req => {
         calls.push(req.model);
         return req.escalation
-          ? { text: cleanAbstract('Sonnet'), model: 'claude-sonnet-5-5', usage: {} }
+          ? { text: cleanAbstract('Sonnet'), model: 'claude-sonnet-5-6', usage: {} }
           : { text: FLAGGED_TIER1, model: 'gemini-3.1-flash-lite', usage: {} };
       },
     });
@@ -2568,7 +2568,7 @@ test('lease (solo): a store without renewChunkAbstractionLease behaves as before
     modelClient: async req => {
       calls.push(req.model);
       return req.escalation
-        ? { text: cleanAbstract('Sonnet'), model: 'claude-sonnet-5-5', usage: {} }
+        ? { text: cleanAbstract('Sonnet'), model: 'claude-sonnet-5-6', usage: {} }
         : { text: FLAGGED_TIER1, model: 'gemini-3.1-flash-lite', usage: {} };
     },
   });
@@ -2585,7 +2585,7 @@ test('lease: runModelAbstraction awaits modelCallGuard before every call and let
     model: 'gemini-3.1-flash-lite',
     maxTokens: 100,
     payloadBytes: 10,
-    escalationModel: 'claude-sonnet-5-5',
+    escalationModel: 'claude-sonnet-5-6',
     escalationMaxTokens: 100,
   };
   const modelClient = async req => {
@@ -2827,7 +2827,7 @@ test('Bundle B: solo Gemini non-CSV abstraction sends SOLO_ABSTRACT_RESPONSE_SCH
       modelClient: async req => {
         requests.push(req);
         if (req.escalation) {
-          return { text: cleanAbstract('Escalated verified.'), model: 'claude-sonnet-5-5', usage: { input_tokens: 40, output_tokens: 30 } };
+          return { text: cleanAbstract('Escalated verified.'), model: 'claude-sonnet-5-6', usage: { input_tokens: 40, output_tokens: 30 } };
         }
         return {
           text: JSON.stringify({
@@ -2860,7 +2860,7 @@ test('Bundle B: solo Gemini non-CSV abstraction sends SOLO_ABSTRACT_RESPONSE_SCH
     assert(requests[0].responseSchema?.type === 'object', `Expected object responseSchema on solo Gemini call, got ${JSON.stringify(requests[0].responseSchema)}`);
     assert(requests[0].responseSchema.required.includes('grantor') && requests[0].responseSchema.required.includes('fractionConveyed'), 'Solo schema must require template fields');
     assert(!('responseSchema' in requests[1]), 'Claude escalation must not receive responseSchema');
-    assert(store.abstracts.get('chk_solo_schema').modelUsed === 'claude-sonnet-5-5', 'Expected escalated result saved');
+    assert(store.abstracts.get('chk_solo_schema').modelUsed === 'claude-sonnet-5-6', 'Expected escalated result saved');
   } finally {
     if (prevEsc === undefined) delete process.env.ABSTRACTION_ESCALATION_ENABLED;
     else process.env.ABSTRACTION_ESCALATION_ENABLED = prevEsc;

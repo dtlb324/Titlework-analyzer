@@ -18,7 +18,7 @@ import {
 } from '../api/_lib/synthesis.js';
 
 function parseArgs(argv) {
-  const args = { jobId: null, outDir: null, geminiModel: 'gemini-2.5-pro', sonnetModel: 'claude-sonnet-5-5', geminiThinkingLevel: null };
+  const args = { jobId: null, outDir: null, geminiModel: 'gemini-2.5-pro', sonnetModel: 'claude-sonnet-5-6', geminiThinkingLevel: null };
   for (let i = 2; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--job-id') args.jobId = argv[++i];
@@ -40,7 +40,7 @@ Options:
   --job-id <id>                 Completed or abstracted job (abstracts required)
   --out-dir <path>              Output directory (default: eval/compare/<jobId>-<ts>)
   --gemini-model <id>           Default: gemini-2.5-pro
-  --sonnet-model <id>           Default: claude-sonnet-5-5
+  --sonnet-model <id>           Default: claude-sonnet-5-6
   --gemini-thinking-level <lvl> Gemini 3: minimal|low|medium|high (default minimal).
                                 gemini-helium: minimal|low|medium|high|xhigh (default low).
                                 Gemini 4: low|medium|high, plus xhigh on gemini-4-hydrogen only

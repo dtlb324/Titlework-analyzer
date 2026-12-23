@@ -110,7 +110,7 @@ function makeStore({ docCount = 1, failedChunks = [], listFailedChunks } = {}) {
 
 const sse = payload => `data: ${typeof payload === 'string' ? payload : JSON.stringify(payload)}\n\n`;
 function routerStream(mode, text) {
-  let wire = sse({ model: 'anthropic/claude-sonnet-5.5', choices: [{ index: 0, delta: { content: text } }] });
+  let wire = sse({ model: 'anthropic/claude-sonnet-5.6', choices: [{ index: 0, delta: { content: text } }] });
   if (mode === 'error') wire += sse({ error: { code: 502, message: 'provider failed mid-stream' } });
   if (mode === 'normal' || mode === 'length') {
     wire += sse({ choices: [{ index: 0, delta: {}, finish_reason: mode === 'length' ? 'length' : 'stop' }], usage: { prompt_tokens: 100, completion_tokens: 90 } });
@@ -218,7 +218,7 @@ test('finding 5: an incomplete OpenRouter final merge without the preview callba
 });
 
 function anthropicJson(text, stopReason) {
-  return Response.json({ model: 'claude-sonnet-5-5', content: [{ type: 'text', text }], stop_reason: stopReason, usage: { input_tokens: 100, output_tokens: 8000 } });
+  return Response.json({ model: 'claude-sonnet-5-6', content: [{ type: 'text', text }], stop_reason: stopReason, usage: { input_tokens: 100, output_tokens: 8000 } });
 }
 const anthropicEnv = { ANTHROPIC_API_KEY: 'fixture-not-a-real-key' };
 
@@ -242,7 +242,7 @@ test('finding 6: an OpenRouter length stop on a single document is not saved as 
       globalThis.fetch = async () => {
         calls += 1;
         if (streamed) return routerStream('length', OPINION);
-        return Response.json({ model: 'anthropic/claude-sonnet-5.5', choices: [{ message: { content: OPINION }, finish_reason: 'length' }], usage: { prompt_tokens: 100, completion_tokens: 8000 } });
+        return Response.json({ model: 'anthropic/claude-sonnet-5.6', choices: [{ message: { content: OPINION }, finish_reason: 'length' }], usage: { prompt_tokens: 100, completion_tokens: 8000 } });
       };
       const store = makeStore();
       const out = await processSynthesisJob('job_probe', { store, config: { maxTokens: streamed ? 16000 : 8000, maxAttempts: 3 }, workerId: 'probe', budgetMs: 5000 });
@@ -262,7 +262,7 @@ test('finding 6: a truncated multi-document pass still takes the existing split 
       kinds.push(partial ? 'partial' : kinds.length === 0 ? 'full-truncated' : 'merge');
       const text = partial ? SEGMENT : OPINION;
       const finish = kinds.length === 1 ? 'length' : 'stop';
-      return Response.json({ model: 'anthropic/claude-sonnet-5.5', choices: [{ message: { content: text }, finish_reason: finish }], usage: { prompt_tokens: 10, completion_tokens: 10 } });
+      return Response.json({ model: 'anthropic/claude-sonnet-5.6', choices: [{ message: { content: text }, finish_reason: finish }], usage: { prompt_tokens: 10, completion_tokens: 10 } });
     };
     const store = makeStore({ docCount: 2 });
     const out = await processSynthesisJob('job_probe', { store, config: { maxAttempts: 1 }, workerId: 'probe', budgetMs: 5000 });
@@ -278,7 +278,7 @@ test('finding 6: truncation-driven splitting is capped at one level, so a docume
       let calls = 0;
       globalThis.fetch = async () => {
         calls++;
-        return Response.json({ model: 'anthropic/claude-sonnet-5.5', choices: [{ message: { content: SEGMENT }, finish_reason: 'length' }], usage: { prompt_tokens: 10, completion_tokens: 10 } });
+        return Response.json({ model: 'anthropic/claude-sonnet-5.6', choices: [{ message: { content: SEGMENT }, finish_reason: 'length' }], usage: { prompt_tokens: 10, completion_tokens: 10 } });
       };
       const store = makeStore({ docCount });
       const out = await processSynthesisJob('job_probe', { store, config: { maxAttempts: 1 }, workerId: 'probe', budgetMs: 5000 });
@@ -296,7 +296,7 @@ test('finding 6: a truncated final merge fails closed and its streamed preview i
       systems.push(request.system === PARTIAL_SYNTHESIS_PROMPT ? 'partial' : 'final');
       if (request.system === PARTIAL_SYNTHESIS_PROMPT) return { text: SEGMENT, model: 'gemini-3.1-flash-lite', usage: {}, stopReason: 'end_turn' };
       if (request.onDelta) await request.onDelta(OPINION, OPINION);
-      return { text: OPINION, model: 'claude-sonnet-5-5', usage: { input_tokens: 5, output_tokens: 5 }, stopReason: 'max_tokens' };
+      return { text: OPINION, model: 'claude-sonnet-5-6', usage: { input_tokens: 5, output_tokens: 5 }, stopReason: 'max_tokens' };
     };
     const store = makeStore({ docCount: 2 });
     const out = await processSynthesisJob('job_probe', { store, modelClient, config: { chunkSize: 1, maxAttempts: 1 }, streamFinalOpinion: true, workerId: 'probe', budgetMs: 5000 });
@@ -315,7 +315,7 @@ test('finding 6: a repair retry that stops at max_tokens is not accepted as the 
       { text: OPINION, stopReason: 'max_tokens' },
     ];
     let calls = 0;
-    const modelClient = async () => ({ ...responses[calls++], model: 'claude-sonnet-5-5', usage: {} });
+    const modelClient = async () => ({ ...responses[calls++], model: 'claude-sonnet-5-6', usage: {} });
     const store = makeStore();
     const out = await processSynthesisJob('job_probe', { store, modelClient, config: { maxAttempts: 3 }, workerId: 'probe', budgetMs: 5000 });
     assertStrict.equal(calls, 2, 'one initial call plus the existing repair call; nothing more');
@@ -330,7 +330,7 @@ const failedChunk = { id: 'c_failed', documentId: 'd_failed', chunkOrder: 9, ori
 
 test('finding 7: a failed-document lookup error stops a single-pass save instead of reading as no failures', async () => {
   await withEnvironment({}, async () => {
-    const modelClient = async () => ({ text: OPINION, model: 'claude-sonnet-5-5', usage: {}, stopReason: 'end_turn' });
+    const modelClient = async () => ({ text: OPINION, model: 'claude-sonnet-5-6', usage: {}, stopReason: 'end_turn' });
     const store = makeStore({ failedChunks: [failedChunk], listFailedChunks: lookupFailure });
     await assertStrict.rejects(
       processSynthesisJob('job_probe', { store, modelClient, config: { maxAttempts: 1 }, workerId: 'probe', budgetMs: 5000 }),
@@ -346,7 +346,7 @@ test('finding 7: a failed-document lookup error stops a multi-segment merge befo
     const modelClient = async request => {
       if (request.system === PARTIAL_SYNTHESIS_PROMPT) return { text: SEGMENT, model: 'gemini-3.1-flash-lite', usage: {}, stopReason: 'end_turn' };
       finalCalls += 1;
-      return { text: OPINION, model: 'claude-sonnet-5-5', usage: {}, stopReason: 'end_turn' };
+      return { text: OPINION, model: 'claude-sonnet-5-6', usage: {}, stopReason: 'end_turn' };
     };
     const store = makeStore({ docCount: 2, failedChunks: [failedChunk], listFailedChunks: lookupFailure });
     await assertStrict.rejects(
@@ -368,7 +368,7 @@ test('finding 7: a failed-document lookup error stops the degraded and all-faile
           if (segmentCalls > goodSegments) { const err = new Error('bad request'); err.status = 400; throw err; }
           return { text: SEGMENT, model: 'gemini-3.1-flash-lite', usage: {}, stopReason: 'end_turn' };
         }
-        return { text: OPINION, model: 'claude-sonnet-5-5', usage: {}, stopReason: 'end_turn' };
+        return { text: OPINION, model: 'claude-sonnet-5-6', usage: {}, stopReason: 'end_turn' };
       };
       const store = makeStore({ docCount: 2, failedChunks: [failedChunk], listFailedChunks: lookupFailure });
       await assertStrict.rejects(
@@ -383,7 +383,7 @@ test('finding 7: a failed-document lookup error stops the degraded and all-faile
 
 test('finding 7: a readable failed-document list still produces a partial_failed result naming the document', async () => {
   await withEnvironment({}, async () => {
-    const modelClient = async () => ({ text: OPINION, model: 'claude-sonnet-5-5', usage: {}, stopReason: 'end_turn' });
+    const modelClient = async () => ({ text: OPINION, model: 'claude-sonnet-5-6', usage: {}, stopReason: 'end_turn' });
     const store = makeStore({ failedChunks: [failedChunk] });
     const out = await processSynthesisJob('job_probe', { store, modelClient, config: { maxAttempts: 1 }, workerId: 'probe', budgetMs: 5000 });
     assertStrict.equal(out.result.status, 'partial_failed');
@@ -437,7 +437,7 @@ async function runQueuedSegments({ cancelDuringCall }) {
   const store = makeStore({ docCount: 4 });
   let calls = 0;
   const modelClient = async request => {
-    if (request.system !== PARTIAL_SYNTHESIS_PROMPT) return { text: OPINION, model: 'claude-sonnet-5-5', usage: {}, stopReason: 'end_turn' };
+    if (request.system !== PARTIAL_SYNTHESIS_PROMPT) return { text: OPINION, model: 'claude-sonnet-5-6', usage: {}, stopReason: 'end_turn' };
     calls += 1;
     if (calls === cancelDuringCall) store.job.status = 'canceled';
     return { text: SEGMENT, model: 'gemini-3.1-flash-lite', usage: {}, stopReason: 'end_turn' };
@@ -735,7 +735,7 @@ test('recombine recovery: a retryable error on the single-pass retry fails close
       if (kind === 'recombine' && kinds.includes('recombine')) kind = 'retry';
       kinds.push(kind);
       if (kind === 'retry') throw Object.assign(new Error('upstream overloaded'), { status: 529 });
-      return { text: kind === 'half' ? SEGMENT : OPINION, model: 'claude-sonnet-5-5', usage: {}, stopReason: kind === 'half' ? 'end_turn' : 'max_tokens' };
+      return { text: kind === 'half' ? SEGMENT : OPINION, model: 'claude-sonnet-5-6', usage: {}, stopReason: kind === 'half' ? 'end_turn' : 'max_tokens' };
     };
     const store = makeStore({ docCount: 2 });
     const out = await processSynthesisJob('job_probe', { store, modelClient, config: { maxAttempts: 3 }, workerId: 'probe', budgetMs: 5000 });
@@ -756,7 +756,7 @@ test('recombine recovery: a single-pass recombine that truncates is retried once
       if (kind === 'recombine' && calls.some(c => c.kind === 'recombine')) kind = 'retry';
       calls.push({ kind, maxTokens: request.maxTokens });
       const truncated = kind === 'original' || kind === 'recombine';
-      return { text: kind === 'half' ? SEGMENT : OPINION, model: 'claude-sonnet-5-5', usage: { input_tokens: 1, output_tokens: OUTPUT[kind] }, stopReason: truncated ? 'max_tokens' : 'end_turn' };
+      return { text: kind === 'half' ? SEGMENT : OPINION, model: 'claude-sonnet-5-6', usage: { input_tokens: 1, output_tokens: OUTPUT[kind] }, stopReason: truncated ? 'max_tokens' : 'end_turn' };
     };
     const store = makeStore({ docCount: 2 });
     const out = await processSynthesisJob('job_probe', { store, modelClient, config: { maxAttempts: 1, maxTokens: 8000 }, workerId: 'probe', budgetMs: 5000 });
@@ -780,7 +780,7 @@ test('recombine recovery: a single-pass result lists the segment recovery warnin
       const kind = callKind(request);
       if (kind === 'recombine') recombines += 1;
       const truncated = kind === 'original' || (kind === 'recombine' && recombines === 1);
-      return { text: kind === 'half' ? SEGMENT : OPINION, model: 'claude-sonnet-5-5', usage: {}, stopReason: truncated ? 'max_tokens' : 'end_turn' };
+      return { text: kind === 'half' ? SEGMENT : OPINION, model: 'claude-sonnet-5-6', usage: {}, stopReason: truncated ? 'max_tokens' : 'end_turn' };
     };
     const store = makeStore({ docCount: 2 });
     const out = await processSynthesisJob('job_probe', { store, modelClient, config: { maxAttempts: 1, maxTokens: 8000 }, workerId: 'probe', budgetMs: 5000 });
@@ -797,7 +797,7 @@ test('recombine recovery: a four-document single-pass recombine that truncates i
       if (kind === 'recombine' && calls.some(call => call.kind === 'recombine')) kind = 'retry';
       calls.push({ kind, maxTokens: request.maxTokens });
       const truncated = kind === 'original' || kind === 'recombine';
-      return { text: kind === 'half' ? SEGMENT : OPINION, model: 'claude-sonnet-5-5', usage: {}, stopReason: truncated ? 'max_tokens' : 'end_turn' };
+      return { text: kind === 'half' ? SEGMENT : OPINION, model: 'claude-sonnet-5-6', usage: {}, stopReason: truncated ? 'max_tokens' : 'end_turn' };
     };
     const store = makeStore({ docCount: 4 });
     const out = await processSynthesisJob('job_probe', { store, modelClient, config: { maxAttempts: 1, maxTokens: 8000 }, workerId: 'probe', budgetMs: 5000 });
@@ -822,7 +822,7 @@ test('recombine recovery: a single-pass nested recombine that truncates fails wi
         throw Object.assign(new Error('payload too large'), { status: 413 });
       }
       const truncated = kind === 'recombine' || (kind === 'half' && text.includes('deed2.pdf') && text.includes('deed3.pdf'));
-      return { text: kind === 'half' ? SEGMENT : OPINION, model: 'claude-sonnet-5-5', usage: {}, stopReason: truncated ? 'max_tokens' : 'end_turn' };
+      return { text: kind === 'half' ? SEGMENT : OPINION, model: 'claude-sonnet-5-6', usage: {}, stopReason: truncated ? 'max_tokens' : 'end_turn' };
     };
     const store = makeStore({ docCount: 4 });
     await processSynthesisJob('job_probe', { store, modelClient, config: { maxAttempts: 1, maxTokens: 8000 }, workerId: 'probe', budgetMs: 5000 });
@@ -846,7 +846,7 @@ test('recombine recovery: a single-pass retry that also truncates fails closed a
     const modelClient = async request => {
       const kind = callKind(request);
       kinds.push(kind);
-      return { text: kind === 'half' ? SEGMENT : OPINION, model: 'claude-sonnet-5-5', usage: {}, stopReason: kind === 'half' ? 'end_turn' : 'max_tokens' };
+      return { text: kind === 'half' ? SEGMENT : OPINION, model: 'claude-sonnet-5-6', usage: {}, stopReason: kind === 'half' ? 'end_turn' : 'max_tokens' };
     };
     const store = makeStore({ docCount: 2 });
     const out = await processSynthesisJob('job_probe', { store, modelClient, config: { maxAttempts: 3 }, workerId: 'probe', budgetMs: 5000 });
@@ -869,7 +869,7 @@ test('recombine recovery: the single-pass retry above 8192 tokens takes the Open
       requests.push({ kind, stream: body.stream === true, maxTokens: body.max_tokens });
       if (body.stream) return routerStream('normal', OPINION);
       const finish = kind === 'half' ? 'stop' : 'length';
-      return Response.json({ model: 'anthropic/claude-sonnet-5.5', choices: [{ message: { content: kind === 'half' ? SEGMENT : OPINION }, finish_reason: finish }], usage: { prompt_tokens: 10, completion_tokens: 10 } });
+      return Response.json({ model: 'anthropic/claude-sonnet-5.6', choices: [{ message: { content: kind === 'half' ? SEGMENT : OPINION }, finish_reason: finish }], usage: { prompt_tokens: 10, completion_tokens: 10 } });
     };
     const store = makeStore({ docCount: 2 });
     const out = await processSynthesisJob('job_probe', { store, config: { maxAttempts: 1, maxTokens: 8000 }, workerId: 'probe', budgetMs: 5000 });
@@ -887,7 +887,7 @@ test('segment lease: a single-pass segment renews its lease before every paid ca
       const kind = callKind(request);
       if (kind === 'recombine') recombines += 1;
       const truncated = kind === 'original' || (kind === 'recombine' && recombines === 1);
-      return { text: kind === 'half' ? SEGMENT : OPINION, model: 'claude-sonnet-5-5', usage: {}, stopReason: truncated ? 'max_tokens' : 'end_turn' };
+      return { text: kind === 'half' ? SEGMENT : OPINION, model: 'claude-sonnet-5-6', usage: {}, stopReason: truncated ? 'max_tokens' : 'end_turn' };
     };
     const store = makeStore({ docCount: 2 });
     const out = await processSynthesisJob('job_probe', {
@@ -911,7 +911,7 @@ test('segment lease: a lost lease stops the chain before the larger retry is pai
       kinds.push(kind);
       if (kind === 'recombine') store.reassignSegment('seg_0', 'other_worker');
       const truncated = kind === 'original' || kind === 'recombine';
-      return { text: kind === 'half' ? SEGMENT : OPINION, model: 'claude-sonnet-5-5', usage: {}, stopReason: truncated ? 'max_tokens' : 'end_turn' };
+      return { text: kind === 'half' ? SEGMENT : OPINION, model: 'claude-sonnet-5-6', usage: {}, stopReason: truncated ? 'max_tokens' : 'end_turn' };
     };
     store = makeStore({ docCount: 2 });
     const failMarks = [];
@@ -933,7 +933,7 @@ test('segment lease: a renewal DB error does not split or re-bill a healthy segm
     const kinds = [];
     const modelClient = async request => {
       kinds.push(callKind(request));
-      return { text: OPINION, model: 'claude-sonnet-5-5', usage: {}, stopReason: 'end_turn' };
+      return { text: OPINION, model: 'claude-sonnet-5-6', usage: {}, stopReason: 'end_turn' };
     };
     const store = makeStore({ docCount: 2 });
     const renew = store.renewSynthesisSegmentLease;
@@ -956,7 +956,7 @@ test('segment lease: a renewal DB error mid-chain does not re-run the paid split
     const modelClient = async request => {
       const kind = callKind(request);
       kinds.push(kind);
-      return { text: kind === 'half' ? SEGMENT : OPINION, model: 'claude-sonnet-5-5', usage: {}, stopReason: kind === 'original' ? 'max_tokens' : 'end_turn' };
+      return { text: kind === 'half' ? SEGMENT : OPINION, model: 'claude-sonnet-5-6', usage: {}, stopReason: kind === 'original' ? 'max_tokens' : 'end_turn' };
     };
     const store = makeStore({ docCount: 2 });
     const renew = store.renewSynthesisSegmentLease;
@@ -979,7 +979,7 @@ test('segment lease: the repair call renews the lease and stops when it is lost'
     const modelClient = async () => {
       calls += 1;
       store.reassignSegment('seg_0', 'other_worker');
-      return { text: 'I cannot help with that.', model: 'claude-sonnet-5-5', usage: {}, stopReason: 'end_turn' };
+      return { text: 'I cannot help with that.', model: 'claude-sonnet-5-6', usage: {}, stopReason: 'end_turn' };
     };
     store = makeStore({ docCount: 2 });
     const out = await processSynthesisJob('job_probe', { store, modelClient, config: { maxAttempts: 3, maxTokens: 8000 }, workerId: 'probe', budgetMs: 5000 });
@@ -1000,7 +1000,7 @@ test('segment lease: a lease lost before a half call stops the split', async () 
       const kind = callKind(request);
       kinds.push(kind);
       if (kind === 'original') store.reassignSegment('seg_0', 'other_worker');
-      return { text: kind === 'half' ? SEGMENT : OPINION, model: 'claude-sonnet-5-5', usage: {}, stopReason: kind === 'original' ? 'max_tokens' : 'end_turn' };
+      return { text: kind === 'half' ? SEGMENT : OPINION, model: 'claude-sonnet-5-6', usage: {}, stopReason: kind === 'original' ? 'max_tokens' : 'end_turn' };
     };
     store = makeStore({ docCount: 2 });
     const out = await processSynthesisJob('job_probe', { store, modelClient, config: { maxAttempts: 3, maxTokens: 8000 }, workerId: 'probe', budgetMs: 5000 });

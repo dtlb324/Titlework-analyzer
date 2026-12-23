@@ -89,7 +89,7 @@ test('BUG-25: provider errors carry Retry-After so the backoff can honor it', as
   });
   try {
     await withEnv({ ANTHROPIC_API_KEY: 'test-key', MODEL_PROVIDER: undefined }, async () => {
-      const err = await invokeModel({ model: 'claude-sonnet-5-5', maxTokens: 100, system: 's', messages: [{ role: 'user', content: 'q' }] })
+      const err = await invokeModel({ model: 'claude-sonnet-5-6', maxTokens: 100, system: 's', messages: [{ role: 'user', content: 'q' }] })
         .then(() => null, e => e);
       assert.ok(err, 'expected the 429 to throw');
       assert.equal(err.status, 429);

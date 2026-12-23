@@ -1787,18 +1787,18 @@ test('effectiveSynthesisChunkSize enlarges segments for bulk jobs', () => {
 test('resolveFinalSynthesisModel keeps Sonnet for final title opinions', () => {
   const previous = process.env.SYNTHESIS_MODEL;
   process.env.SYNTHESIS_MODEL = 'gemini-2.5-pro';
-  assert(resolveFinalSynthesisModel() === 'claude-sonnet-5-5', 'Gemini SYNTHESIS_MODEL must not be used for final opinions');
+  assert(resolveFinalSynthesisModel() === 'claude-sonnet-5-6', 'Gemini SYNTHESIS_MODEL must not be used for final opinions');
   process.env.SYNTHESIS_MODEL = 'claude-haiku-4-5';
-  assert(resolveFinalSynthesisModel() === 'claude-sonnet-5-5', 'Haiku SYNTHESIS_MODEL must not be used for final opinions');
-  process.env.SYNTHESIS_MODEL = 'claude-sonnet-5-5';
-  assert(resolveFinalSynthesisModel() === 'claude-sonnet-5-5', 'Sonnet 5.5 should be honored');
+  assert(resolveFinalSynthesisModel() === 'claude-sonnet-5-6', 'Haiku SYNTHESIS_MODEL must not be used for final opinions');
+  process.env.SYNTHESIS_MODEL = 'claude-sonnet-5-6';
+  assert(resolveFinalSynthesisModel() === 'claude-sonnet-5-6', 'Sonnet 5.6 should be honored');
   if (previous) process.env.SYNTHESIS_MODEL = previous;
   else delete process.env.SYNTHESIS_MODEL;
 });
 
 test('getSynthesisConfig uses Sonnet for final merge model', () => {
   const config = getSynthesisConfig();
-  assert(config.model === 'claude-sonnet-5-5', `Expected Sonnet 5.5 final model, got ${config.model}`);
+  assert(config.model === 'claude-sonnet-5-6', `Expected Sonnet 5.6 final model, got ${config.model}`);
 });
 
 test('resolvePartialSynthesisModel uses Gemini Helium for segment work', () => {
@@ -2133,7 +2133,7 @@ test('a stale merge writer cannot republish a recoverable preview after a re-pla
     const end = jobsSource.indexOf('\n    },', start) + 6;
     store[name] = runInNewContext(`({ ${jobsSource.slice(start, end)} })`, { ensureSchema: async () => {}, sql })[name];
   }
-  const oldWriter = createWriter(store, 'job_test_1', 'claude-sonnet-5-5', { planId: activePlan, mergeWorkerId: activeWorker });
+  const oldWriter = createWriter(store, 'job_test_1', 'claude-sonnet-5-6', { planId: activePlan, mergeWorkerId: activeWorker });
   await oldWriter.begin();
   const opinion = goodFinalOpinion('Old plan opinion.');
   await oldWriter.onDelta(opinion, opinion);
@@ -2147,7 +2147,7 @@ test('a stale merge writer cannot republish a recoverable preview after a re-pla
   activeWorker = 'worker_old';
   await oldWriter.complete();
   assert(preview === null, 'Expected plan identity to guard against reusing a worker id on a new plan');
-  const newWriter = createWriter(store, 'job_test_1', 'claude-sonnet-5-5', { planId: activePlan, mergeWorkerId: activeWorker });
+  const newWriter = createWriter(store, 'job_test_1', 'claude-sonnet-5-6', { planId: activePlan, mergeWorkerId: activeWorker });
   await newWriter.begin();
   await newWriter.onDelta(opinion, opinion);
   await newWriter.complete();
@@ -2432,7 +2432,7 @@ test('priority 8: production synthesis caps default to 8000 / 5000 and 50- vs 60
     console.log = (...args) => { singleLogs.push(args.map(a => (typeof a === 'string' ? a : JSON.stringify(a))).join(' ')); };
     globalThis.__TITLE_ANALYZER_SYNTHESIS_MODEL_CLIENT__ = async request => {
       singleRequests.push(request);
-      return { text: goodFinalOpinion('50-doc single pass complete.'), model: 'claude-sonnet-5-5', usage: { input_tokens: 100, output_tokens: 200 } };
+      return { text: goodFinalOpinion('50-doc single pass complete.'), model: 'claude-sonnet-5-6', usage: { input_tokens: 100, output_tokens: 200 } };
     };
     const store50 = createMemoryPhase5Store({ abstracts: manyAbstracts(50) });
     const res50 = await processSynthesisJob('job_test_1', { store: store50, budgetMs: 120_000, batchLimit: 20, config: { chunkSize: 50 } });
@@ -2453,7 +2453,7 @@ test('priority 8: production synthesis caps default to 8000 / 5000 and 50- vs 60
         partialRequests.push(request);
         return { text: goodSegmentSummary(partialRequests.length - 1), model: 'gemini-3.1-flash-lite', usage: { input_tokens: 50, output_tokens: 100 } };
       }
-      return { text: goodFinalOpinion('60-doc merge complete.'), model: 'claude-sonnet-5-5', usage: { input_tokens: 200, output_tokens: 400 } };
+      return { text: goodFinalOpinion('60-doc merge complete.'), model: 'claude-sonnet-5-6', usage: { input_tokens: 200, output_tokens: 400 } };
     };
     const store60 = createMemoryPhase5Store({ abstracts: manyAbstracts(60) });
     let batch60 = null;

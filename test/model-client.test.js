@@ -23,9 +23,9 @@ function test(name, fn) {
   tests.push({ name, fn });
 }
 
-test('OpenRouter maps claude-sonnet-5-5 to anthropic/claude-sonnet-5.5', () => {
-  const req = buildOpenRouterRequestBody({ model: 'claude-sonnet-5-5', maxTokens: 100, messages: [] });
-  assert(req.model === 'anthropic/claude-sonnet-5.5', `Expected dotted OpenRouter slug, got ${req.model}`);
+test('OpenRouter maps claude-sonnet-5-6 to anthropic/claude-sonnet-5.6', () => {
+  const req = buildOpenRouterRequestBody({ model: 'claude-sonnet-5-6', maxTokens: 100, messages: [] });
+  assert(req.model === 'anthropic/claude-sonnet-5.6', `Expected dotted OpenRouter slug, got ${req.model}`);
 });
 
 test('abstractionApiKeyError requires Gemini key for gemini models', () => {
@@ -66,7 +66,7 @@ test('OpenRouter stream frames preserve results and callback order with or witho
   const frames = [
     ': keepalive',
     'data: invalid JSON',
-    'data: {"model":"anthropic/claude-sonnet-5.5","choices":[{"delta":{"content":"Hello"}}],"usage":{"prompt_tokens":12}}',
+    'data: {"model":"anthropic/claude-sonnet-5.6","choices":[{"delta":{"content":"Hello"}}],"usage":{"prompt_tokens":12}}',
     'data: {"choices":[{"delta":{"content":" world"},"finish_reason":"stop"}],"usage":{"completion_tokens":3}}',
   ];
   const previousNow = Date.now;
@@ -88,7 +88,7 @@ test('OpenRouter stream frames preserve results and callback order with or witho
           onEvent: event => callbacks.push(['event', event]),
         });
         assertStrict.deepEqual(result, {
-          text: 'Hello world', model: 'anthropic/claude-sonnet-5.5',
+          text: 'Hello world', model: 'anthropic/claude-sonnet-5.6',
           usage: { input_tokens: 12, output_tokens: 3 }, stopReason: 'stop', firstDeltaAt: 12345,
         });
         assertStrict.deepEqual(callbacks.map(([kind]) => kind), ['delta', 'event', 'delta', 'event']);
@@ -211,7 +211,7 @@ test('Anthropic requests send anthropic-version 2026-10-21 and no sampling param
       body: new Response(wire).body,
     };
   };
-  const request = { model: 'claude-sonnet-5-5', maxTokens: 100, system: 'system prompt', messages: [{ role: 'user', content: 'hello' }] };
+  const request = { model: 'claude-sonnet-5-6', maxTokens: 100, system: 'system prompt', messages: [{ role: 'user', content: 'hello' }] };
   try {
     await invokeAnthropicModel(request, { direct: true });
     await invokeAnthropicModelStream(request, { direct: true });
@@ -222,6 +222,7 @@ test('Anthropic requests send anthropic-version 2026-10-21 and no sampling param
   assertStrict.equal(sent.length, 2);
   for (const { headers, body } of sent) {
     assertStrict.equal(headers['anthropic-version'], '2026-10-21');
+    assertStrict.deepEqual(body.output_config, { effort: 'medium' });
     for (const key of ['temperature', 'top_p', 'top_k']) {
       assert(!(key in body), `2026-10-21 rejects ${key}`);
     }
