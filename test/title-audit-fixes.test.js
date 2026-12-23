@@ -1,0 +1,91 @@
+import assert from 'node:assert/strict';
+import { PDFDocument, StandardFonts } from 'pdf-lib';
+import { createPgliteSql } from './helpers/pglite-sql.js';
+import { disposeAll, jsonResponse, loadIndex, makeJobServer } from './helpers/browser-index-harness.js';
+import { createPostgresJobStore } from '../api/_lib/jobs.js';
+import { processSynthesisJob, PARTIAL_SYNTHESIS_PROMPT } from '../api/_lib/synthesis.js';
+import { validateCreateJobInput, validatePatchJobInput } from '../api/_lib/validators.js';
+
+const tests = [];
+const test = (name, fn) => tests.push({ name, fn });
+const { sql, db } = createPgliteSql();
+const store = createPostgresJobStore({ sql });
+const offline = async () => { throw new Error('offline'); };
+
+const opinionCiting = (...numbers) => `## CHAIN OF TITLE
+| # | Recording Ref |
+|---|---|
+${numbers.map(n => `| ${n} | Vol 1, Pg ${n} (Doc ${n}) |`).join('\n')}
+
+## FINAL OWNERSHIP DETERMINATION
+| Owner | Reconciled Interest | Royalty/NPRI | Subject To |
+|---|---|---|---|
+| B | 1/1 | | |
+
+## OPINION QUALIFICATIONS
+${'Verify all instruments. '.repeat(25)}`;
+const SEGMENT = `## CHAIN ROWS\n| Date | Doc Type | Grantor | Grantee |\n${'| 2001 | Deed | A | B |\n'.repeat(12)}## RUNNING BALANCE\n| B | 1/1 | |`;
+const reply = text => ({ text, model: 'fake', stopReason: 'end_turn', usage: {} });
+
+// docs: [{ name, chunks: [{ text } | { fail: true } | { pending: true }] }]
+async function addDocuments(jobId, docs, firstOrder = 0) {
+  let order = firstOrder;
+  const made = [];
+  for (const doc of docs) {
+    const row = await store.createDocument(jobId, {
+      originalFilename: doc.name, mediaType: 'application/pdf', sizeBytes: 10, pageStart: null, pageEnd: null,
+      splitFrom: null, fingerprint: doc.name, checksumSha256: null, uploadStatus: 'pending',
+    });
+    for (const [i, spec] of doc.chunks.entries()) {
+      const chunk = await store.createChunk(jobId, row.id, {
+        chunkOrder: order++, originalFilename: doc.name, mediaType: 'application/pdf', sizeBytes: 10,
+        pageStart: i * 3 + 1, pageEnd: i * 3 + 3, splitFrom: null,
+        fingerprint: spec.fingerprint || `${doc.name}:${i}`, checksumSha256: spec.checksum || null, uploadStatus: 'pending',
+      });
+      await store.updateChunk(jobId, chunk.id, { uploadStatus: 'uploaded', blobKey: chunk.blobKey, blobUrl: `gs://bucket/${chunk.blobKey}` });
+      made.push({ chunk, spec });
+    }
+  }
+  return made;
+}
+
+async function readChunks(jobId, made) {
+  for (const { chunk, spec } of made) {
+    if (spec.pending) continue;
+    await store.claimChunkForAbstraction(jobId, chunk.id, { workerId: 'w', leaseMs: 90_000 });
+    if (spec.fail) {
+      await store.markChunkAbstractionFailed(jobId, chunk.id, { errorType: 'invalid_request', errorMessage: 'unreadable', workerId: 'w' });
+    } else {
+      await store.saveDocumentAbstract({
+        jobId, documentId: chunk.documentId, chunkId: chunk.id, abstractText: spec.text, modelUsed: 'fake', payloadBytes: 1,
+        latencyMs: 1, inputTokens: 1, outputTokens: 1, status: 'completed', attemptCount: 1, workerId: 'w',
+      });
+    }
+  }
+}
+
+async function seedJob(docs, { tract = 'SE/4 Section 14', total = docs.length } = {}) {
+  const job = await store.createJob({ subjectTract: tract, contextNotes: '', totalDocuments: total });
+  const made = await addDocuments(job.id, docs);
+  assert.equal((await store.finalizeUploads(job.id)).ready, true);
+  await readChunks(job.id, made);
+  return { id: job.id, made };
+}
+
+const goodDocs = count => Array.from({ length: count }, (_, i) => ({ name: `deed-${i + 1}.pdf`, chunks: [{ text: `DOC TYPE: Deed\nGRANTOR: A${i + 1}` }] }));
+
+// --- tests ---
+
+// --- run ---
+for (const { name, fn } of tests) {
+  try {
+    await fn();
+    console.log(`ok - ${name}`);
+  } catch (err) {
+    process.exitCode = 1;
+    console.error(`not ok - ${name}`);
+    console.error(err);
+  }
+}
+disposeAll();
+await db.close();
