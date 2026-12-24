@@ -88,6 +88,7 @@ function rowToJob(row) {
     id: row.id,
     status: row.status,
     subjectTract: row.subject_tract,
+    jobName: row.job_name || null,
     contextNotes: row.context_notes,
     totalDocuments: row.total_documents,
     totalChunks: row.total_chunks ?? 0,
@@ -569,7 +570,7 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
         ? await sql`SELECT * FROM analysis_jobs WHERE id = ${id} LIMIT 1`
         : await sql`
           SELECT
-            id, status, subject_tract, context_notes,
+            id, status, subject_tract, job_name, context_notes,
             total_documents, total_chunks, completed_documents, failed_documents,
             completed_chunks, failed_chunks,
             abstract_chunk_total, abstract_chunk_completed, abstract_chunk_failed,
@@ -594,25 +595,30 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
         throw new JobApiError(`Job status changed concurrently from ${options.expectedStatus} to ${existing.status}.`, 409);
       }
       assertValidStatusTransition(existing.status, nextStatus);
+      const writesCounts = patch.completedDocuments != null || patch.failedDocuments != null;
       const writePatch = async base => {
         const completedAt = TERMINAL_STATUSES.has(nextStatus)
           ? (base.completedAt || new Date().toISOString())
           : null;
         const startedAt = base.startedAt || (nextStatus !== 'created' ? new Date().toISOString() : null);
+        // Write only the fields in the patch: another request may have changed the rest since the read.
         const rows = await sql`
           UPDATE analysis_jobs
           SET
-            subject_tract = ${patch.subjectTract === undefined ? base.subjectTract : patch.subjectTract},
+            job_name = CASE WHEN ${patch.jobName !== undefined}::boolean THEN ${patch.jobName ?? null}::text ELSE job_name END,
             status = ${nextStatus},
-            completed_documents = ${patch.completedDocuments ?? base.completedDocuments},
-            failed_documents = ${patch.failedDocuments ?? base.failedDocuments},
-            current_phase = ${patch.currentPhase ?? base.currentPhase},
-            error_message = ${patch.errorMessage === undefined ? base.errorMessage : patch.errorMessage},
+            completed_documents = COALESCE(${patch.completedDocuments ?? null}::integer, completed_documents),
+            failed_documents = COALESCE(${patch.failedDocuments ?? null}::integer, failed_documents),
+            current_phase = COALESCE(${patch.currentPhase ?? null}::text, current_phase),
+            error_message = CASE WHEN ${patch.errorMessage !== undefined}::boolean THEN ${patch.errorMessage ?? null}::text ELSE error_message END,
             started_at = ${startedAt},
             completed_at = ${completedAt},
             updated_at = now()
           WHERE id = ${id}
             AND status = ${base.status}
+            AND (NOT ${writesCounts}::boolean OR
+              COALESCE(${patch.completedDocuments ?? null}::integer, completed_documents)
+              + COALESCE(${patch.failedDocuments ?? null}::integer, failed_documents) <= total_documents)
           RETURNING *
         `;
         return rows[0] || null;
@@ -625,6 +631,9 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
         if (!row) {
           if (!isValidStatusTransition(latest.status, nextStatus)) {
             assertValidStatusTransition(latest.status, nextStatus);
+          }
+          if (writesCounts) {
+            throw new JobApiError('The job changed while this update was being saved, and its status or document counts no longer allow it. Reload the job and try again.', 409);
           }
           throw new JobApiError(`Job status changed concurrently from ${existing.status} to ${latest.status}.`, 409);
         }

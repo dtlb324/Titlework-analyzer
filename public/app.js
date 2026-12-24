@@ -285,7 +285,7 @@ DATE RECORDED: [date, "unrecorded", "not stated", or ILLEGIBLE - VERIFY MANUALLY
 RECORDING REF: [Vol/Page or instrument number, "unrecorded", "not stated", or ILLEGIBLE - VERIFY MANUALLY]
 GRANTOR: [exact name(s) as written, "not stated", or ILLEGIBLE - VERIFY MANUALLY]
 GRANTEE: [exact name(s) as written, "not applicable" if this instrument type has no grantee, "not stated", or ILLEGIBLE - VERIFY MANUALLY]
-LEGAL DESC: [quoted description, abbreviated if long - note survey type]
+LEGAL DESC: [full description quoted word for word, including every call, exception, reservation and "save and except" clause - never abbreviate - note survey type]
 SURFACE: [yes/no/unclear]
 MINERALS: [yes/no/unclear - fraction if stated]
 ROYALTY/NPRI: [yes/no - fraction if stated]
@@ -1262,6 +1262,14 @@ function formatRelative(iso) {
   return `${Math.round(diffSec / 86400)}d ago`;
 }
 
+const JOB_TITLE_MAX_CHARS = 160;
+const JOB_NAME_MAX_CHARS = 500;
+
+function jobDisplayName(job) {
+  const name = job.jobName || job.subjectTract || job.tractDescription || '';
+  return name.length > JOB_TITLE_MAX_CHARS ? `${name.slice(0, JOB_TITLE_MAX_CHARS - 1)}…` : name;
+}
+
 function renderJobHeader(job) {
   const el = document.getElementById('jobHeader');
   if (!el || !job) return;
@@ -1269,7 +1277,8 @@ function renderJobHeader(job) {
   if (jobNameEditor.jobId === job.id) return;
   if (jobNameEditor.jobId) jobNameEditor = { jobId: null };
   const info = statusInfo(job.status);
-  const title = job.subjectTract || job.tractDescription || `Job ${shortJobId(job.id)}`;
+  const tractText = job.subjectTract || job.tractDescription || '';
+  const title = jobDisplayName(job) || `Job ${shortJobId(job.id)}`;
   const hasDownloadableResult = job.status === 'complete' || job.status === 'partial_failed';
   const pdf = hasDownloadableResult ? jobPdfAvailability(job) : { ok: false, why: '' };
   el.innerHTML = `
@@ -1284,6 +1293,7 @@ function renderJobHeader(job) {
             Job <code>${esc(shortJobId(job.id))}</code> · created ${esc(formatRelative(job.createdAt))} ·
             updated ${esc(formatRelative(job.updatedAt))}
           </div>
+          ${tractText && tractText !== title ? `<div style="color:#64748b;font-size:.85rem;margin-top:.3rem">Subject tract: ${esc(tractText)}</div>` : ''}
         </div>
         <span class="status-badge ${info.badge}">${esc(info.label)}</span>
       </div>
@@ -1294,7 +1304,8 @@ function renderJobHeader(job) {
     </div>`;
   const renameBtn = document.getElementById('jobRenameBtn');
   if (renameBtn) {
-    renameBtn.onclick = () => renderJobNameEditor(job, title);
+    const editable = job.jobName || tractText || title;
+    renameBtn.onclick = () => renderJobNameEditor(job, editable.length <= JOB_NAME_MAX_CHARS ? editable : '');
   }
   const downloadBtn = document.getElementById('jobDownloadPdfBtn');
   if (downloadBtn && pdf.ok) {
@@ -1334,7 +1345,7 @@ function renderJobNameEditor(job, currentTitle) {
   block.innerHTML = `
     <label class="field-label job-name-label" for="jobNameInput">Job name</label>
     <div style="display:flex;align-items:center;gap:.5rem;flex-wrap:wrap">
-      <input id="jobNameInput" type="text" value="${esc(currentTitle)}" maxlength="500" aria-describedby="jobNameError" style="font-size:1.25rem;font-weight:700;padding:.42rem .55rem;border:1px solid #cbd5e1;border-radius:8px;min-width:min(420px, 80vw)" />
+      <input id="jobNameInput" type="text" value="${esc(currentTitle)}" maxlength="${JOB_NAME_MAX_CHARS}" aria-describedby="jobNameError" style="font-size:1.25rem;font-weight:700;padding:.42rem .55rem;border:1px solid #cbd5e1;border-radius:8px;min-width:min(420px, 80vw)" />
       <button class="btn-primary" id="jobNameSaveBtn" type="button" style="padding:.35rem .75rem;font-size:.82rem">Save</button>
       <button class="btn-secondary" id="jobNameCancelBtn" type="button" style="padding:.35rem .75rem;font-size:.82rem">Cancel</button>
     </div>
@@ -1384,7 +1395,7 @@ async function saveJobName(job, value) {
   const r = await fetchApiJson(`/api/jobs/${encodeURIComponent(job.id)}`, {
     method: 'PATCH',
     headers: getJobHeaders(),
-    body: JSON.stringify({ subjectTract: nextName }),
+    body: JSON.stringify({ jobName: nextName }),
   }, isJobPayloadFor(job.id));
   if (editor) editor.saving = false;
   if (r.kind === 'ok') {
@@ -2922,7 +2933,7 @@ function renderJobResults(job, result) {
     if (bar && animate && rdMotionAllowed()) bar.classList.add('rd-animate');
     const barDownload = document.getElementById('jobBarDownloadBtn');
     if (barDownload) {
-      const title = job.subjectTract || job.tractDescription || `Job ${shortJobId(job.id)}`;
+      const title = jobDisplayName(job) || `Job ${shortJobId(job.id)}`;
       barDownload.onclick = () => downloadPDF({ rootElement: document.getElementById('jobResults'), tractOverride: title });
     }
     renderJobFollowupHistory(job.id, opinionText);
@@ -3297,7 +3308,7 @@ function rememberRecentJob(job) {
   const list = loadRecentJobs().filter(entry => entry.id !== job.id);
   list.unshift({
     id: job.id,
-    tractDescription: job.subjectTract || job.tractDescription || '',
+    tractDescription: jobDisplayName(job),
     status: job.status || '',
     documentCount: job.totalDocuments || 0,
     lastViewedAt: Date.now(),
@@ -3824,7 +3835,7 @@ function renderResumeNotice(kind, job) {
   if (!kind || !job?.id) { el.innerHTML = ''; return; }
   const href = `#/job/${encodeURIComponent(job.id)}`;
   const total = Number(job.totalDocuments) || 0;
-  const details = [statusInfo(job.status).label, total ? `${total} document${total === 1 ? '' : 's'}` : '', job.name || job.subjectTract || '']
+  const details = [statusInfo(job.status).label, total ? `${total} document${total === 1 ? '' : 's'}` : '', jobDisplayName(job)]
     .filter(Boolean).map(esc).join(' · ');
   const dismiss = `<button type="button" class="btn-secondary" data-action="dismiss-resume-notice">Dismiss</button>`;
   if (kind === 'finished') {
@@ -5992,8 +6003,9 @@ async function rereadFlaggedPdfsAsHighDpi() {
       };
     }
     if (jobId) sessionAbstractsByJob.set(jobId, documentAbstracts.slice());
-    const tract = document.getElementById('tractDescription')?.value || '';
-    const ctx = document.getElementById('contextNotes')?.value || '';
+    // Use the job's own details, even when blank: the form may already hold another job's draft.
+    const tract = (jobId ? currentJobData.subjectTract : document.getElementById('tractDescription')?.value) || '';
+    const ctx = (jobId ? currentJobData.contextNotes : document.getElementById('contextNotes')?.value) || '';
     updateProgress(88, 'Re-synthesizing chain of title after high-DPI re-read...', null);
     const synthesis = await hierarchicalSynthesis(documentAbstracts, tract, ctx, status => {
       updateProgress(92, status, null);
@@ -6134,8 +6146,8 @@ async function rereadJobPdfsAsHighDpi(job) {
     if (isHomeRunJob(job.id)) {
       documentAbstracts = mergedAbstracts.slice();
     }
-    const tract = job.subjectTract || job.tractDescription || document.getElementById('tractDescription')?.value || '';
-    const ctx = job.contextNotes || document.getElementById('contextNotes')?.value || '';
+    const tract = job.subjectTract || job.tractDescription || '';
+    const ctx = job.contextNotes || '';
     const synthesis = await hierarchicalSynthesis(mergedAbstracts, tract, ctx, () => {});
     const totalDocs = job.totalDocuments || sourceFiles.length || mergedAbstracts.length;
     const remainingFailed = Math.max(0, totalDocs - mergedAbstracts.length);

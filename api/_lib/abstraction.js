@@ -124,7 +124,7 @@ DATE RECORDED: [date, "unrecorded", "not stated", or ILLEGIBLE - VERIFY MANUALLY
 RECORDING REF: [Vol/Page or instrument number, "unrecorded", "not stated", or ILLEGIBLE - VERIFY MANUALLY]
 GRANTOR: [exact name(s) as written, "not stated", or ILLEGIBLE - VERIFY MANUALLY]
 GRANTEE: [exact name(s) as written, "not applicable" if this instrument type has no grantee, "not stated", or ILLEGIBLE - VERIFY MANUALLY]
-LEGAL DESC: [quoted description, abbreviated if long - note survey type]
+LEGAL DESC: [full description quoted word for word, including every call, exception, reservation and "save and except" clause - never abbreviate - note survey type]
 SURFACE: [yes/no/unclear]
 MINERALS: [yes/no/unclear - fraction if stated]
 ROYALTY/NPRI: [yes/no - fraction if stated]

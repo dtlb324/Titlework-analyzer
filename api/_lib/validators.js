@@ -180,6 +180,17 @@ export function hasRawPayloadFields(value) {
   return false;
 }
 
+export const MAX_SUBJECT_TRACT_CHARS = 20_000;
+export const MAX_CONTEXT_NOTES_CHARS = 10_000;
+export const MAX_JOB_NAME_CHARS = 500;
+
+function tooLongReason(value, maxLength, label) {
+  const length = typeof value === 'string' ? value.trim().length : 0;
+  return length > maxLength
+    ? `${label} is ${length} characters. The limit is ${maxLength}. Shorten it and try again.`
+    : null;
+}
+
 function truncateText(value, maxLength) {
   if (typeof value !== 'string') return null;
   const trimmed = value.trim();
@@ -241,11 +252,15 @@ export function validateCreateJobInput(input) {
   if (!Number.isInteger(totalDocuments) || totalDocuments < 0 || totalDocuments > MAX_TOTAL_DOCUMENTS) {
     return { valid: false, reason: `totalDocuments must be an integer from 0 to ${MAX_TOTAL_DOCUMENTS}.` };
   }
+  const subjectTract = input.subjectTract ?? input.tractDescription;
+  const tooLong = tooLongReason(subjectTract, MAX_SUBJECT_TRACT_CHARS, 'Subject tract')
+    || tooLongReason(input.contextNotes, MAX_CONTEXT_NOTES_CHARS, 'Additional context');
+  if (tooLong) return { valid: false, reason: tooLong };
   return {
     valid: true,
     value: {
-      subjectTract: truncateText(input.subjectTract ?? input.tractDescription, 500),
-      contextNotes: truncateText(input.contextNotes, 2000),
+      subjectTract: truncateText(subjectTract, MAX_SUBJECT_TRACT_CHARS),
+      contextNotes: truncateText(input.contextNotes, MAX_CONTEXT_NOTES_CHARS),
       totalDocuments,
     },
   };
@@ -294,9 +309,15 @@ export function validatePatchJobInput(input, existingJob) {
   }
 
   if (input.subjectTract !== undefined || input.tractDescription !== undefined) {
-    patch.subjectTract = truncateText(input.subjectTract ?? input.tractDescription, 500);
+    return { valid: false, statusCode: 400, reason: 'The subject tract cannot change after a job starts. Send jobName to rename the job.' };
   }
-  if (input.currentPhase !== undefined) patch.currentPhase = truncateText(input.currentPhase, 200) || existingJob.currentPhase;
+  if (input.jobName !== undefined) {
+    const tooLong = tooLongReason(input.jobName, MAX_JOB_NAME_CHARS, 'Job name');
+    if (tooLong) return { valid: false, statusCode: 400, reason: tooLong };
+    patch.jobName = truncateText(input.jobName, MAX_JOB_NAME_CHARS)?.replace(/[\r\n\u0085\u2028\u2029]+/g, ' ') ?? null;
+  }
+  const currentPhase = truncateText(input.currentPhase, 200);
+  if (currentPhase) patch.currentPhase = currentPhase;
   if (input.errorMessage !== undefined) patch.errorMessage = truncateText(input.errorMessage, 1000);
   return { valid: true, patch };
 }
