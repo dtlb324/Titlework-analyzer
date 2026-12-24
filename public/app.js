@@ -4515,6 +4515,19 @@ function getContinuationSourceJobId() {
   return fromHistory || activeJobId || loadSavedJobId() || null;
 }
 
+// The home form is hidden while documents are added, so the job being added to decides the tract and notes.
+async function scopeForContinuation(jobId) {
+  const form = () => ({
+    tract: document.getElementById('tractDescription').value,
+    ctx: document.getElementById('contextNotes').value,
+  });
+  if (!jobId) return form();
+  const r = await fetchApiJson(`/api/jobs/${encodeURIComponent(jobId)}`, { method: 'GET', headers: getJobHeaders() }, isJobPayloadFor(jobId));
+  if (r.kind === 'ok') return { tract: r.data.job.subjectTract || '', ctx: r.data.job.contextNotes || '' };
+  if (r.kind === 'not_found') return form();
+  throw Object.assign(new Error('Could not load the tract and notes of the earlier job.'), { status: r.status });
+}
+
 async function resolvePriorAbstractsForContinuation() {
   if (documentAbstracts.length) {
     return groupAbstractsBySourceDocument(documentAbstracts);
@@ -7006,8 +7019,6 @@ async function analyzeAdditional(additionalOptions = {}) {
   document.getElementById('addDocsSection').style.display = 'none';
   document.getElementById('progressSection').style.display = 'block';
 
-  const tract = document.getElementById('tractDescription').value;
-  const ctx = document.getElementById('contextNotes').value;
   let priorAbstracts = [];
   try {
     priorAbstracts = await resolvePriorAbstractsForContinuation();
@@ -7029,7 +7040,11 @@ async function analyzeAdditional(additionalOptions = {}) {
     : [{ label: `Abstracting ${newFiles.length} additional documents...`, status: 'pending' }, { label: 'Update chain of title with all documents', status: 'pending' }];
 
   let job;
+  let tract;
+  let ctx;
   try {
+    ({ tract, ctx } = await scopeForContinuation(latestTitleOpinion()?.exportContext?.job?.id || sourceJobId));
+    if (isStale()) return;
     job = await createAnalysisJob({
       subjectTract: tract,
       contextNotes: ctx,

@@ -503,7 +503,7 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
           AND EXISTS (
             SELECT 1 FROM analysis_jobs j
             WHERE j.id = document_chunks.job_id
-              AND j.status NOT IN ('canceled', 'complete', 'synthesizing')
+              AND j.status NOT IN ('created', 'uploading', 'canceled', 'complete', 'synthesizing')
           )
         RETURNING *
       ), removed AS (

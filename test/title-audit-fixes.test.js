@@ -363,6 +363,63 @@ test('the worker never picks up a job whose uploads were not finalized', async (
   assert.ok((await store.listRunnableAbstractionJobIds(100)).includes(ready.id));
 });
 
+for (const [label, jobReply, expected] of [
+  ["uses the original job's saved tract and notes", { subjectTract: 'TRACT A', contextNotes: 'NOTES A' }, ['TRACT A', 'NOTES A']],
+  ['keeps blank details blank', { subjectTract: null, contextNotes: null }, ['', '']],
+  ['uses the form when the original job no longer exists', 404, ['FORM TRACT', 'FORM NOTES']],
+]) {
+  test(`adding documents ${label}`, async () => {
+    const { created, used } = await addToJobA(jobReply);
+    assert.deepEqual([created.subjectTract, created.contextNotes], expected);
+    assert.deepEqual(used, [expected]);
+  });
+}
+
+test('adding documents stops, with the files kept, when the original details cannot be loaded', async () => {
+  const { app, created, used } = await addToJobA(500);
+  assert.equal(created, null);
+  assert.deepEqual(used, []);
+  assert.equal(app.run('additionalFiles.length'), 1);
+  assert.match(app.getEl('errorBox').innerHTML + app.getEl('errorBox').textContent, /tract and notes of the earlier job/);
+});
+
+async function addToJobA(jobReply) {
+  const server = makeJobServer();
+  let created = null;
+  const app = loadIndex({ fetchImpl: async (url, options = {}) => {
+    if (String(url) === '/api/jobs/job_A') {
+      return typeof jobReply === 'number'
+        ? jsonResponse(jobReply, { error: 'no' })
+        : jsonResponse(200, { job: { id: 'job_A', status: 'complete', totalDocuments: 1, failedDocuments: 0, ...jobReply } });
+    }
+    if (String(url) === '/api/jobs' && options.method === 'POST') created = JSON.parse(options.body);
+    if (String(url).includes('/api/blob/upload')) return jsonResponse(503, { error: 'no bucket' });
+    return server.fetch(url, options);
+  } });
+  app.getEl('tractDescription').value = 'FORM TRACT';
+  app.getEl('contextNotes').value = 'FORM NOTES';
+  app.ctx.OPINION = { role: 'assistant', kind: 'title-opinion', content: 'o', sourceJobId: null,
+    exportContext: { job: { id: 'job_A', failedDocuments: 0 }, result: { synthesisDriver: 'browser' } } };
+  app.run(`conversationHistory = [{ role: 'user', content: 'x' }, OPINION];
+    documentAbstracts = [{ filename: 'a.pdf', abstract: 'DOC TYPE: Deed' }];
+    additionalFiles = [{ name: 'c.png', size: 4, type: 'image/png', data: 'AAAA' }];`);
+  const used = [];
+  app.ctx.hierarchicalSynthesis = async (docs, tract, ctx) => { used.push([tract, ctx]); return opinionCiting(1, 2); };
+  await app.run('analyzeAdditional()');
+  return { app, created, used };
+}
+
+test('retrying a carried failure waits until the new uploads are finalized', async () => {
+  const source = await seedJob([goodDocs(1)[0], { name: 'release.pdf', chunks: [{ fail: true }] }]);
+  await processSynthesisJob(source.id, { store, modelClient: async () => reply(opinionCiting(1)) });
+  const target = await store.createJob({ subjectTract: 'T', contextNotes: '', totalDocuments: 1 });
+  await store.importContinuationAbstracts(target.id, source.id);
+  assert.equal(await store.retryFailedChunks(target.id), 0);
+  assert.equal((await store.getJob(target.id)).status, 'uploading');
+  assert.equal((await store.finalizeUploads(target.id)).ready, true);
+  assert.equal(await store.retryFailedChunks(target.id), 1);
+});
+
 // --- run ---
 for (const { name, fn } of tests) {
   try {
