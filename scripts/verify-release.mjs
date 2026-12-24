@@ -148,6 +148,7 @@ async function collectServiceFacts({ project, region, service, name, describeSer
     revision: revisionName || null,
     digest: extractImageDigest(revisionJson) || extractImageDigest(serviceJson),
     env: validateRequiredEnv(serviceJson, { role: name }),
+    candidateUrl: serviceJson?.status?.traffic?.find(target => target.tag === 'candidate' && target.revisionName === revisionName)?.url || null,
   };
 }
 
@@ -201,7 +202,8 @@ export async function verifyRelease(options) {
     errors.push(`Deployed digest ${api.digest} did not match expected ${options.expectedDigest}`);
   }
 
-  const health = await verifyHealth(options.apiUrl, {
+  // The new revision has no traffic yet, so the service URL would answer from the old one.
+  const health = await verifyHealth(options.apiUrl || api.candidateUrl, {
     version: options.tag,
     gitSha: options.gitSha,
     imageDigest: api.digest,
@@ -228,7 +230,7 @@ async function main() {
     apiUrl: args['api-url'] || process.env.API_URL,
   };
   for (const [key, value] of Object.entries(options)) {
-    if (['gitSha', 'expectedDigest'].includes(key)) continue;
+    if (['gitSha', 'expectedDigest', 'apiUrl'].includes(key)) continue;
     if (!value) throw new Error(`Missing required option: ${key}`);
   }
   const result = await verifyRelease(options);

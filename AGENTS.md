@@ -127,8 +127,9 @@ that matches `package.json`. Follow README "Cut a release".
 `.github/workflows/release.yml` validates the tag, runs the tests, and
 creates the GitHub Release. Only when the repository variable
 `DEPLOY_TO_CLOUD_RUN` is `true` does it also deploy the worker and then the
-API from the same image digest and run `scripts/verify-release.mjs` before
-the release; a failed deploy blocks the release. A normal release does not use `gcloud run deploy`.
+API from the same image digest without traffic, run `scripts/verify-release.mjs`
+against the `candidate` revision, and move traffic only when it passes; a failed
+deploy blocks the release. A normal release does not use `gcloud run deploy`.
 Leave Cloud Build and Cloud Run source-deploy triggers off `main`.
 
 `node test/release.test.js` checks tag shape, the release workflow, and

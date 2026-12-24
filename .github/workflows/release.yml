@@ -21,6 +21,10 @@ jobs:
   release:
     name: Test, then build, deploy, and verify release
     runs-on: ubuntu-latest
+    # Two releases at once could send traffic to a revision only the other one deployed.
+    concurrency:
+      group: release
+      cancel-in-progress: false
     permissions:
       contents: read
       id-token: write
@@ -110,6 +114,12 @@ jobs:
             SERVICE_ACCOUNT_FLAGS=(--service-account "${GCP_RUNTIME_SERVICE_ACCOUNT}")
           fi
           RELEASE_LABEL="${GITHUB_REF_NAME//./-}"
+          TRAFFIC_FLAGS=(--tag candidate)
+          # Cloud Run refuses --no-traffic for a service with nothing to keep serving, such as a new one.
+          SERVING="$(gcloud run services list --project "${GCP_PROJECT_ID}" --region "${GCP_REGION}" --filter="metadata.name=${WORKER_SERVICE}" --format='value(status.latestReadyRevisionName)')"
+          if [ -n "${SERVING}" ]; then
+            TRAFFIC_FLAGS+=(--no-traffic)
+          fi
           gcloud run deploy "${WORKER_SERVICE}" \
             --project "${GCP_PROJECT_ID}" \
             --region "${GCP_REGION}" \
@@ -125,6 +135,7 @@ jobs:
             --args worker.js \
             --labels "managed-by=github-actions,release=${RELEASE_LABEL},git-sha=${GITHUB_SHA}" \
             --update-env-vars "RELEASE_VERSION=${GITHUB_REF_NAME},GIT_SHA=${GITHUB_SHA},IMAGE_DIGEST=${IMAGE_DIGEST},WORKER_DISABLED=true,SYNTHESIS_CONCURRENCY=8,SYNTHESIS_BATCH_LIMIT=8,SYNTHESIS_STREAM_ENABLED=true,SYNTHESIS_COMPACTION_ENABLED=true,SYNTHESIS_LARGE_JOB_MULTI_SEGMENT=true,BULK_JOB_MIN_ABSTRACTS=50,SYNTHESIS_MAX_TOKENS=8000,SYNTHESIS_PARTIAL_MAX_TOKENS=5000,SYNTHESIS_CHUNK_SIZE=50,BULK_SYNTHESIS_CHUNK_SIZE=50,ABSTRACTION_ESCALATION_ENABLED=true" \
+            "${TRAFFIC_FLAGS[@]}" \
             "${SERVICE_ACCOUNT_FLAGS[@]}"
 
       - name: Deploy API from immutable image
@@ -139,6 +150,12 @@ jobs:
             SERVICE_ACCOUNT_FLAGS=(--service-account "${GCP_RUNTIME_SERVICE_ACCOUNT}")
           fi
           RELEASE_LABEL="${GITHUB_REF_NAME//./-}"
+          TRAFFIC_FLAGS=(--tag candidate)
+          # Cloud Run refuses --no-traffic for a service with nothing to keep serving, such as a new one.
+          SERVING="$(gcloud run services list --project "${GCP_PROJECT_ID}" --region "${GCP_REGION}" --filter="metadata.name=${API_SERVICE}" --format='value(status.latestReadyRevisionName)')"
+          if [ -n "${SERVING}" ]; then
+            TRAFFIC_FLAGS+=(--no-traffic)
+          fi
           gcloud run deploy "${API_SERVICE}" \
             --project "${GCP_PROJECT_ID}" \
             --region "${GCP_REGION}" \
@@ -150,6 +167,7 @@ jobs:
             --allow-unauthenticated \
             --labels "managed-by=github-actions,release=${RELEASE_LABEL},git-sha=${GITHUB_SHA}" \
             --update-env-vars "RELEASE_VERSION=${GITHUB_REF_NAME},GIT_SHA=${GITHUB_SHA},IMAGE_DIGEST=${IMAGE_DIGEST},WORKFLOW_KICK_ON_START=false,SYNTHESIS_CONCURRENCY=8,SYNTHESIS_BATCH_LIMIT=8,SYNTHESIS_STREAM_ENABLED=true,SYNTHESIS_COMPACTION_ENABLED=true,SYNTHESIS_LARGE_JOB_MULTI_SEGMENT=true,BULK_JOB_MIN_ABSTRACTS=50,SYNTHESIS_MAX_TOKENS=8000,SYNTHESIS_PARTIAL_MAX_TOKENS=5000,SYNTHESIS_CHUNK_SIZE=50,BULK_SYNTHESIS_CHUNK_SIZE=50,ABSTRACTION_ESCALATION_ENABLED=true" \
+            "${TRAFFIC_FLAGS[@]}" \
             "${SERVICE_ACCOUNT_FLAGS[@]}"
 
       - name: Verify production release
@@ -157,7 +175,6 @@ jobs:
         env:
           IMAGE_DIGEST: ${{ steps.image.outputs.image-digest }}
         run: |
-          API_URL="$(gcloud run services describe "${API_SERVICE}" --project "${GCP_PROJECT_ID}" --region "${GCP_REGION}" --format='value(status.url)')"
           node scripts/verify-release.mjs \
             --project "${GCP_PROJECT_ID}" \
             --region "${GCP_REGION}" \
@@ -165,8 +182,18 @@ jobs:
             --worker-service "${WORKER_SERVICE}" \
             --tag "${GITHUB_REF_NAME}" \
             --sha "${GITHUB_SHA}" \
-            --expected-digest "${IMAGE_DIGEST}" \
-            --api-url "${API_URL}"
+            --expected-digest "${IMAGE_DIGEST}"
+
+      - name: Send traffic to the verified release
+        if: env.DEPLOY_TO_CLOUD_RUN == 'true'
+        run: |
+          set -euo pipefail
+          for SERVICE in "${WORKER_SERVICE}" "${API_SERVICE}"; do
+            gcloud run services update-traffic "${SERVICE}" \
+              --project "${GCP_PROJECT_ID}" \
+              --region "${GCP_REGION}" \
+              --to-latest
+          done
 
   github-release:
     name: Create or update GitHub Release

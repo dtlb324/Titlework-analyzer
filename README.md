@@ -325,7 +325,8 @@ What `.github/workflows/release.yml` does:
 - **With `DEPLOY_TO_CLOUD_RUN=true`:** Builds one Docker image, pushes it to Artifact Registry, and runs `scripts/resolve-image-digest.mjs` to resolve the `linux/amd64` digest. Both the worker and API deploy from that same immutable image digest:
   - **Worker:** `npm run start:worker`, `--no-allow-unauthenticated`, `--min-instances 0`, `2Gi` memory, `3600s` timeout, `WORKER_DISABLED=true`.
   - **API:** `--allow-unauthenticated`, `1Gi` memory, `1800s` timeout.
-  - `scripts/verify-release.mjs` verifies image digest parity, required env vars, and API `/api/healthz` version before creating or updating the GitHub Release as Latest. A failed deploy or verification blocks the release.
+  - New revisions deploy without traffic under the `candidate` tag. A service with no working revision yet has nothing to protect, so its first one takes traffic at once.
+  - `scripts/verify-release.mjs` verifies image digest parity, required env vars, and the candidate API's `/api/healthz` version. Only then does traffic move to the worker and the API, and the GitHub Release is created or updated as Latest. A failed deploy or verification blocks the release and leaves traffic where it was.
 
 Post-release checks:
 
@@ -346,6 +347,10 @@ gcloud run deploy WORKER_SERVICE \
 gcloud run deploy API_SERVICE \
   --image PREVIOUS_IMAGE_DIGEST_REF --region YOUR_REGION \
   --allow-unauthenticated
+
+# After a failed release, new revisions get no traffic until you ask for it.
+gcloud run services update-traffic WORKER_SERVICE --region YOUR_REGION --to-latest
+gcloud run services update-traffic API_SERVICE --region YOUR_REGION --to-latest
 ```
 
 ---
