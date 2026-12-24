@@ -54,7 +54,7 @@ const RAW_PAYLOAD_KEYS = new Set([
   'opinion',
 ]);
 const MAX_FOLLOWUP_QUESTION_CHARS = 2000;
-const MAX_RESULT_WARNINGS = 100;
+const MAX_RESULT_WARNINGS = 500;
 const MAX_RESULT_FAILED_DOCUMENTS = 1000;
 const MAX_TITLE_OPINION_CHARS = 4_000_000;
 const ALLOWED_IMAGE_MEDIA_TYPES = new Set(['image/jpeg', 'image/png', 'image/gif', 'image/webp']);

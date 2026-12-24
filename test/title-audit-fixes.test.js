@@ -839,7 +839,7 @@ for (const path of ['single', 'batch']) {
       } else {
         assert.match(first.abstractText, /REVIEW REQUIRED: .*fraction_mismatch/);
         assert.equal(result.status, 'complete', 'a contradiction is a warning, not a failed job');
-        assert.ok(result.warnings.some(w => w.startsWith('Check a.pdf against the source: its summary may have the wrong fraction conveyed')), JSON.stringify(result.warnings));
+        assert.ok(result.warnings.some(w => w.startsWith('Parts of these summaries could not be confirmed in the document text, so check them by hand: a.pdf (Doc 1): fraction conveyed')), JSON.stringify(result.warnings));
       }
     });
   }
@@ -884,9 +884,13 @@ test('a document missing from the final opinion is named', async () => {
 });
 
 test('citations are read one number at a time, never as a range or a fraction', async () => {
-  const { citedDocumentNumbers } = await import('../api/_lib/synthesis.js');
+  await import('../public/opinion-checks.js');
+  const { citedDocumentNumbers } = globalThis.TitleOpinionChecks;
   assert.deepEqual([...citedDocumentNumbers('Vol 3 (Doc 7); Docs 8, 9 and 10; Doc 11, 1/8 interest')], [7, 8, 9, 10, 11]);
   assert.deepEqual([...citedDocumentNumbers('Docs 1-120')], [1]);
+  assert.deepEqual([...citedDocumentNumbers('Doc 1, 2 acres conveyed; Doc 3 and 4 tracts; Docs 5, 6 acres; Doc 7.5; Doc 8b; Doc 9, 2 wells')], [1, 3, 5, 9]);
+  assert.deepEqual([...citedDocumentNumbers('Document 9; Documents 10 and 11; **Doc 12**; Doc #13; Doc. 014')], [9, 10, 11, 12, 13, 14]);
+  assert.deepEqual([...citedDocumentNumbers('Document No. 2001123; Document 2001123')], []);
 });
 
 test('browser opinions get the same review and coverage checks', () => {
@@ -899,13 +903,13 @@ test('browser opinions get the same review and coverage checks', () => {
   const checked = JSON.parse(app.run("JSON.stringify(withOpinionChecks({ status: 'complete', finalTitleOpinion: TEXT, warnings: [] }, DOCS))"));
   assert.equal(checked.status, 'partial_failed');
   assert.deepEqual(checked.warnings, [
-    'Check a.pdf against the source: its summary may have the wrong fraction conveyed.',
+    'Parts of these summaries could not be confirmed in the document text, so check them by hand: a.pdf (Doc 1): fraction conveyed.',
     'The opinion never cites these documents, so check them by hand: lien.pdf (Doc 2).',
   ]);
   app.ctx.CITED = opinionCiting(1, 2);
   const cited = JSON.parse(app.run("JSON.stringify(withOpinionChecks({ status: 'complete', finalTitleOpinion: CITED, warnings: [] }, DOCS))"));
   assert.equal(cited.status, 'complete', 'a contradiction is a warning, not a failed job');
-  assert.deepEqual(cited.warnings, ['Check a.pdf against the source: its summary may have the wrong fraction conveyed.']);
+  assert.deepEqual(cited.warnings, ['Parts of these summaries could not be confirmed in the document text, so check them by hand: a.pdf (Doc 1): fraction conveyed.']);
 });
 
 test('a refused or cut-off reply is an error, not an answer', async () => {
@@ -932,14 +936,14 @@ test('a refused or cut-off reply is an error, not an answer', async () => {
 
 test('follow-up questions tell the model what the opinion left out', async () => {
   const { buildFollowupMessages } = await import('../api/_lib/synthesis.js');
-  const result = { warnings: ['synthesis_driver:browser', 'Check a.pdf against the source: its summary may have the wrong fraction conveyed.'], failedDocuments: [{ filename: 'release.pdf' }] };
+  const result = { warnings: ['synthesis_driver:browser', 'Parts of these summaries could not be confirmed in the document text, so check them by hand: a.pdf (Doc 1): fraction conveyed.'], failedDocuments: [{ filename: 'release.pdf' }] };
   const server = buildFollowupMessages({ question: 'Is the lien released?', finalTitleOpinion: 'opinion', result }).messages[0].content;
   const app = loadIndex({ fetchImpl: offline });
   app.ctx.RESULT = result;
   const browser = app.run("buildFollowupMessages('Is the lien released?', 'opinion', [], RESULT)[0].content");
   for (const content of [server, browser]) {
     assert.ok(content.includes('Documents not reflected in this opinion: release.pdf.'));
-    assert.ok(content.includes('Check a.pdf against the source: its summary may have the wrong fraction conveyed.'));
+    assert.ok(content.includes('Parts of these summaries could not be confirmed in the document text, so check them by hand: a.pdf (Doc 1): fraction conveyed.'));
     assert.ok(!content.includes('synthesis_driver'));
     assert.ok(content.endsWith('## Follow-up Question\n\nIs the lien released?'));
   }
@@ -959,31 +963,171 @@ test('an abstract is reused only when the whole file matches', async () => {
 });
 
 test('the opinion is compared with the documents it cites', async () => {
-  const { opinionConflictWarnings } = await import('../api/_lib/synthesis.js');
-  const app = loadIndex({ fetchImpl: offline });
-  const deed = 'DOC TYPE: Mineral Deed\nDATE EXECUTED: March 3, 1950\nDATE RECORDED: April 9, 1950\nRECORDING REF: Volume 12, Page 034\nGRANTOR: John Smith\nGRANTEE: Mary Jones\nLEGAL DESC: NW 1/4 of Section 14\nSURFACE: no\nFRACTION CONVEYED: an undivided 1/2 of 1/8\nRESERVATIONS: none stated';
-  const abstracts = [{ filename: 'a.pdf', abstract: deed }, { filename: 'b.pdf', abstract: deed.replace('1/2 of 1/8', 'one-half').replace('John Smith', 'ILLEGIBLE - VERIFY MANUALLY') }];
-  const opinion = (...rows) => `## CHAIN OF TITLE\n| # | Date | Doc Type | Recording Ref | Grantor | Grantee | Interest Conveyed | Running Balance | Flags |\n|---|---|---|---|---|---|---|---|---|\n${rows.map(row => `| ${row.join(' | ')} |`).join('\n')}\n\n## FINAL OWNERSHIP DETERMINATION\n`;
-  const row = (changes = {}) => Object.values({ n: 1, date: '03/03/1950', type: 'MD', ref: 'Vol 12, Pg 34 (Doc 1)', grantor: 'SMITH, John', grantee: 'M. Jones et ux.', interest: '1/2 x 1/8 = 1/16', balance: 'Jones: 1/16', flags: 'NONE', ...changes });
-  const cases = [
-    ['matching row', [row()], null],
-    ['computed product only', [row({ interest: '1/16 MI' })], null],
-    ['same date in ISO form', [row({ date: '1950-03-03' })], null],
-    ['recording date', [row({ date: 'Apr. 9, 1950' })], null],
-    ['blank and unknown cells', [row({ date: 'not stated', ref: '(Doc 1)', grantor: 'ILLEGIBLE', interest: 'All' })], null],
-    ['fraction in words and unreadable party', [row({ ref: 'Vol 12, Pg 34 (Doc 2)', interest: '1/2' })], null],
-    ['two documents in one row', [row({ ref: 'Docs 1, 2', interest: '1/3' })], null],
-    ['wrong fraction', [row({ interest: '1/4' })], 'The opinion may contradict a.pdf (Doc 1): the interest conveyed does not match. Check it against the document.'],
-    ['wrong date and page', [row({ date: '03/03/1960', ref: 'Vol 12, Pg 43 (Doc 1)' })], 'The opinion may contradict a.pdf (Doc 1): the date and recording reference do not match. Check it against the document.'],
-    ['parties from another deed', [row({ grantor: 'Acme Oil Co', grantee: 'Bill Reed' })], 'The opinion may contradict a.pdf (Doc 1): the grantor and grantee do not match. Check it against the document.'],
-    ['a document that does not exist', [row(), row({ ref: 'Vol 1, Pg 1 (Doc 9)' })], 'The opinion cites documents that are not in this job: Doc 9.'],
-  ];
-  for (const [label, rows, expected] of cases) {
-    const text = opinion(...rows);
-    app.ctx.ARGS = [abstracts, text];
-    const results = [opinionConflictWarnings(abstracts, text), JSON.parse(app.run('JSON.stringify(opinionConflictWarnings(...ARGS))'))];
-    for (const result of results) assert.deepEqual(result, expected ? [expected] : [], label);
+  await import('../public/opinion-checks.js');
+  const { opinionConflictWarnings } = globalThis.TitleOpinionChecks;
+  const base = { type: 'Mineral Deed', executed: 'March 3, 1950', recorded: 'April 9, 1950', ref: 'Volume 12, Page 034', grantor: 'John Smith', grantee: 'Mary Jones', fraction: 'an undivided 1/2 of 1/8', reservations: 'none stated' };
+  const abstract = changes => {
+    const d = { ...base, ...changes };
+    return `DOC TYPE: ${d.type}\nDATE EXECUTED: ${d.executed}\nDATE RECORDED: ${d.recorded}\nRECORDING REF: ${d.ref}\nGRANTOR: ${d.grantor}\nGRANTEE: ${d.grantee}\nLEGAL DESC: NW 1/4 of Section 14\nSURFACE: no\nFRACTION CONVEYED: ${d.fraction}\nRESERVATIONS: ${d.reservations}`;
+  };
+  const good = { date: '03/03/1950', ref: 'Vol 12, Pg 34 (Doc 1)', grantor: 'SMITH, John', grantee: 'Mary Jones', interest: '1/2 x 1/8 = 1/16' };
+  const check = (row = {}, doc = {}, wrap = text => text) => {
+    const r = { ...good, ...row };
+    const text = wrap(`## CHAIN OF TITLE\n| # | Date | Doc Type | Recording Ref | Grantor | Grantee | Interest Conveyed | Running Balance | Flags |\n|---|---|---|---|---|---|---|---|---|\n| 1 | ${r.date} | MD | ${r.ref} | ${r.grantor} | ${r.grantee} | ${r.interest} | Jones: 1/16 | NONE |\n\n## FINAL OWNERSHIP DETERMINATION\n`);
+    return opinionConflictWarnings([{ filename: 'a.pdf', abstract: abstract(doc) }, { filename: 'b.pdf', abstract: abstract() }], text)
+      .map(w => w.replace(/^.*a\.pdf \(Doc 1\): |\.$/g, ''));
+  };
+  const quiet = {
+    'matching row': [], 'product only': [{ interest: '1/16 MI' }], 'percent': [{ interest: '6.25%' }],
+    'ISO date': [{ date: '1950-03-03' }], 'recording date': [{ date: 'Apr. 9, 1950' }], 'both dates': [{ date: '3/3/1950, rec. 4/9/1950' }],
+    'day-first date': [{ date: '3rd day of March, 1950' }], 'date with A.D.': [{}, { executed: 'March 3rd, A.D. 1950' }],
+    'nothing comparable': [{ date: 'not stated', ref: '(Doc 1)', grantor: 'ILLEGIBLE', interest: 'All' }],
+    'no recording date in the abstract': [{ date: '03/03/1950' }, { recorded: 'ILLEGIBLE - VERIFY MANUALLY' }],
+    'fraction in words': [{ interest: '1/2' }, { fraction: 'an undivided one-half (1/2) interest' }],
+    'all less a reservation': [{ interest: '3/4' }, { fraction: '100%', reservations: 'an undivided 1/4 of the minerals' }],
+    'two documents': [{ ref: 'Doc 1, Doc 2', interest: '1/3' }],
+    'initials and spouse': [{ grantor: 'J. Smith et ux.', grantee: 'M. Jones' }],
+    'abbreviated given name': [{ grantor: 'Wm. Smith' }, { grantor: 'William Smith and wife, Sue Smith' }],
+    'one of several grantors': [{ grantor: 'John Smith, et al.' }, { grantor: 'John Smith; Bob Smith; Ann Lee' }],
+    'one misread letter': [{ grantor: 'John Srnith'.replace('rn', 'n') }, { grantor: 'John Smith' }],
+    'company suffix': [{ grantee: 'Acme Oil Co.' }, { grantee: 'Acme Oil Company, a Texas corporation' }],
+    'partly legible party': [{ grantor: 'John Smythe' }, { grantor: 'J[ILLEGIBLE] Sm??' }],
+    'instrument number': [{ ref: "Inst. No. 2001-00123 (Doc 1)" }, { ref: 'Instrument No. 200100123' }],
+    'plain volume over page': [{ ref: '12/34 (Doc 1)' }],
+    'royalty shown as royalty': [{ interest: '1/16 RI' }, { type: 'Royalty Deed', fraction: '1/16 royalty' }],
+  };
+  for (const [name, args] of Object.entries(quiet)) assert.deepEqual(check(...args), [], name);
+  const conflicts = {
+    'one factor only': [[{ interest: '1/2' }], 'interest conveyed'],
+    'whole interest': [[{ interest: '100%' }], 'interest conveyed'],
+    'right factors, wrong result': [[{ interest: '1/2 x 1/8 = 1/8' }], 'interest conveyed'],
+    'right result, wrong factors': [[{ interest: '1/4 x 1/8 = 1/16' }], 'interest conveyed'],
+    'squared factor': [[{ interest: '1/4' }], 'interest conveyed'],
+    'reservation shown as the grant': [[{ interest: '1/4' }, { fraction: '100%', reservations: '1/4 of the minerals' }], 'interest conveyed'],
+    'royalty shown as minerals': [[{ interest: '1/16 MI' }, { type: 'Royalty Deed', fraction: '1/16 royalty' }], 'interest conveyed'],
+    'another given name': [[{ grantor: 'James Smith' }], 'grantor'],
+    'invented co-grantor': [[{ grantor: 'John Smith and Bob Reed' }], 'grantor'],
+    'swapped parties': [[{ grantor: 'Mary Jones', grantee: 'John Smith' }], 'grantor and grantee'],
+    'swapped volume and page': [[{ ref: 'Vol 34, Pg 12 (Doc 1)' }], 'recording reference'],
+    'shortened instrument number': [[{ ref: 'Inst. No. 2001-0012 (Doc 1)' }, { ref: 'Instrument No. 2001-00123' }], 'recording reference'],
+    'wrong recording date beside a right one': [[{ date: '3/3/1950, rec. 4/9/1960' }], 'date'],
+    'no outer pipes': [[{ interest: '1/4' }, {}, text => text.replace(/^\| | \|$/gm, '')], 'interest conveyed'],
+    'bold headers': [[{ interest: '1/4' }, {}, text => text.replace(/(Interest Conveyed|Grantor|Date)/, '**$1**').replace('## CHAIN OF TITLE', '**CHAIN OF TITLE**')], 'interest conveyed'],
+    'deeper heading': [[{ interest: '1/4' }, {}, text => text.replace('## CHAIN', '### CHAIN')], 'interest conveyed'],
+  };
+  for (const [name, [args, expected]] of Object.entries(conflicts)) assert.deepEqual(check(...args), [expected], name);
+  assert.deepEqual(opinionConflictWarnings([{ filename: 'a.pdf', abstract: '' }], 'See Doc 9 and Doc 1.'), ['The opinion cites documents that are not in this job: Doc 9.']);
+});
+
+test('the opinion checks stay fast and never drop a name', async () => {
+  await import('../public/opinion-checks.js');
+  const { documentCoverageWarnings, opinionConflictWarnings, abstractReviewWarnings, citedDocumentNumbers } = globalThis.TitleOpinionChecks;
+  const many = Array.from({ length: 2000 }, (_, i) => ({ filename: `a-rather-long-recorded-instrument-name-${i + 1}.pdf`, abstract: '' }));
+  const { validateSaveJobResultInput } = await import('../api/_lib/validators.js');
+  const saved = validateSaveJobResultInput({ finalTitleOpinion: 'x', warnings: documentCoverageWarnings(many, 'none') });
+  const text = JSON.stringify(saved);
+  assert.ok(many.every(item => text.includes(`${item.filename} (Doc`)), 'every uncited document must survive saving');
+  const row = ref => `| 1 | ${'1/'.repeat(1000)} | D | ${ref} | ${'a '.repeat(900)} | b | ${'1/2 '.repeat(500)} | x | y |`;
+  const opinion = `## CHAIN OF TITLE\n| # | Date | Doc Type | Recording Ref | Grantor | Grantee | Interest Conveyed | Running Balance | Flags |\n${Array.from({ length: 200 }, () => row('Vol 1 (Doc 1)')).join('\n')}`;
+  const noisy = ['GRANTOR', 'FRACTION CONVEYED', 'ISSUES', 'RECORDING REF', 'DATE EXECUTED'].map(f => `${f}: ${'1'.repeat(30_000)} ${'1/2 '.repeat(5_000)}${'vol 1 '.repeat(5_000)}`).join('\n');
+  const start = performance.now();
+  opinionConflictWarnings([{ filename: 'a.pdf', abstract: noisy }], opinion);
+  abstractReviewWarnings([{ filename: 'a.pdf', abstract: `REVIEW REQUIRED: ${'('.repeat(50_000)}` }]);
+  citedDocumentNumbers(`Docs ${'1, '.repeat(20_000)}`);
+  assert.ok(performance.now() - start < 3000, `${Math.round(performance.now() - start)} ms`);
+});
+
+test('a job finished before document numbers changed keeps its opinion, and an unfinished one is redone', async () => {
+  const { planJobSynthesis, computePlanId } = await import('../api/_lib/synthesis.js');
+  const { createHash } = await import('node:crypto');
+  const digest = (id, text) => createHash('sha256').update(`${id}|${text}`).digest('hex').slice(0, 16);
+  for (const finished of [true, false]) {
+    const { id } = await seedJob(goodDocs(2));
+    const abstracts = await store.listDocumentAbstracts(id);
+    const job = await store.getJob(id);
+    const oldPlan = computePlanId({ jobId: id, tract: job.subjectTract, contextNotes: job.contextNotes, documentIds: abstracts.map(a => a.documentId), abstractDigests: abstracts.map(a => digest(a.documentId, a.abstractText)), segmentFormat: '' });
+    await store.saveSynthesisPlan(id, { planId: oldPlan, segments: [{ segmentIndex: 0, startSequenceIndex: 0, endSequenceIndex: 1, documentIds: abstracts.map(a => a.documentId), filenames: [] }] });
+    if (finished) await store.saveJobResult(id, { planId: oldPlan, status: 'partial_failed', finalTitleOpinion: opinionCiting(1), warnings: [], failedDocuments: [] });
+    const { plan } = await planJobSynthesis(id, { store });
+    assert.equal(plan.planId === oldPlan, finished);
+    assert.equal(Boolean(await store.getJobResult(id)), finished);
   }
+});
+
+test('a registered document that was never read keeps the job from being complete', async () => {
+  const { id } = await seedJob(goodDocs(1));
+  await store.createDocument(id, { originalFilename: 'release.pdf', mediaType: 'application/pdf', sizeBytes: 10, chunkOrder: 1, splitFrom: null, fingerprint: 'release', checksumSha256: null, uploadStatus: 'pending' }).catch(async () => {
+    await db.query("INSERT INTO job_documents (id, job_id, original_filename, media_type, size_bytes) VALUES ($1, $2, 'release.pdf', 'application/pdf', 10)", [`doc_${id}_x`, id]);
+  });
+  await processSynthesisJob(id, { store, modelClient: async () => reply(opinionCiting(1)) });
+  const result = await store.getJobResult(id);
+  assert.equal(result.status, 'partial_failed');
+  assert.deepEqual(result.failedDocuments.map(d => d.filename), ['release.pdf']);
+});
+
+test('a refusal is not retried, and an unexplained stop still is', async () => {
+  const { classifyProviderError } = await import('../api/_lib/provider-error.js');
+  const { invokeModel } = await import('../api/_lib/model-client.js');
+  const realFetch = globalThis.fetch;
+  const saved = { gemini: process.env.GEMINI_API_KEY, provider: process.env.MODEL_PROVIDER };
+  process.env.GEMINI_API_KEY = 'fixture-not-a-real-key';
+  delete process.env.MODEL_PROVIDER;
+  try {
+    for (const [finishReason, type] of [['RECITATION', 'model_refused'], ['SAFETY', 'model_refused'], ['OTHER', null]]) {
+      globalThis.fetch = async () => Response.json({ candidates: [{ finishReason, content: { parts: [{ text: 'partial' }] } }] });
+      const err = await invokeModel({ model: 'gemini-helium', maxTokens: 10, messages: [{ role: 'user', content: 'a' }] }).catch(e => e);
+      assert.equal(classifyProviderError(err), type, finishReason);
+    }
+  } finally {
+    globalThis.fetch = realFetch;
+    if (saved.gemini === undefined) delete process.env.GEMINI_API_KEY; else process.env.GEMINI_API_KEY = saved.gemini;
+    if (saved.provider !== undefined) process.env.MODEL_PROVIDER = saved.provider;
+  }
+});
+
+test('browser synthesis halves its input at the context limit, keeps job-wide numbers and stops', async () => {
+  const run = async (docs, overLimit) => {
+    const inputs = [];
+    const app = loadIndex({ fetchImpl: async (url, options) => {
+      const content = JSON.parse(options.body).messages[0].content;
+      inputs.push(content);
+      return jsonResponse(200, overLimit(content) ? { content: [{ type: 'text', text: 'half' }], stop_reason: 'model_context_window_exceeded' } : { content: [{ type: 'text', text: SEGMENT }], stop_reason: 'end_turn' });
+    } });
+    app.ctx.DOCS = docs;
+    const outcome = await app.run("hierarchicalSynthesis(DOCS, '', '', () => {})").catch(e => e);
+    return { inputs, outcome };
+  };
+  const docs = Array.from({ length: 4 }, (_, i) => ({ filename: `deed-${i + 1}.pdf`, abstract: 'DOC TYPE: Deed' }));
+  const count = text => (text.match(/### Document \d+: deed/g) || []).length;
+  const ok = await run(docs, text => count(text) > 2);
+  assert.equal(ok.outcome, SEGMENT);
+  assert.match(ok.inputs.at(-1), /### Merged \(Documents 1-2\)[\s\S]*### Merged \(Documents 3-4\)/);
+  const stuck = await run(docs, () => true);
+  assert.match(String(stuck.outcome), /Output truncated/);
+  assert.ok(stuck.inputs.length <= 8, `${stuck.inputs.length} calls`);
+  let calls = 0;
+  const merging = await run(docs, text => {
+    if (++calls > 40) throw new Error('endless paid calls');
+    return count(text) > 2 || text.includes('### Merged');
+  });
+  assert.match(String(merging.outcome), /Output truncated/);
+  assert.ok(merging.inputs.length <= 4, `${merging.inputs.length} calls`);
+});
+
+test('follow-up limits stay small even with a very long list', async () => {
+  const { buildFollowupMessages } = await import('../api/_lib/synthesis.js');
+  const result = { warnings: Array.from({ length: 300 }, (_, i) => `warning ${i} ${'x'.repeat(800)}`), failedDocuments: [{ filename: 'release.pdf' }] };
+  const { messages } = buildFollowupMessages({ question: 'Is it released?', finalTitleOpinion: 'opinion', result });
+  assert.ok(messages[0].content.length < 25_000, `${messages[0].content.length}`);
+  assert.match(messages[0].content, /release\.pdf[\s\S]*list cut short/);
+});
+
+test('a summary that multiplies out a stated fraction is not flagged', async () => {
+  const { validateAbstractQuality } = await import('../public/ocr-accuracy.js');
+  const source = 'John Smith to Mary Jones, an undivided 1/2 of 1/8 mineral interest in Section 14, Block 5, dated March 3, 1950, recorded Volume 12, Page 34.';
+  const reasons = fraction => validateAbstractQuality(deedAbstract(fraction), { documentText: source, textCoverage: 'full' }).reasons;
+  assert.ok(!reasons('1/16').includes('fraction_mismatch'));
+  assert.ok(reasons('1/6').includes('fraction_mismatch'));
 });
 
 test('an opinion that contradicts a document is saved as complete with a warning', async () => {
@@ -991,10 +1135,10 @@ test('an opinion that contradicts a document is saved as complete with a warning
   await processSynthesisJob(id, { store, modelClient: async () => reply(opinionCiting(1)) });
   const { status, warnings } = await store.getJobResult(id);
   assert.equal(status, 'complete');
-  assert.deepEqual(warnings, ['The opinion may contradict a.pdf (Doc 1): the recording reference does not match. Check it against the document.']);
+  assert.deepEqual(warnings, ['The opinion may contradict these documents, so check them by hand: a.pdf (Doc 1): recording reference.']);
   const app = loadIndex({ fetchImpl: offline });
   app.ctx.SAVED = { warnings };
-  assert.match(app.run('rdCompletenessNotices({}, SAVED).map(n => n.text).join(" ")'), /may contradict a\.pdf/);
+  assert.match(app.run('rdCompletenessNotices({}, SAVED).map(n => n.text).join(" ")'), /may contradict these documents.*a\.pdf/);
 });
 
 // --- run ---

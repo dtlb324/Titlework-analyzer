@@ -246,6 +246,8 @@ export async function invokeModel(request, options = {}) {
   if (stopReason && !FINISHED_STOP_REASONS.has(String(stopReason).toLowerCase())) {
     const error = new Error(`The model stopped before finishing (${stopReason}).`);
     error.status = 502;
+    // The same request would be refused again, so it is not retried.
+    if (/refus|safety|recitation|blocklist|prohibited|spii|content_filter/i.test(stopReason)) error.code = 'model_refused';
     throw error;
   }
   return result;

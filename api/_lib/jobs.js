@@ -1720,6 +1720,25 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
       };
     },
 
+    // Registered documents that nothing was read from and no failed chunk accounts for.
+    async listUnreadDocuments(jobId) {
+      await ensureSchema();
+      return sql`
+        SELECT d.id, d.original_filename AS filename
+        FROM job_documents d
+        WHERE d.job_id = ${jobId}
+          AND NOT EXISTS (
+            SELECT 1 FROM document_abstracts a
+            JOIN document_chunks c ON c.id = a.chunk_id
+            WHERE c.document_id = d.id AND btrim(a.abstract_text) <> ''
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM document_chunks c WHERE c.document_id = d.id AND c.abstraction_status = 'failed'
+          )
+        ORDER BY d.created_at, d.id
+      `;
+    },
+
     async listFailedChunks(jobId) {
       await ensureSchema();
       const rows = await sql`

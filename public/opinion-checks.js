@@ -1,0 +1,279 @@
+// Checks a finished opinion against the documents it was written from. The server and the page both load this file,
+// so it has no imports or exports.
+globalThis.TitleOpinionChecks = (() => {
+  // "Doc 7", "Document 7", "Docs 8, 9 and 10". A bare number joins the list only after a plural, so "Doc 1, 2 acres"
+  // cites one document.
+  const NUMBER = String.raw`0*(\d{1,4})(?![\d/%]|[.,]\d|[a-z])`;
+  const UNIT = String.raw`(?!\s*(?:net|gross|mineral|royalty|surface|acres?|ac\b|tracts?|lots?|sections?|years?|feet|ft\b|percent|%|x\b|×))`;
+  const CITATION = new RegExp(String.raw`\b(doc(?:ument)?)(s?)\.?\s*#?\s*${NUMBER}`, 'gi');
+  const NEXT = new RegExp(String.raw`^\s*(?:,\s*(?:and|&)?|and|&|;)\s*#?\s*${NUMBER}${UNIT}`, 'i');
+
+  function citedDocumentNumbers(text) {
+    const cited = new Set();
+    const source = String(text || '');
+    for (const match of source.matchAll(CITATION)) {
+      cited.add(Number(match[3]));
+      if (!match[2]) continue;
+      let rest = source.slice(match.index + match[0].length, match.index + match[0].length + 40_000);
+      for (let next = rest.match(NEXT); next; next = rest.match(NEXT)) {
+        cited.add(Number(next[1]));
+        rest = rest.slice(next[0].length);
+      }
+    }
+    return cited;
+  }
+
+  // Saved warnings are cut at 1,000 characters, so a long list becomes several warnings and keeps every name.
+  function listWarnings(lead, items) {
+    const warnings = [];
+    let line = '';
+    for (const item of items) {
+      if (line && lead.length + line.length + item.length > 900) {
+        warnings.push(`${lead}${line}.`);
+        line = '';
+      }
+      line += `${line ? ', ' : ''}${item}`;
+    }
+    if (line) warnings.push(`${lead}${line}.`);
+    return warnings;
+  }
+
+  const numbered = abstracts => abstracts.map((item, index) => ({
+    number: item.docNumber || index + 1, filename: item.filename, abstract: String(item.abstract || ''),
+  }));
+  const label = item => `${item.filename} (Doc ${item.number})`;
+
+  function documentCoverageWarnings(abstracts, opinion) {
+    const cited = citedDocumentNumbers(opinion);
+    return listWarnings('The opinion never cites these documents, so check them by hand: ',
+      numbered(abstracts).filter(item => !cited.has(item.number)).map(label));
+  }
+
+  const REVIEW_REASONS = {
+    fraction_mismatch: 'fraction conveyed',
+    reservation_fraction_mismatch: 'reserved fraction',
+    minerals_without_fraction: 'fraction conveyed',
+    legal_desc_mismatch: 'legal description',
+    low_text_match: 'details',
+    inverted_dates: 'dates',
+  };
+
+  function abstractReviewWarnings(abstracts) {
+    const items = numbered(abstracts).flatMap(item => {
+      const reasons = [...item.abstract.matchAll(/^REVIEW REQUIRED: [^(\n]*\(([^)\n]*)\)/gm)].flatMap(match => match[1].split(', '));
+      const names = reasons.map(reason => REVIEW_REASONS[reason] || reason.replace(/^identity_field_mismatch:/, '').replace(/_/g, ' '));
+      return names.length ? [`${label(item)}: ${[...new Set(names)].join(' and ')}`] : [];
+    });
+    return listWarnings('Parts of these summaries could not be confirmed in the document text, so check them by hand: ', items);
+  }
+
+  // --- Chain rows against the abstract they cite. A value that is missing, unreadable or ambiguous is never a conflict.
+
+  const UNREADABLE = /illegible|unclear|not (?:stated|visible|applicable|legible)|unrecorded|unknown|verify manually|\[\s*\?|\?\?|^\s*(?:n\/?a|none|-+|—|–)?\s*$/i;
+  const MONTHS = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
+  const MONTH = String.raw`(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]{0,6}\.?`;
+
+  function calendarDays(text) {
+    const days = new Set();
+    const add = (year, month, day) => days.add(`${Number(year)}-${Number(month)}-${Number(day)}`);
+    for (const m of text.matchAll(/\b(\d{4})-(\d{1,2})-(\d{1,2})\b/g)) add(m[1], m[2], m[3]);
+    for (const m of text.matchAll(/\b(\d{1,2})[/-](\d{1,2})[/-](\d{4})\b/g)) add(m[3], m[1], m[2]);
+    for (const m of text.matchAll(new RegExp(String.raw`\b${MONTH}\s{1,3}(\d{1,2})(?:st|nd|rd|th)?,?\s{1,3}(?:a\.?\s?d\.?\s?)?(\d{4})\b`, 'gi'))) add(m[3], MONTHS.indexOf(m[1].toLowerCase()) + 1, m[2]);
+    for (const m of text.matchAll(new RegExp(String.raw`\b(\d{1,2})(?:st|nd|rd|th)?\s{1,3}(?:day of\s{1,3})?${MONTH},?\s{1,3}(?:a\.?\s?d\.?\s?)?(\d{4})\b`, 'gi'))) add(m[3], MONTHS.indexOf(m[2].toLowerCase()) + 1, m[1]);
+    return days;
+  }
+
+  function dateConflict(cell, fields) {
+    const row = calendarDays(cell);
+    const sources = [fields.executed, fields.recorded];
+    if (!row.size || sources.some(text => /illegible|unclear|\?/i.test(text))) return false;
+    const known = new Set(sources.flatMap(text => [...calendarDays(text)]));
+    return known.size > 0 && [...row].some(day => !known.has(day));
+  }
+
+  const plain = number => number.replace(/^0+(?=\d)/, '');
+
+  function volumePages(text) {
+    const pairs = [...text.matchAll(/\b(?:vol(?:ume)?|v|book|bk|b)\b\.?\s*(\d{1,6})\b[^\d]{0,40}?\b(?:pages?|pgs?|pp?)\b\.?\s*(\d{1,6})/gi)];
+    if (pairs.length) return pairs.map(m => `${plain(m[1])}/${plain(m[2])}`);
+    return [...text.matchAll(/(?<![\d/-])(\d{1,6})\s*\/\s*(\d{1,6})(?![\d/-])/g)].map(m => `${plain(m[1])}/${plain(m[2])}`);
+  }
+
+  function instrumentNumbers(text) {
+    return [...text.matchAll(/\b(?:instr(?:ument)?|inst|doc(?:ument)?|file|clerk'?s file|no)\b\.?\s*(?:no\b\.?|number|#)?\s*:?\s*(\d[\d-]{4,20})/gi)]
+      .map(m => plain(m[1].replace(/-/g, '')));
+  }
+
+  function referenceConflict(cell, fields) {
+    if (UNREADABLE.test(fields.reference)) return false;
+    for (const read of [volumePages, instrumentNumbers]) {
+      const row = read(cell);
+      const source = read(fields.reference);
+      if (row.length && source.length) return !row.some(value => source.includes(value));
+    }
+    return false;
+  }
+
+  const NAME_NOISE = new Set(['the', 'and', 'et', 'ux', 'vir', 'al', 'als', 'aka', 'fka', 'nka', 'dba', 'inc', 'llc', 'lp', 'ltd', 'co', 'company',
+    'corp', 'corporation', 'jr', 'sr', 'ii', 'iii', 'iv', 'mr', 'mrs', 'ms', 'dr', 'husband', 'wife', 'spouse', 'his', 'her', 'their', 'a', 'an', 'of', 'as',
+    'by', 'for', 'to', 'in', 'widow', 'widower', 'single', 'man', 'woman', 'person', 'feme', 'sole', 'trustee', 'trustees', 'trust', 'estate', 'executor',
+    'executrix', 'administrator', 'administratrix', 'independent', 'heirs', 'heir', 'deceased', 'dec', 'individually', 'agent', 'attorney', 'fact',
+    'guardian', 'successor', 'county', 'texas', 'tx', 'formerly', 'joined', 'pro', 'forma', 'community', 'property', 'surviving', 'doc']);
+
+  const nameWords = text => (text.toLowerCase().replace(/['’]/g, '').match(/\p{L}+/gu) || []).filter(word => !NAME_NOISE.has(word));
+  const parties = text => text.split(/;|&|\/|\band\b|\bet\s+(?:ux|vir|al)\b/i).map(nameWords).filter(words => words.some(word => word.length > 2));
+
+  function sameWord(a, b) {
+    if (a === b) return true;
+    const [short, long] = a.length <= b.length ? [a, b] : [b, a];
+    if (short[0] === long[0]) {
+      if (short.length === 1) return true;
+      // Wm for William, Chas for Charles, Natl for National.
+      if (short.length < 5 || long.length - short.length > 2) {
+        let at = 0;
+        for (const letter of long) if (letter === short[at]) at += 1;
+        if (at === short.length && short.length < long.length && !/[aeiou]$/.test(short)) return true;
+      }
+    }
+    if (short.length < 5 || long.length - short.length > 1) return false;
+    // One misread letter in a longer word.
+    let i = 0;
+    while (i < short.length && short[i] === long[i]) i += 1;
+    return short.slice(long.length === short.length ? i + 1 : i) === long.slice(i + 1);
+  }
+
+  function partyConflict(cell, source) {
+    if (UNREADABLE.test(cell) || UNREADABLE.test(source)) return false;
+    const known = parties(source);
+    const pool = known.flat();
+    if (!pool.length) return false;
+    return parties(cell).some(words => {
+      const strange = words.filter(word => !pool.some(other => sameWord(word, other)));
+      if (strange.length === words.length || strange.length > 1) return true;
+      if (!words.some(word => word.length > 2 && pool.some(other => other.length > 2 && sameWord(word, other)))) return true;
+      if (!strange.length) return false;
+      // One unknown word is a different person when the closest source party has a name the row does not.
+      const matched = party => words.filter(word => party.some(other => sameWord(word, other))).length;
+      const closest = known.reduce((best, party) => (matched(party) > matched(best) ? party : best));
+      return closest.some(other => !words.some(word => sameWord(word, other)));
+    });
+  }
+
+  const WORD_NUMBERS = { one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9 };
+  const WORD_PARTS = { half: 2, third: 3, fourth: 4, quarter: 4, fifth: 5, sixth: 6, seventh: 7, eighth: 8, ninth: 9, tenth: 10, twelfth: 12, sixteenth: 16, thirtysecond: 32, sixtyfourth: 64 };
+  const VALUE = /(\d{1,7}(?:,\d{3})*)\s?\/\s?(\d{1,7}(?:,\d{3})*)(?:ths?|nds?|rds?|sts?)?(?![\d/])|(\d{1,3}(?:\.\d{1,8})?)\s?%|\b(one|two|three|four|five|six|seven|eight|nine)[ -](half|third|fourth|quarter|fifth|sixth|seventh|eighth|ninth|tenth|twelfth|sixteenth|thirty-second|sixty-fourth)s?\b/gi;
+
+  // The interest a phrase states: "1/2 of 1/8" and "1/2 x 1/8 = 1/16" are both 0.0625. Null when it is not one clear number.
+  function statedInterest(text) {
+    const phrase = text.slice(0, 600);
+    const found = [...phrase.matchAll(VALUE)].map(m => ({
+      start: m.index,
+      end: m.index + m[0].length,
+      value: m[3] ? Number(m[3]) / 100
+        : m[4] ? WORD_NUMBERS[m[4].toLowerCase()] / WORD_PARTS[m[5].toLowerCase().replace('-', '')]
+          : Number(m[1].replace(/,/g, '')) / Number(m[2].replace(/,/g, '')),
+    })).filter(item => Number.isFinite(item.value) && item.value > 0);
+    if (!found.length || found.length > 8) return null;
+    const totals = [];
+    let total = found[0].value;
+    for (let i = 1; i < found.length; i += 1) {
+      const between = phrase.slice(found[i - 1].end, found[i].start);
+      if (/^[\s(]*(?:interest\s+)?(?:of|x|×|\*)\s+(?:an?\s+|the\s+|undivided\s+|usual\s+|all\s+)*[\s(]*$/i.test(between) || /^\s*[x×*]\s*$/i.test(between)) {
+        total *= found[i].value;
+      } else if (/^[\s()=,]*(?:or\s+)?$/i.test(between)) {
+        // "one-half (1/2)" and "1/2 x 1/8 = 1/16" repeat a value; the last statement is the result.
+        totals.push(total);
+        total = found[i].value;
+      } else return null;
+    }
+    totals.push(total);
+    return { value: totals.at(-1), consistent: totals.every(value => Math.abs(value - totals[0]) < 5e-4) };
+  }
+
+  const ROYALTY = /royalt|\bn?pri\b|\borri\b|\bri\b/i;
+
+  function interestConflict(cell, fields) {
+    if (UNREADABLE.test(cell) || UNREADABLE.test(fields.fraction)) return false;
+    const source = statedInterest(fields.fraction);
+    const row = statedInterest(cell);
+    if (row && !row.consistent) return true;
+    if (/\broyalty deed\b/i.test(fields.type) && /\bminerals?\b|\bmi\b/i.test(cell) && !ROYALTY.test(cell)) return true;
+    if (!source || !source.consistent || !row) return false;
+    if (Math.abs(row.value - source.value) < 5e-4 * Math.max(source.value, 0.02)) return false;
+    // "All, less a reserved 1/4" may be shown as 3/4.
+    const reserved = UNREADABLE.test(fields.reservations) ? null : statedInterest(fields.reservations);
+    return !(reserved && [source.value - reserved.value, source.value * (1 - reserved.value)].some(value => Math.abs(value - row.value) < 5e-4));
+  }
+
+  const FIELD = /^[\s*]*(DOC TYPE|DATE EXECUTED|DATE RECORDED|RECORDING REF|GRANTOR|GRANTEE|FRACTION CONVEYED|RESERVATIONS)[\s*]*:[\s*]*([^\n]*)/gim;
+
+  function abstractFields(abstract) {
+    const values = {};
+    for (const [, name, value] of abstract.matchAll(FIELD)) {
+      const key = name.toUpperCase();
+      values[key] = values[key] ? `${values[key]}; ${value.slice(0, 2000)}` : value.slice(0, 2000);
+    }
+    return {
+      type: values['DOC TYPE'] || '', executed: values['DATE EXECUTED'] || '', recorded: values['DATE RECORDED'] || '',
+      reference: values['RECORDING REF'] || '', grantor: values.GRANTOR || '', grantee: values.GRANTEE || '',
+      fraction: values['FRACTION CONVEYED'] || '', reservations: values.RESERVATIONS || '',
+    };
+  }
+
+  function rowConflicts(row, fields) {
+    return [
+      dateConflict(row.date, fields) && 'date',
+      referenceConflict(row.recording, fields) && 'recording reference',
+      partyConflict(row.grantor, fields.grantor) && 'grantor',
+      partyConflict(row.grantee, fields.grantee) && 'grantee',
+      interestConflict(row.interest, fields) && 'interest conveyed',
+    ].filter(Boolean);
+  }
+
+  function chainRows(opinion) {
+    const rows = [];
+    let inChain = false;
+    let header = null;
+    for (const raw of String(opinion || '').split('\n')) {
+      const line = raw.trim();
+      const isRow = line.startsWith('|') || (line.match(/\|/g) || []).length >= 2;
+      if (!isRow) {
+        const heading = line.replace(/^[#*\s\d.]+/, '').replace(/[*:\s]+$/, '');
+        if (/^chain of title\b/i.test(heading) && heading.length < 60) { inChain = true; header = null; }
+        else if (/^#{1,6}\s/.test(line) || /^\*\*[^*]+\*\*:?$/.test(line)) inChain = false;
+        continue;
+      }
+      if (!inChain || /^[\s|:-]+$/.test(line)) continue;
+      const cells = line.replace(/\\\|/g, '\u0000').replace(/^\||\|$/g, '').split('|')
+        .map(cell => cell.replace(/\u0000/g, '|').replace(/[*_`]/g, '').trim().slice(0, 2000));
+      if (!header || cells.some(cell => /^grantor(?:s|\(s\))?$/i.test(cell))) { header = cells.map(cell => cell.toLowerCase()); continue; }
+      const at = pattern => cells[header.findIndex(name => pattern.test(name))] || '';
+      rows.push({
+        text: cells.join(' | '), date: at(/^date/), recording: at(/^(?:recording|vol|book)/), grantor: at(/^grantor/), grantee: at(/^grantee/), interest: at(/^interest/),
+      });
+    }
+    return rows;
+  }
+
+  function opinionConflictWarnings(abstracts, opinion) {
+    const documents = new Map(numbered(abstracts).map(item => [item.number, item]));
+    const fields = new Map();
+    const conflicts = new Map();
+    for (const row of chainRows(opinion)) {
+      const numbers = [...citedDocumentNumbers(row.text)].filter(number => documents.has(number));
+      if (numbers.length !== 1) continue;
+      const [number] = numbers;
+      if (!fields.has(number)) fields.set(number, abstractFields(documents.get(number).abstract));
+      const found = rowConflicts(row, fields.get(number));
+      if (found.length) conflicts.set(number, new Set([...(conflicts.get(number) || []), ...found]));
+    }
+    const contradicted = [...conflicts].map(([number, found]) => `${label(documents.get(number))}: ${[...found].join(' and ')}`);
+    const unknown = [...String(opinion || '').matchAll(/\bDocs?\.?\s*#?\s*(\d{1,4})(?![\d/%]|[.,]\d|[a-z])/gi)].map(m => Number(m[1])).filter(number => !documents.has(number));
+    return [
+      ...listWarnings('The opinion may contradict these documents, so check them by hand: ', contradicted),
+      ...listWarnings('The opinion cites documents that are not in this job: ', [...new Set(unknown)].map(number => `Doc ${number}`)),
+    ];
+  }
+
+  return { citedDocumentNumbers, documentCoverageWarnings, abstractReviewWarnings, opinionConflictWarnings };
+})();

@@ -6,6 +6,9 @@ import { clampInt, createTimeoutSignal } from './config-utils.js';
 import { invokeModel, isAnthropicModel, isGeminiModel, geminiApiKeyError, modelApiKeyError, shouldUseOpenRouter, sanitizeModelClientError } from './model-client.js';
 import { buildMergeUserMessageContent } from './anthropic-request.js';
 import { runWithConcurrency } from './concurrency.js';
+import '../../public/opinion-checks.js';
+
+const { documentCoverageWarnings, abstractReviewWarnings, opinionConflictWarnings } = globalThis.TitleOpinionChecks;
 
 const DEFAULT_FINAL_SYNTHESIS_MODEL = 'claude-sonnet-5-6';
 
@@ -226,7 +229,7 @@ READABILITY RULES (non-negotiable — the reader scans, doesn't read):
 - Flags column = short uppercase code(s) only, comma-separated: GAP, OVERGRANT, AMBIG, ILLEGIBLE, CURATIVE-NEEDED, PARTIAL, UNRELEASED, or NONE. No prose.
 - Running Balance cell = math result only (e.g. "Owner X: 1/8; Owner Y: 1/16"). No reasoning prose.
 - Each defect's description ≤ 1 sentence. The reasoning belongs in the abstract — link by Source Doc.
-- Cite source documents by the number in their heading, written "Doc 12". Put it at the end of the Recording Ref cell, e.g. "Vol 12, Pg 34 (Doc 12)", and in every Source Doc cell. Write each number out; never use a range.
+- Cite source documents by the number in their heading, written "Doc 12". Put it at the end of the Recording Ref cell, e.g. "Vol 12, Pg 34 (Doc 12)", and in every Source Doc cell. Write "Doc" before every number, e.g. "Doc 3, Doc 4"; never use a range.
 - Do NOT repeat the same finding across multiple sections. Each finding has ONE authoritative location (Defects table); other sections reference it by defect number.
 
 OUTPUT FORMAT (strict — tables where indicated, no narrative between sections):
@@ -277,7 +280,7 @@ Rules:
 - Only use facts from the abstracts provided.
 - Liens, mortgages, leases, and other encumbrances remain UNRELEASED until the release/satisfaction/assignment is cited from the abstracts. No exceptions.
 - Do NOT produce a final ownership determination table — a later pass merges all segments.
-- Cite source documents by the number in their heading, written "Doc 12". Put it at the end of the Recording Ref cell, e.g. "Vol 12, Pg 34 (Doc 12)", and in every Source Doc cell. Write each number out; never use a range.
+- Cite source documents by the number in their heading, written "Doc 12". Put it at the end of the Recording Ref cell, e.g. "Vol 12, Pg 34 (Doc 12)", and in every Source Doc cell. Write "Doc" before every number, e.g. "Doc 3, Doc 4"; never use a range.
 - Give every document in this batch a CHAIN ROWS row, even when it has no effect on title.
 - Do NOT add narrative paragraphs between table rows.
 - Flag gaps explicitly instead of inventing links.`;
@@ -498,8 +501,12 @@ export function buildSynthesisChunks(abstracts, tract, ctx, preamble, systemProm
   return chunks;
 }
 
-export function computePlanId({ jobId, tract, contextNotes, documentIds, abstractDigests }) {
+// Bump when a finished segment can no longer be reused, such as when document numbering changes.
+const SEGMENT_FORMAT = 'job-wide-document-numbers';
+
+export function computePlanId({ jobId, tract, contextNotes, documentIds, abstractDigests, segmentFormat = SEGMENT_FORMAT }) {
   const hash = createHash('sha256');
+  if (segmentFormat) hash.update(`${segmentFormat}|`);
   hash.update(String(jobId || ''));
   hash.update('|');
   hash.update(String(tract || ''));
@@ -803,9 +810,13 @@ async function synthesizeWithBinarySplit({
   } catch (err) {
     throw closeIfPaid(err);
   }
-  const splitLabel = (docs, offset) => docs[0].docNumber
-    ? `Merged (Documents ${docs[0].docNumber}-${docs[docs.length - 1].docNumber})`
-    : `Documents ${offset + 1}-${offset + docs.length} partial synthesis`;
+  const splitLabel = (docs, offset) => {
+    const range = item => (item.docNumber ? [item.docNumber, item.docNumber] : item.filename.match(/\(Documents (\d+)-(\d+)\)$/)?.slice(1));
+    const [first, last] = [range(docs[0]), range(docs[docs.length - 1])];
+    return first && last
+      ? `Merged (Documents ${first[0]}-${last[1]})`
+      : `Documents ${offset + 1}-${offset + docs.length} partial synthesis`;
+  };
   const mergeAbstracts = [
     { filename: splitLabel(left, 0), abstract: leftResult.text },
     { filename: splitLabel(right, left.length), abstract: rightResult.text },
@@ -1457,15 +1468,20 @@ export async function planJobSynthesis(jobId, options = {}) {
     err.statusCode = 409;
     throw err;
   }
-  const planId = computePlanId({
+  const planInput = {
     jobId,
     tract: job.subjectTract || options.tract || '',
     contextNotes: job.contextNotes || options.contextNotes || '',
     documentIds: orderedAbstracts.map(item => item.documentId || item.id),
     abstractDigests: orderedAbstracts.map(computeAbstractDigest),
-  });
-
+  };
+  let planId = computePlanId(planInput);
   const existingPlanId = await store.getCurrentSynthesisPlanId(jobId);
+  if (existingPlanId !== planId && job.status === 'partial_failed' && !options.rebuild && !options.force) {
+    // Saving a new plan deletes the saved opinion, so a finished job keeps its older plan until it is rebuilt.
+    const earlierPlanId = computePlanId({ ...planInput, segmentFormat: '' });
+    if (existingPlanId === earlierPlanId && (await store.getJobResult?.(jobId))?.planId === earlierPlanId) planId = earlierPlanId;
+  }
   let plan = null;
   if (existingPlanId === planId) {
     const existingSegments = await store.listSynthesisSegments(jobId, planId);
@@ -1940,7 +1956,13 @@ async function collectFailedDocuments(store, jobId) {
   const chunks = store.listFailedChunks
     ? await store.listFailedChunks(jobId)
     : (store.listChunks ? (await store.listChunks(jobId)).filter(chunk => chunk.abstractionStatus === 'failed') : []);
-  return chunks.map(chunk => ({
+  const unread = store.listUnreadDocuments ? await store.listUnreadDocuments(jobId) : [];
+  return [...unread.map(doc => ({
+    documentId: doc.id,
+    filename: doc.filename,
+    errorType: 'document_not_read',
+    errorMessage: 'No page of this document was read.',
+  })), ...chunks.map(chunk => ({
     chunkId: chunk.id,
     documentId: chunk.documentId,
     chunkOrder: chunk.chunkOrder,
@@ -1949,7 +1971,7 @@ async function collectFailedDocuments(store, jobId) {
     pageEnd: chunk.pageEnd,
     errorType: chunk.abstractionErrorType,
     errorMessage: chunk.abstractionErrorMessage,
-  }));
+  }))];
 }
 
 const LOST_SEGMENT_ERROR = 'synthesis_segment_failed';
@@ -1963,142 +1985,6 @@ function withDocumentsLostWithSegments(failedDocs, failedSegments) {
     errorMessage: `Read, but left out of the opinion because part ${segment.segmentIndex + 1} of the synthesis failed.`,
   })));
   return [...failedDocs, ...lost.filter(doc => !alreadyListed.has(doc.documentId))];
-}
-
-export function citedDocumentNumbers(text) {
-  const cited = new Set();
-  for (const match of String(text || '').matchAll(/\bDocs?\.?\s*#?\s*(\d+(?![\d/])(?:\s*(?:,|&|and)\s*(?:and\s*)?(?:Docs?\.?\s*#?\s*)?\d+(?![\d/]))*)/gi)) {
-    for (const number of match[1].match(/\d+/g)) cited.add(Number(number));
-  }
-  return cited;
-}
-
-export function documentCoverageWarnings(abstracts, opinion) {
-  const cited = citedDocumentNumbers(opinion);
-  const missing = abstracts.map((item, index) => ({ number: item.docNumber || index + 1, filename: item.filename }))
-    .filter(item => !cited.has(item.number));
-  if (!missing.length) return [];
-  if (missing.length === abstracts.length) {
-    return ['The opinion does not cite its source documents by number, so check that every document was considered.'];
-  }
-  return [`The opinion never cites these documents, so check them by hand: ${missing.map(item => `${item.filename} (Doc ${item.number})`).join(', ')}.`];
-}
-
-const REVIEW_REASONS = {
-  fraction_mismatch: 'fraction conveyed',
-  reservation_fraction_mismatch: 'reserved fraction',
-  minerals_without_fraction: 'fraction conveyed',
-  legal_desc_mismatch: 'legal description',
-  low_text_match: 'details',
-  inverted_dates: 'dates',
-};
-
-function numericInterests(text) {
-  const values = [];
-  for (const [, top, bottom] of String(text).matchAll(/(\d[\d,]*)\s*\/\s*(\d[\d,]*)/g)) {
-    const value = Number(top.replace(/,/g, '')) / Number(bottom.replace(/,/g, ''));
-    if (value > 0 && value < 1) values.push(value);
-  }
-  for (const [, percent] of String(text).matchAll(/(\d+(?:\.\d+)?)\s*%/g)) {
-    if (percent > 0 && percent < 100) values.push(percent / 100);
-  }
-  return values;
-}
-
-function calendarDays(text) {
-  const months = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
-  const days = new Set();
-  const add = (year, month, day) => days.add(`${Number(year)}-${Number(month)}-${Number(day)}`);
-  for (const m of String(text).matchAll(/\b(\d{4})-(\d{1,2})-(\d{1,2})\b/g)) add(m[1], m[2], m[3]);
-  for (const m of String(text).matchAll(/\b(\d{1,2})[/-](\d{1,2})[/-](\d{4})\b/g)) add(m[3], m[1], m[2]);
-  for (const m of String(text).matchAll(/\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(\d{4})\b/gi)) add(m[3], months.indexOf(m[1].toLowerCase()) + 1, m[2]);
-  for (const m of String(text).matchAll(/\b(\d{1,2})(?:st|nd|rd|th)?\s+(?:day of\s+)?(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?,?\s+(\d{4})\b/gi)) add(m[3], months.indexOf(m[2].toLowerCase()) + 1, m[1]);
-  return days;
-}
-
-// Compares one chain row with the abstract it cites. Anything unreadable or not comparable is left alone.
-function rowConflicts(cell, abstract) {
-  const field = name => [...abstract.matchAll(new RegExp(`^${name}:(.*)$`, 'gim'))].map(m => m[1]).join(' ');
-  const unreadable = text => !text.trim() || /illegible|unclear|not stated|not visible|unrecorded|not applicable|unknown/i.test(text);
-  const conflicts = [];
-
-  const rowDays = calendarDays(cell.date);
-  const sourceDates = `${field('DATE EXECUTED')} ${field('DATE RECORDED')}`;
-  const sourceDays = calendarDays(sourceDates);
-  if (rowDays.size && sourceDays.size && !/illegible/i.test(sourceDates) && ![...rowDays].some(day => sourceDays.has(day))) conflicts.push('date');
-
-  const digits = text => (text.replace(/(\d),(?=\d{3}\b)/g, '$1').match(/\d+/g) || []).map(n => n.replace(/^0+(?=\d)/, ''));
-  const rowRef = digits(cell.recording.replace(/\bDocs?\.?\s*#?\s*\d+/gi, '')).slice(0, 2);
-  const sourceRef = field('RECORDING REF');
-  const sourceNumbers = digits(sourceRef);
-  if (rowRef.length && sourceNumbers.length && !unreadable(sourceRef)
-    && !rowRef.every(n => sourceNumbers.includes(n)) && !sourceNumbers.join('').includes(rowRef.join(''))) conflicts.push('recording reference');
-
-  const words = text => (text.toLowerCase().match(/[\p{L}]{3,}/gu) || []).filter(w => !/^(?:the|and|et|ux|vir|als?|inc|llc|ltd|company|corp|trust|trustee|estate|heirs?|husband|wife|jr|sr|iii)$/.test(w));
-  for (const party of ['grantor', 'grantee']) {
-    const source = field(party.toUpperCase());
-    const rowWords = words(cell[party]);
-    const sourceWords = words(source);
-    if (rowWords.length && sourceWords.length && !unreadable(cell[party]) && !unreadable(source)
-      && !rowWords.some(w => sourceWords.includes(w))) conflicts.push(party);
-  }
-
-  const terms = abstract.replace(/^LEGAL DESC:[\s\S]*?(?=^[A-Z][A-Z/ -]+:|(?![\s\S]))/gm, '');
-  const source = numericInterests(terms);
-  const worded = /\b(?:half|halves|thirds?|fourths?|quarters?|fifths?|sixths?|sevenths?|eighths?|ninths?|tenths?|\w+(?:teen|tie)ths?|(?:twenty|thirty|forty|fifty|sixty)-\w+ths?|thirty-seconds?)\b/i.test(terms);
-  const interests = numericInterests(cell.interest);
-  if (interests.length && source.length && !worded && !/illegible/i.test(field('FRACTION CONVEYED'))) {
-    // A row may show a product or what is left after a reservation instead of the stated fraction.
-    const base = [...source, ...source.map(v => 1 - v)];
-    const accepted = [...base, ...source.flatMap((a, i) => source.flatMap((b, j) => (i === j ? [] : [a * b, a * (1 - b)])))];
-    if (!interests.some(v => accepted.some(a => Math.abs(a - v) < 1e-4))) conflicts.push('interest conveyed');
-  }
-  return conflicts;
-}
-
-function chainRows(opinion) {
-  const section = String(opinion || '').split(/^##\s+/m).find(part => /^CHAIN OF TITLE/i.test(part)) || '';
-  const rows = section.split('\n').filter(line => line.trim().startsWith('|'))
-    .map(line => line.trim().replace(/^\||\|$/g, '').split(/(?<!\\)\|/).map(value => value.trim()));
-  const header = (rows[0] || []).map(name => name.toLowerCase());
-  const at = (row, pattern) => row[header.findIndex(name => pattern.test(name))] || '';
-  return rows.slice(1).filter(row => !row.every(value => /^:?-*:?$/.test(value))).map(row => ({
-    text: row.join(' | '),
-    date: at(row, /^date/),
-    recording: at(row, /^recording/),
-    grantor: at(row, /^grantor/),
-    grantee: at(row, /^grantee/),
-    interest: at(row, /^interest/),
-  }));
-}
-
-export function opinionConflictWarnings(abstracts, opinion) {
-  const byNumber = new Map(abstracts.map((item, index) => [item.docNumber || index + 1, item]));
-  const conflicts = new Map();
-  for (const row of chainRows(opinion)) {
-    const numbers = [...citedDocumentNumbers(row.text)];
-    const item = numbers.length === 1 ? byNumber.get(numbers[0]) : null;
-    if (!item) continue;
-    const found = conflicts.get(numbers[0]) || new Set();
-    rowConflicts(row, String(item.abstract || '')).forEach(name => found.add(name));
-    conflicts.set(numbers[0], found);
-  }
-  const warnings = [...conflicts].filter(([, found]) => found.size).map(([number, found]) => (
-    `The opinion may contradict ${byNumber.get(number).filename} (Doc ${number}): the ${[...found].join(' and ')} ${found.size === 1 ? 'does' : 'do'} not match. Check it against the document.`
-  ));
-  const unknown = [...citedDocumentNumbers(opinion)].filter(number => !byNumber.has(number));
-  if (unknown.length) warnings.push(`The opinion cites documents that are not in this job: ${unknown.map(n => `Doc ${n}`).join(', ')}.`);
-  return warnings;
-}
-
-function abstractReviewWarnings(abstracts) {
-  return abstracts.flatMap(item => {
-    const reasons = [...String(item.abstract || '').matchAll(/^REVIEW REQUIRED: .*?\(([^)]*)\)/gm)].map(match => match[1]);
-    const names = reasons.flatMap(reason => reason.split(', ')).map(reason => (
-      REVIEW_REASONS[reason] || reason.replace(/^identity_field_mismatch:/, '').replace(/_/g, ' ')
-    ));
-    return names.length ? [`Check ${item.filename} against the source: its summary may have the wrong ${[...new Set(names)].join(', ')}.`] : [];
-  });
 }
 
 function segmentResultWarnings(segment) {
@@ -2147,14 +2033,26 @@ function truncateForBudget(text, maxBytes) {
   return text.slice(0, lo);
 }
 
-function followupLimitations(result) {
+function followupLimitations(result, envelopeBytes) {
   const names = [...new Set((result?.failedDocuments || []).map(d => d?.filename || d?.originalFilename || d?.name).filter(Boolean))];
   const lines = [
     ...(names.length ? [`Documents not reflected in this opinion: ${names.join(', ')}.`] : []),
     ...(result?.warnings || []).map(String).filter(w => !w.startsWith('synthesis_driver:')),
   ];
-  return lines.length
-    ? `## Known Limits Of This Opinion\n\n${lines.map(line => `- ${line}`).join('\n')}\n\nSay so when one of these limits affects the answer.\n\n`
+  // Long lists must not crowd the opinion out of the request.
+  const budget = Math.min(20_000, Math.floor(envelopeBytes / 10));
+  const kept = [];
+  let used = 0;
+  for (const line of lines) {
+    if (used + line.length > budget) {
+      kept.push(`${line.slice(0, Math.max(0, budget - used))}… (list cut short; the opinion page shows every limit)`);
+      break;
+    }
+    kept.push(line);
+    used += line.length;
+  }
+  return kept.length
+    ? `## Known Limits Of This Opinion\n\n${kept.map(line => `- ${line}`).join('\n')}\n\nSay so when one of these limits affects the answer.\n\n`
     : '';
 }
 
@@ -2166,8 +2064,8 @@ export function buildFollowupMessages({
   result = null,
   configOverrides = {},
 }) {
-  const limitations = followupLimitations(result);
   const config = getSynthesisConfig(configOverrides);
+  const limitations = followupLimitations(result, config.requestEnvelopeSafeBytes);
   const safeOpinion = String(finalTitleOpinion || '');
   let truncationWarning = null;
 
