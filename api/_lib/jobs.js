@@ -50,6 +50,8 @@ import {
   validateChunkFinalizationStorage,
 } from './storage.js';
 
+const STILL_UNREAD_WARNING = 'The server still had unread pages when this opinion was saved, so it is not marked complete.';
+
 let cachedStore = null;
 
 export {
@@ -2189,7 +2191,7 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
                       FROM document_chunks
                       WHERE job_id = ${jobId}::text
                         AND COALESCE(abstraction_status, 'pending') NOT IN ('completed', 'split_superseded')
-                        AND NOT (document_id = ANY(${readDocumentIds}::text[]))
+                        AND (document_id = ANY(${readDocumentIds}::text[])) IS NOT TRUE
                     )
                     OR EXISTS (
                       SELECT 1
@@ -2208,7 +2210,7 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
                       FROM document_chunks
                       WHERE job_id = ${jobId}::text
                         AND COALESCE(abstraction_status, 'pending') NOT IN ('completed', 'split_superseded')
-                        AND NOT (document_id = ANY(${readDocumentIds}::text[]))
+                        AND (document_id = ANY(${readDocumentIds}::text[])) IS NOT TRUE
                     )
                     OR EXISTS (
                       SELECT 1
@@ -2249,7 +2251,9 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
           )
           SELECT
             ${id}::text, saved_job.id, ${payload.planId || null}::text, saved_job.status,
-            ${payload.finalTitleOpinion || ''}, ${JSON.stringify(warnings)}::jsonb, ${JSON.stringify(failedDocuments)}::jsonb,
+            ${payload.finalTitleOpinion || ''},
+            CASE WHEN saved_job.status = ${status}::text THEN ${JSON.stringify(warnings)}::jsonb ELSE ${JSON.stringify([...warnings, STILL_UNREAD_WARNING])}::jsonb END,
+            ${JSON.stringify(failedDocuments)}::jsonb,
             ${payload.modelUsed || null}::text, ${payload.inputTokens ?? null}::integer, ${payload.outputTokens ?? null}::integer, ${payload.payloadBytes ?? null}::integer,
             ${payload.synthesisDurationMs ?? null}::integer, now()
           FROM saved_job
@@ -2593,9 +2597,11 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
               blobUrl = copied.blobUrl || blobUrl;
             }
           } catch (err) {
-            if (!isOriginalFileExpiredError(err)) throw err;
-            errorType = ORIGINAL_FILE_EXPIRED_TYPE;
-            errorMessage = ORIGINAL_FILE_EXPIRED_MESSAGE;
+            // After any other storage error the chunk keeps pointing at the earlier job's file, which a retry can still read.
+            if (isOriginalFileExpiredError(err)) {
+              errorType = ORIGINAL_FILE_EXPIRED_TYPE;
+              errorMessage = ORIGINAL_FILE_EXPIRED_MESSAGE;
+            }
           }
         }
         chunksToInsert.push({

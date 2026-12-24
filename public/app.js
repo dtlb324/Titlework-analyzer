@@ -4326,13 +4326,18 @@ async function fetchServerJobResult(jobId) {
   });
 }
 
+// Older records can lack a document ID. Those parts are still unread, so each stays listed on its own.
+const unreadKey = part => part.documentId || part.id || part.originalFilename || part.filename || '';
+
 // One entry per document, however many of its parts failed.
 function unreadDocumentsFrom(parts) {
   const byId = new Map();
   for (const part of parts || []) {
-    if (!part?.documentId || byId.has(part.documentId)) continue;
-    byId.set(part.documentId, {
-      documentId: part.documentId,
+    const key = part && unreadKey(part);
+    if (!key || byId.has(key)) continue;
+    byId.set(key, {
+      ...(part.documentId ? {} : { id: part.id || null }),
+      documentId: part.documentId || null,
       originalFilename: part.originalFilename || part.filename || '',
       errorMessage: part.errorMessage || '',
     });
@@ -4351,21 +4356,23 @@ function unreadInOpinion(opinion, readIds = new Set()) {
     .filter(doc => doc.errorType !== 'synthesis_segment_failed' && !readIds.has(doc.documentId)));
 }
 
+// Returns the result as the server saved it. The server may hold unread pages this tab does not know about.
 async function saveBrowserJobResult(jobId, result) {
-  return await durableJsonFetch(`/api/jobs/${encodeURIComponent(jobId)}/result`, {
+  const saved = (await durableJsonFetch(`/api/jobs/${encodeURIComponent(jobId)}/result`, {
     method: 'POST',
     body: JSON.stringify(result),
-  });
+  }))?.result;
+  if (!saved?.status || saved.status === result.status) return result;
+  return { ...result, status: saved.status, warnings: saved.warnings || result.warnings };
 }
 
 async function saveBrowserResultOrWarn(jobId, result) {
   try {
-    await saveBrowserJobResult(jobId, result);
-    return true;
+    return await saveBrowserJobResult(jobId, result);
   } catch (err) {
     console.warn('Could not save the browser-synthesized title opinion', err);
     showError(`This opinion was not saved to the job (${err.message}). Export it as a PDF before leaving this page.`);
-    return false;
+    return null;
   }
 }
 
@@ -4508,8 +4515,8 @@ async function runServerDocumentAbstraction(jobId, fileList, items, run) {
   activeJobCompletedDocuments = Math.max(activeJobCompletedDocuments, abstracts.length);
   updateProgress(85, `Loaded ${abstracts.length} saved server abstract${abstracts.length === 1 ? '' : 's'}...`, items);
   const identified = (status.failedChunks || []).filter(chunk => chunk.documentId);
-  const unreadDocuments = unreadDocumentsFrom(identified);
-  const unreadDocumentIds = unreadDocuments.map(doc => doc.documentId);
+  const unreadDocuments = unreadDocumentsFrom(status.failedChunks);
+  const unreadDocumentIds = unreadDocuments.map(doc => doc.documentId).filter(Boolean);
   return {
     abstracts,
     failedChunkCount: status.failed || 0,
@@ -6124,7 +6131,7 @@ async function rereadFlaggedPdfsAsHighDpi() {
     const isPartial = missingDocsCount > 0;
     const totalDocs = sourceList.length || documentAbstracts.length;
     const completedDocs = completedDocumentsForJob(documentAbstracts.length, totalDocs);
-    const exportResult = {
+    let exportResult = {
       status: isPartial ? 'partial_failed' : 'complete',
       finalTitleOpinion: synthesis,
       warnings: isPartial
@@ -6139,7 +6146,9 @@ async function rereadFlaggedPdfsAsHighDpi() {
     if (jobId) {
       const jobTotalDocs = Number(currentJobData?.totalDocuments) || totalDocs;
       const reopened = await reopenJobForBrowserResult(jobId, currentJobData?.status, completedDocs, missingDocsCount, jobTotalDocs);
-      savedResultOk = await saveBrowserResultOrWarn(jobId, exportResult);
+      const saved = await saveBrowserResultOrWarn(jobId, exportResult);
+      savedResultOk = Boolean(saved);
+      if (saved) exportResult = saved;
       if (savedResultOk) await applyReopenedCounts(jobId, reopened);
       else await restoreJobAfterFailedSave(jobId, reopened);
     }
@@ -6223,14 +6232,15 @@ async function rereadJobPdfsAsHighDpi(job) {
     // What this tab read counts only while its readings are the ones in use.
     const readHere = new Set(usesTabReadings ? sessionReadDocumentsByJob.get(job.id) : []);
     // A browser-written opinion can leave out documents the server has no record of.
-    const unread = new Map(unreadDocumentsFrom([
-      ...(failedChunks || []),
-      ...(writtenInBrowser ? failedDocumentList(rdLatestJob.result.failedDocuments) : []),
-    ]).filter(doc => !readHere.has(doc.documentId)).map(doc => [doc.documentId, doc]));
-    let unnamedUnread = writtenInBrowser ? Math.max(0, failedDocumentCount(job.failedDocuments) - unread.size) : 0;
+    const unreadInResult = writtenInBrowser ? failedDocumentList(rdLatestJob.result.failedDocuments) : [];
+    const unread = new Map(unreadDocumentsFrom([...(failedChunks || []), ...unreadInResult])
+      .filter(doc => !readHere.has(doc.documentId)).map(doc => [unreadKey(doc), doc]));
+    // Read in this tab, but the opinion that used the reading could not be saved.
+    const unsavedReadings = unreadInResult.filter(doc => doc.documentId && readHere.has(doc.documentId)).length;
+    let unnamedUnread = writtenInBrowser ? Math.max(0, failedDocumentCount(job.failedDocuments) - unread.size - unsavedReadings) : 0;
     const unreadDocumentIds = new Set(unread.keys());
     const candidates = findHighDpiRereadCandidates(mergedAbstracts, sourceFiles, { includeMissing: true, unreadDocumentIds });
-    if (!candidates.length) {
+    if (!candidates.length && !unsavedReadings) {
       jobActionError = { jobId: job.id, text: 'No illegible or failed PDF documents were found to re-read.' };
       renderJobActionError(job.id);
       return;
@@ -6278,7 +6288,7 @@ async function rereadJobPdfsAsHighDpi(job) {
       remainingFailed,
       totalDocs,
     );
-    const result = {
+    let result = {
       status: remainingFailed || statusUnknown ? 'partial_failed' : 'complete',
       finalTitleOpinion: synthesis,
       warnings: [
@@ -6292,7 +6302,7 @@ async function rereadJobPdfsAsHighDpi(job) {
       synthesisDriver: 'browser',
     };
     try {
-      await saveBrowserJobResult(job.id, result);
+      result = await saveBrowserJobResult(job.id, result);
     } catch (err) {
       await restoreJobAfterFailedSave(job.id, reopened);
       throw err;
@@ -6762,7 +6772,7 @@ async function runStagedAnalysis(files, runOptions = {}) {
         modelUsed: SYNTHESIS_MODEL,
         synthesisDriver: 'browser',
       };
-      if (!await saveBrowserResultOrWarn(job.id, exportResult)) exportResult = { ...exportResult, status: null };
+      exportResult = await saveBrowserResultOrWarn(job.id, exportResult) || { ...exportResult, status: null };
     }
     if (isAnalysisCanceled(run)) return;
     clearProgressTimer();
@@ -7424,7 +7434,7 @@ async function analyzeAdditional(additionalOptions = {}) {
         modelUsed: SYNTHESIS_MODEL,
         synthesisDriver: 'browser',
       };
-      if (!await saveBrowserResultOrWarn(job.id, exportResult)) exportResult = { ...exportResult, status: null };
+      exportResult = await saveBrowserResultOrWarn(job.id, exportResult) || { ...exportResult, status: null };
     }
     if (isAnalysisCanceled(run)) return;
     items[items.length - 1].status = 'done';
