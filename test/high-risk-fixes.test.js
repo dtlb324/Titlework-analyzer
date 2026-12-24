@@ -391,7 +391,7 @@ test('H4: non-fatal preview DB errors, merge lease renewal, repair retry cap, an
     async saveJobResult(_j, payload) { this.saved = payload; return payload; },
     async getSynthesisStatus() { return { job: this.job, total: 2, pending: 0, processing: 0, complete: 2, failed: 0, retry_wait: 0, hasResult: Boolean(this.saved) }; },
   };
-  const opinion = makeGoodOpinion('Streamed despite preview DB blip');
+  const opinion = makeGoodOpinion('Streamed despite preview DB blip. Docs 1, 2.');
   const res = await processSynthesisJob('job_h4', {
     store: h4Store,
     workerId: 'wkr_h4',

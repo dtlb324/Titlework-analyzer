@@ -600,10 +600,12 @@ function goodSegmentSummary(idx) {
   ].join('\n');
 }
 
-function goodFinalOpinion(noteWarnings = '') {
+// Cites Doc 1 to `docs`, because an opinion that skips a document is not complete.
+function goodFinalOpinion(noteWarnings = '', docs = 250) {
   return [
     '## CHAIN OF TITLE',
     'Chronological chain has been reconstructed for the subject tract with running fractional balances.',
+    `Sources: Docs ${Array.from({ length: docs }, (_, i) => i + 1).join(', ')}.`,
     '## MINERAL INTEREST CALCULATION',
     '| Owner | Mineral Interest |',
     '| Person | 1/4 |',

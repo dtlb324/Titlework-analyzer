@@ -25,7 +25,7 @@ function test(name, fn) {
 const OPINION = [
   '# Title Opinion',
   '## Chain of Title',
-  'Grantor A conveyed to Grantee B.',
+  'Grantor A conveyed to Grantee B (Docs 1, 2).',
   '## Final Ownership',
   'B owns 100% of the minerals.',
   '## Opinion Qualifications',

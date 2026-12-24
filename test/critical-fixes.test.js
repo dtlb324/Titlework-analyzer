@@ -643,7 +643,7 @@ test('Critical #8: oversized multi-segment merges bypass single-call compaction 
       }
       return { text: 'CHAIN segment ' + 'a'.repeat(4_000_000), model: 'gemini-3.1-flash-lite', usage: { input_tokens: 10, output_tokens: 10 } };
     }
-    return { text: makeGoodOpinion('Merged via tree.'), model: 'claude-sonnet-5-6', usage: { input_tokens: 10, output_tokens: 10 } };
+    return { text: makeGoodOpinion(`Merged via tree. Docs ${Array.from({ length: 40 }, (_, i) => i + 1).join(', ')}.`), model: 'claude-sonnet-5-6', usage: { input_tokens: 10, output_tokens: 10 } };
   };
 
   try {
