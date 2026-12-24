@@ -873,6 +873,22 @@ test('browser synthesis numbers documents across segments too', async () => {
   assert.match(inputs.at(-1), /### Segment 1 \(Documents 1-/);
 });
 
+test('a document missing from the final opinion is named', async () => {
+  const { id } = await seedJob([...goodDocs(3), { name: 'lien.pdf', chunks: [{ text: 'DOC TYPE: Deed of Trust' }] }]);
+  await processSynthesisJob(id, { store, config: { chunkSize: 2, maxAttempts: 1 }, modelClient: async request => (
+    reply(request.system === PARTIAL_SYNTHESIS_PROMPT ? SEGMENT : opinionCiting(1, 2, 3))
+  ) });
+  const { status, warnings } = await store.getJobResult(id);
+  assert.equal(status, 'partial_failed', 'an opinion must cite every document');
+  assert.deepEqual(warnings, ['The opinion never cites these documents, so check them by hand: lien.pdf (Doc 4).']);
+});
+
+test('citations are read one number at a time, never as a range or a fraction', async () => {
+  const { citedDocumentNumbers } = await import('../api/_lib/synthesis.js');
+  assert.deepEqual([...citedDocumentNumbers('Vol 3 (Doc 7); Docs 8, 9 and 10; Doc 11, 1/8 interest')], [7, 8, 9, 10, 11]);
+  assert.deepEqual([...citedDocumentNumbers('Docs 1-120')], [1]);
+});
+
 // --- run ---
 for (const { name, fn } of tests) {
   try {

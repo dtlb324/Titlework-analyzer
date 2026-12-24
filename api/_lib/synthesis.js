@@ -1670,8 +1670,10 @@ export async function processSynthesisJob(jobId, options = {}) {
       if (!validation.ok) opinionWarnings.push(`final_validation_failed: ${validation.reason}`);
       const failedDocs = await failedDocumentsForMerge();
       if (failedDocs.length) opinionWarnings.push(`${failedDocs.length} document abstract(s) excluded due to abstraction failure.`);
+      const uncited = validation.ok ? documentCoverageWarnings(abstracts, onlySummary.summaryText) : [];
+      opinionWarnings.push(...uncited);
       await appendResultWarnings(opinionWarnings);
-      const status = !validation.ok ? 'failed' : failedDocs.length || reviewWarnings.length ? 'partial_failed' : 'complete';
+      const status = !validation.ok ? 'failed' : failedDocs.length || reviewWarnings.length || uncited.length ? 'partial_failed' : 'complete';
       const resultPayload = {
         planId,
         status,
@@ -1725,8 +1727,10 @@ export async function processSynthesisJob(jobId, options = {}) {
         lastMergeStreamMeta = { streamed: merged.streamed, timeToFirstDeltaMs: merged.timeToFirstDeltaMs };
         const failedDocs = await failedDocumentsForMerge();
         if (failedDocs.length) warningsAccum.push(`${failedDocs.length} document abstract(s) excluded due to abstraction failure.`);
+        const uncited = validation.ok ? documentCoverageWarnings(abstracts, merged.text) : [];
+        warningsAccum.push(...uncited);
         await appendResultWarnings(warningsAccum);
-        const status = !validation.ok ? 'failed' : failedDocs.length || reviewWarnings.length ? 'partial_failed' : 'complete';
+        const status = !validation.ok ? 'failed' : failedDocs.length || reviewWarnings.length || uncited.length ? 'partial_failed' : 'complete';
         const resultPayload = {
           planId,
           status,
@@ -1810,6 +1814,9 @@ export async function processSynthesisJob(jobId, options = {}) {
           lastMergeStreamMeta = { streamed: merged.streamed, timeToFirstDeltaMs: merged.timeToFirstDeltaMs };
           const failedDocs = await failedDocumentsForMerge();
           if (failedDocs.length) warningsAccum.push(`${failedDocs.length} document abstract(s) excluded due to abstraction failure.`);
+          const lostIds = new Set(failedSegments.flatMap(segment => segment.documentIds || []));
+          const mergedDocs = abstracts.filter(item => !lostIds.has(item.documentId || item.id));
+          if (validation.ok) warningsAccum.push(...documentCoverageWarnings(mergedDocs, merged.text));
           await appendResultWarnings(warningsAccum);
           const resultStatus = validation.ok ? 'partial_failed' : 'failed';
           const resultPayload = {
@@ -1954,6 +1961,25 @@ function withDocumentsLostWithSegments(failedDocs, failedSegments) {
     errorMessage: `Read, but left out of the opinion because part ${segment.segmentIndex + 1} of the synthesis failed.`,
   })));
   return [...failedDocs, ...lost.filter(doc => !alreadyListed.has(doc.documentId))];
+}
+
+export function citedDocumentNumbers(text) {
+  const cited = new Set();
+  for (const match of String(text || '').matchAll(/\bDocs?\.?\s*#?\s*(\d+(?![\d/])(?:\s*(?:,|&|and)\s*(?:and\s*)?(?:Docs?\.?\s*#?\s*)?\d+(?![\d/]))*)/gi)) {
+    for (const number of match[1].match(/\d+/g)) cited.add(Number(number));
+  }
+  return cited;
+}
+
+export function documentCoverageWarnings(abstracts, opinion) {
+  const cited = citedDocumentNumbers(opinion);
+  const missing = abstracts.map((item, index) => ({ number: item.docNumber || index + 1, filename: item.filename }))
+    .filter(item => !cited.has(item.number));
+  if (!missing.length) return [];
+  if (missing.length === abstracts.length) {
+    return ['The opinion does not cite its source documents by number, so check that every document was considered.'];
+  }
+  return [`The opinion never cites these documents, so check them by hand: ${missing.map(item => `${item.filename} (Doc ${item.number})`).join(', ')}.`];
 }
 
 function abstractReviewWarnings(abstracts) {

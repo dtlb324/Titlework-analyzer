@@ -12,7 +12,7 @@ import { invokeModel } from '../api/_lib/model-client.js';
 const tests = [];
 function test(name, fn) { tests.push({ name, fn }); }
 
-const OPINION = '## CHAIN OF TITLE\n| Grantor | Grantee |\n| A | B |\n\n## FINAL OWNERSHIP\nB has one-half mineral interest.\n\n## OPINION QUALIFICATIONS\n'
+const OPINION = '## CHAIN OF TITLE\n| Grantor | Grantee | Source Doc |\n| A | B | Doc 1, Doc 2 |\n\n## FINAL OWNERSHIP\nB has one-half mineral interest.\n\n## OPINION QUALIFICATIONS\n'
   + 'Verify all instruments against source records. '.repeat(8)
   + '\n- Recorded release qualification: the source instrument is missing. Verify manually before relying on ownership.';
 const TRUNCATED_OPINION = OPINION.slice(0, OPINION.indexOf('missing.'));
