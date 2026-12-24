@@ -2177,6 +2177,7 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
         const status = JOB_RESULT_STATUSES.has(payload.status) ? payload.status : 'complete';
         const warnings = Array.isArray(payload.warnings) ? payload.warnings : [];
         const failedDocuments = Array.isArray(payload.failedDocuments) ? payload.failedDocuments : [];
+        const readDocumentIds = Array.isArray(payload.readDocumentIds) ? payload.readDocumentIds : [];
         if (!isValidStatusTransition(job.status, status)) return null;
         const rows = await sql`
           WITH saved_job AS (
@@ -2188,12 +2189,14 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
                       FROM document_chunks
                       WHERE job_id = ${jobId}::text
                         AND COALESCE(abstraction_status, 'pending') NOT IN ('completed', 'split_superseded')
+                        AND NOT (document_id = ANY(${readDocumentIds}::text[]))
                     )
                     OR EXISTS (
                       SELECT 1
                       FROM job_documents
                       WHERE job_id = ${jobId}::text
                         AND COALESCE(upload_status, '') NOT IN ('uploaded', 'skipped')
+                        AND NOT (id = ANY(${readDocumentIds}::text[]))
                     )
                   ) THEN 'partial_failed'
                   ELSE ${status}::text
@@ -2205,12 +2208,14 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
                       FROM document_chunks
                       WHERE job_id = ${jobId}::text
                         AND COALESCE(abstraction_status, 'pending') NOT IN ('completed', 'split_superseded')
+                        AND NOT (document_id = ANY(${readDocumentIds}::text[]))
                     )
                     OR EXISTS (
                       SELECT 1
                       FROM job_documents
                       WHERE job_id = ${jobId}::text
                         AND COALESCE(upload_status, '') NOT IN ('uploaded', 'skipped')
+                        AND NOT (id = ANY(${readDocumentIds}::text[]))
                     )
                   ) THEN 'complete with synthesis warnings'
                   WHEN status = ${status}::text THEN current_phase
@@ -2756,6 +2761,10 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
           WHERE id = ${targetJobId} AND status IN ('created', 'uploading')
           RETURNING total_documents
         `,
+        q`
+          SELECT id, fingerprint FROM job_documents
+          WHERE job_id = ${targetJobId} AND fingerprint = ANY(${sourceDocumentKeys}::text[])
+        `,
       ];
 
       let results;
@@ -2791,7 +2800,9 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
         await refreshUploadCounts(targetJobId);
       }
       const totalDocuments = results[6]?.[0]?.total_documents;
-      return { imported, carriedDocuments, unreadDocuments, totalDocuments, sourceJobId, targetJobId, nextChunkOrder };
+      // Copied documents get new IDs. A page still holding their files needs them to match a later re-read.
+      const documentIds = Object.fromEntries((results[7] || []).map(row => [row.fingerprint.slice(`continuation:${sourceJobId}:`.length), row.id]));
+      return { imported, carriedDocuments, unreadDocuments, totalDocuments, sourceJobId, targetJobId, nextChunkOrder, documentIds };
     },
 
     async finalizeUploads(jobId) {
