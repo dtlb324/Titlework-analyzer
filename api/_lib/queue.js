@@ -7,7 +7,12 @@ import {
   processMultiChunkAbstraction,
 } from './abstraction-batch.js';
 import { runWithConcurrency } from './concurrency.js';
-import { createBlobReadCache } from './storage.js';
+import {
+  createBlobReadCache,
+  jobObjectIsMissing,
+  ORIGINAL_FILE_EXPIRED_MESSAGE,
+  ORIGINAL_FILE_EXPIRED_TYPE,
+} from './storage.js';
 import { processSynthesisJob, planJobSynthesis, resolveSynthesisBatchLimit } from './synthesis.js';
 
 const DEFAULT_BATCH_LIMIT = clampInt(process.env.WORKFLOW_BATCH_LIMIT, 12, 1, 64);
@@ -594,6 +599,24 @@ export async function cancelAbstractionJob(jobId, options = {}) {
   return { job, alreadyCanceled: false };
 }
 
+async function markExpiredFailedChunks(store, jobId, chunkId = null) {
+  if (!store.listChunks) return [];
+  const chunks = (await store.listChunks(jobId)).filter(chunk => (
+    (!chunkId || chunk.id === chunkId)
+    && ['failed', 'retry_wait'].includes(chunk.abstractionStatus)
+  ));
+  const expired = [];
+  for (const chunk of chunks) {
+    const alreadyExpired = chunk.abstractionErrorType === ORIGINAL_FILE_EXPIRED_TYPE;
+    if (!alreadyExpired && !(await jobObjectIsMissing(chunk))) continue;
+    if (!alreadyExpired && store.markFailedChunkExpired) {
+      await store.markFailedChunkExpired(jobId, chunk.id);
+    }
+    expired.push(chunk);
+  }
+  return expired;
+}
+
 export async function retryFailedAbstractionChunks(jobId, options = {}) {
   const store = options.store;
   if (!store) throw new Error('A job store is required to retry failed chunks.');
@@ -608,6 +631,7 @@ export async function retryFailedAbstractionChunks(jobId, options = {}) {
     error.statusCode = 409;
     throw error;
   }
+  const expired = await markExpiredFailedChunks(store, jobId);
   let reset = 0;
   if (store.retryFailedChunks) {
     reset = await store.retryFailedChunks(jobId);
@@ -615,6 +639,7 @@ export async function retryFailedAbstractionChunks(jobId, options = {}) {
     const chunks = await store.listChunks(jobId);
     for (const chunk of chunks) {
       if (chunk.abstractionStatus === 'failed' || chunk.abstractionStatus === 'retry_wait') {
+        if (chunk.abstractionErrorType === ORIGINAL_FILE_EXPIRED_TYPE) continue;
         const updated = await store.resetChunkAbstraction(jobId, chunk.id);
         if (updated) reset += 1;
       }
@@ -624,6 +649,12 @@ export async function retryFailedAbstractionChunks(jobId, options = {}) {
     const latest = await store.getJob(jobId);
     if (latest && (isJobCanceled(latest) || ['complete', 'synthesizing'].includes(latest.status))) {
       const error = new Error('Job changed before failed chunks could be retried.');
+      error.statusCode = 409;
+      throw error;
+    }
+    const remaining = store.listFailedChunks ? await store.listFailedChunks(jobId) : [];
+    if (expired.length || remaining.some(chunk => chunk.abstractionErrorType === ORIGINAL_FILE_EXPIRED_TYPE)) {
+      const error = new Error(ORIGINAL_FILE_EXPIRED_MESSAGE);
       error.statusCode = 409;
       throw error;
     }

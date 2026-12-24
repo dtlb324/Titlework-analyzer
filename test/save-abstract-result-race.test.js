@@ -124,7 +124,12 @@ test('a merge that commits before the abstract write keeps the paid opinion and 
     beforeAbstractWrite = async () => {
       raced = true;
       if (terminalStatus === 'complete') {
+        await pg.db.query("UPDATE document_chunks SET abstraction_status = 'completed' WHERE id = $1", [ids.chunkId]);
         assert.ok(await mergeSave(ids.jobId), 'merge-save should commit before the abstract write');
+        await pg.db.query(
+          "UPDATE document_chunks SET abstraction_status = 'processing', abstraction_worker_id = 'wkr_slow' WHERE id = $1",
+          [ids.chunkId],
+        );
       } else {
         await pg.db.query(
           `INSERT INTO job_results (id, job_id, plan_id, status, final_title_opinion)

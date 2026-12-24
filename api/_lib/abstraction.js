@@ -7,7 +7,17 @@ import { callLeaseMs, chunkLeaseLostError, isChunkLeaseLostError, renewChunkLeas
 import { deleteGeminiFile, getGeminiFileApiConfig, shouldUseGeminiFileApi, uploadGeminiFile } from './gemini-files.js';
 import { HELIUM_ID, messagesHaveVisualMedia, resolveGeminiMediaResolution } from './gemini-request.js';
 import { estimatePdfPlanningPayloadBytes, resolvePdfTextDelivery } from './pdf-text.js';
-import { getStorageConfig, isAllowedStorageUrl, readObject, storageIsConfigured, writeObject } from './storage.js';
+import {
+  getStorageConfig,
+  isAllowedStorageUrl,
+  isOriginalFileExpiredError,
+  ORIGINAL_FILE_EXPIRED_MESSAGE,
+  ORIGINAL_FILE_EXPIRED_TYPE,
+  readObject,
+  storageIsConfigured,
+  writeObject,
+  jobObjectIsMissing,
+} from './storage.js';
 
 const REQUEST_ENVELOPE_SAFE_BYTES = clampInt(process.env.REQUEST_ENVELOPE_SAFE_BYTES, 18_000_000, 100_000, 20_000_000);
 const REQUEST_OVERHEAD_BYTES = 350_000;
@@ -545,6 +555,7 @@ export function validateAbstractPersistenceInput(input) {
 }
 
 export function classifyAbstractionError(err) {
+  if (isOriginalFileExpiredError(err)) return ORIGINAL_FILE_EXPIRED_TYPE;
   const shared = classifyProviderError(err);
   if (shared) return shared;
   const message = String(err?.message || err || '');
@@ -1583,12 +1594,14 @@ export async function processChunkAbstraction(chunk, options = {}) {
   } catch (err) {
     await discardUnsentGeminiFile(delivery);
     if (isChunkLeaseLostError(err)) return { status: 'stale', chunkId: processingChunk.id };
-    const errorType = classifyError(err);
+    const expired = isOriginalFileExpiredError(err);
+    const errorType = expired ? ORIGINAL_FILE_EXPIRED_TYPE : classifyError(err);
+    const errorMessage = expired ? ORIGINAL_FILE_EXPIRED_MESSAGE : sanitizeErrorMessage(err);
     logChunkStage('error', processingChunk, {
       workerId,
       attemptCount,
       errorType,
-      errorMessage: sanitizeErrorMessage(err),
+      errorMessage,
       elapsedMs: Date.now() - startedAt,
     }, stageLoggingEnabled);
     if (loadedPayload && !options.signal?.aborted && ['payload_too_large', 'upstream_timeout', 'output_truncated'].includes(errorType)) {
@@ -1599,7 +1612,7 @@ export async function processChunkAbstraction(chunk, options = {}) {
     }
     const failure = {
       errorType,
-      errorMessage: sanitizeErrorMessage(err),
+      errorMessage,
       latencyMs: Date.now() - startedAt,
       modelUsed: model,
       workerId,
@@ -1643,6 +1656,12 @@ export async function retryChunkAbstraction(jobId, chunkId, options = {}) {
   }
   if (!['failed', 'retry_wait'].includes(chunk.abstractionStatus)) {
     const error = new Error('Only failed or retry_wait chunks can be retried.');
+    error.statusCode = 409;
+    throw error;
+  }
+  if (chunk.abstractionErrorType === ORIGINAL_FILE_EXPIRED_TYPE || await jobObjectIsMissing(chunk)) {
+    if (store.markFailedChunkExpired) await store.markFailedChunkExpired(jobId, chunkId);
+    const error = new Error(ORIGINAL_FILE_EXPIRED_MESSAGE);
     error.statusCode = 409;
     throw error;
   }
