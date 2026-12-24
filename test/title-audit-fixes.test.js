@@ -271,13 +271,12 @@ async function addFiles(source, files, total = 1) {
 }
 const fresh = (name, key) => ({ name, key, chunks: [{ pending: true }] });
 
-test('uploading the same failed file again replaces the carried failure', async () => {
-  const source = await seedJob([goodDocs(1)[0], { name: 'release.pdf', chunks: [{ fail: true }] }]);
-  await processSynthesisJob(source.id, { store, modelClient: async () => reply(opinionCiting(1)) });
-  const { imported, job, unread } = await addFiles(source, [fresh('release.pdf')]);
-  assert.equal(imported.carriedDocuments, 1, 'the failure stays until the new upload is finalized');
-  assert.equal(unread.length, 0);
-  assert.equal(job.totalDocuments, 2);
+test('an unread document stays listed, with its good pages, when a file with the same name and size is added', async () => {
+  const source = await finishedSource([goodDocs(1)[0], { name: 'long.pdf', chunks: [{ text: 'DOC TYPE: Old part' }, { fail: true }] }]);
+  const { target, job, unread } = await addFiles(source, [fresh('long.pdf', 'other deed')], 2);
+  assert.deepEqual(unread.map(c => c.originalFilename), ['long.pdf'], 'a name and size do not prove it is the same document');
+  assert.equal(job.totalDocuments, 3);
+  assert.ok((await store.listDocumentAbstracts(target.id)).some(a => a.abstractText.includes('Old part')));
 });
 
 const lastOpinion = (sourceJobId, failedDocuments, synthesisDriver) => ({
@@ -457,22 +456,21 @@ async function finishedSource(docs) {
 }
 const openTarget = total => store.createJob({ subjectTract: 'T', contextNotes: '', totalDocuments: total });
 
-test('one upload cannot clear two unread documents that share a name and size', async () => {
-  const source = await finishedSource([goodDocs(1)[0], failing('scan.pdf', { key: 'one' }), failing('scan.pdf', { key: 'two' })]);
-  assert.equal((await addFiles(source, [fresh('scan.pdf', 'n1')])).unread.length, 2);
-  assert.equal((await addFiles(source, [fresh('scan.pdf', 'n1'), fresh('scan.pdf', 'n2')])).unread.length, 0);
-});
-
-test('a re-upload replaces the old partial reading, even two jobs later', async () => {
+test('reading a carried document again is what clears it, even two jobs later', async () => {
   const source = await finishedSource([goodDocs(1)[0], { name: 'long.pdf', chunks: [{ text: 'DOC TYPE: Old part' }, { fail: true }] }]);
   const middle = await openTarget(2);
   const first = await store.importContinuationAbstracts(middle.id, source.id);
   assert.deepEqual([first.carriedDocuments, first.unreadDocuments], [0, 1], 'a partly read document is unread, not extra');
   await store.updateJob(middle.id, { status: 'canceled' });
-  const { target, job, unread } = await addFiles(middle, [fresh('long.pdf')], 2);
-  assert.equal(unread.length, 0);
-  assert.equal(job.totalDocuments, 2);
-  assert.ok(!(await store.listDocumentAbstracts(target.id)).some(a => a.abstractText.includes('Old part')));
+  const { target, unread } = await addFiles(middle, [], 2);
+  assert.equal(unread.length, 1);
+  assert.equal(await store.retryFailedChunks(target.id), 1);
+  const chunk = (await store.listChunks(target.id)).find(c => c.id === unread[0].id);
+  await readChunks(target.id, [{ chunk, spec: { text: 'DOC TYPE: Missing part' } }]);
+  await processSynthesisJob(target.id, { store, modelClient: async () => reply(opinionCiting(1, 2)) });
+  const result = await store.getJobResult(target.id);
+  assert.equal(result.status, 'complete');
+  assert.deepEqual([(await store.getJob(target.id)).totalDocuments, result.failedDocuments.length], [2, 0]);
 });
 
 test('a source job with nothing read still passes on its failures', async () => {
@@ -542,7 +540,7 @@ async function addWithStorage({ driver = 'server', imported = null, abstractsSta
   app.run(`conversationHistory = [{ role: 'user', content: 'x' }, OPINION];
     documentAbstracts = ${prior ? "[{ filename: 'a.pdf', abstract: 'DOC TYPE: Deed' }]" : '[]'};
     additionalFiles = ${JSON.stringify(names.map(name => ({ name, size: 4, type: 'image/png', data: 'AAAA' })))};`);
-  if (names.length > 1) app.ctx.runDocumentAbstraction = async list => list.map(f => ({ sourceFilename: f.name, abstract: 'DOC TYPE: Deed' }));
+  if (names.length > 1) app.ctx.runDocumentAbstraction = async list => list.map(f => ({ sourceFilename: f.name, abstract: f.name === 'blank.png' ? '' : 'DOC TYPE: Deed' }));
   app.ctx.hierarchicalSynthesis = async () => opinionCiting(1, 2);
   await app.run('analyzeAdditional()');
   const opinion = app.run('latestTitleOpinion()');
@@ -610,9 +608,16 @@ test('adding documents stops when the reply with the earlier readings is not usa
   assert.ok(!calls.includes('POST /api/jobs'));
 });
 
-test('files merged because they share a name are counted, so the next job still knows', async () => {
-  const { saved, job } = await addWithStorage({ driver: 'browser', names: ['scan.png', 'scan.png'] });
-  assert.equal(saved.status, 'partial_failed');
+test('two different files with the same name are both read, and nothing is reported missing', async () => {
+  const { app, saved, job } = await addWithStorage({ driver: 'browser', names: ['scan.png', 'scan.png'] });
+  assert.deepEqual([job.completedDocuments, job.failedDocuments, job.totalDocuments], [3, 1, 4], 'only the earlier failure is unread');
+  assert.doesNotMatch(saved.warnings.join(' '), /no usable reading/);
+  assert.equal(app.run('documentAbstracts.length'), 3);
+});
+
+test('an added file without a usable reading is counted as unread', async () => {
+  const { saved, job } = await addWithStorage({ driver: 'browser', names: ['c.png', 'blank.png'] });
+  assert.match(saved.warnings.join(' '), /1 added document\(s\) had no usable reading/);
   assert.deepEqual([job.completedDocuments, job.failedDocuments, job.totalDocuments], [2, 2, 4]);
 });
 
@@ -636,6 +641,9 @@ test('a high-DPI re-read never puts a new file in place of an older one with the
   app.ctx.NEW = [{ name: 'scan.pdf', type: 'application/pdf', documentId: 'd_new', sourceFile: {} }];
   const found = app.run("findHighDpiRereadCandidates(OLD, NEW, { includeMissing: true, unreadDocumentIds: new Set(['d_new']) })");
   assert.deepEqual([...found].map(c => c.abstractIndex), [-1]);
+  app.ctx.BOTH = [{ name: 'scan.pdf', type: 'application/pdf', documentId: 'd_old', sourceFile: {} }, ...app.ctx.NEW];
+  const both = app.run("findHighDpiRereadCandidates(OLD, BOTH, { includeMissing: true, unreadDocumentIds: new Set(['d_new']) })");
+  assert.deepEqual([...both].map(c => [c.file.documentId, c.abstractIndex]), [['d_new', -1]], 'the unread file is still offered');
 });
 
 test('the server never writes an opinion from copied readings while the new files are missing', async () => {

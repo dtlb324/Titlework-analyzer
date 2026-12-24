@@ -5931,14 +5931,13 @@ function findHighDpiRereadCandidates(abstractList, fileList, { includeMissing = 
       (item.documentId && file.documentId && item.documentId === file.documentId)
       || (item.sourceDocumentKey && file.sourceDocumentKey && item.sourceDocumentKey === file.sourceDocumentKey)
     ));
-    if (idx < 0) {
+    // A file known to be unread has no reading to match, so its name must not tie it to another document's.
+    if (idx < 0 && !unreadDocumentIds.has(file.documentId)) {
       // A name only identifies a document when nothing else shares it.
       const sameName = abstracts.flatMap((item, n) => (abstractName(item) === fileName ? [n] : []));
       const filesWithName = sourcePdfs.filter(other => sourceName(other) === fileName).length;
       if (sameName.length > 1 || (sameName.length && filesWithName > 1)) continue;
       idx = sameName.length && !usedIndices.has(sameName[0]) ? sameName[0] : -1;
-      // This file is known to be a different, unread document that only shares the name.
-      if (idx >= 0 && unreadDocumentIds.has(file.documentId) && abstracts[idx].documentId !== file.documentId) idx = -1;
     }
     if (idx >= 0) {
       usedIndices.add(idx);
@@ -7128,6 +7127,7 @@ async function analyzeAdditional(additionalOptions = {}) {
   let newAbstracts = [];
   let usedServerAbstraction = false;
   let serverAbstractionFailedCount = 0;
+  let unreadAdded = 0;
 
   if (uploadRegistration.durable) {
     try {
@@ -7153,9 +7153,16 @@ async function analyzeAdditional(additionalOptions = {}) {
       currentPhase: `Starting analysis of ${newFiles.length} additional document${newFiles.length === 1 ? '' : 's'}`,
     });
     try {
-      newAbstracts = groupAbstractsBySourceDocument(
-        await runDocumentAbstraction(newFiles, priorCount, items, showAllProgress, `additional-${priorCount}`, job.id, run)
-      );
+      const readings = await runDocumentAbstraction(newFiles, priorCount, items, showAllProgress, `additional-${priorCount}`, job.id, run);
+      // Two different files can share a name, so each original gets its own id before its parts are grouped.
+      const ids = new Map();
+      for (const f of newFiles) {
+        const original = f.sourceOriginalFile || f;
+        if (!ids.has(original)) ids.set(original, f.documentId || `local_${job.id}_${ids.size + 1}`);
+        f.documentId = ids.get(original);
+      }
+      newAbstracts = groupAbstractsBySourceDocument(readings.map((reading, i) => ({ ...reading, documentId: newFiles[i]?.documentId })));
+      unreadAdded = new Set(ids.values()).size - newAbstracts.length;
     } catch (e) {
       if (isAnalysisCanceled(run)) return;
       const completedTotal = completedDocumentsForJob(Math.max(priorCount, activeJobCompletedDocuments), totalAfter);
@@ -7199,16 +7206,14 @@ async function analyzeAdditional(additionalOptions = {}) {
     allAbstracts = groupAbstractsBySourceDocument([...priorAbstracts, ...newAbstracts]);
   }
   sessionAbstractsByJob.set(job.id, allAbstracts.slice());
-  // The server already counts unread and replaced documents itself.
+  // The server already counts unread documents itself.
   if (usedServerAbstraction) earlierUnread = 0;
-  const expected = priorCount + new Set(newFiles.map(f => f.sourceOriginalFile || f)).size;
-  const merged = usedServerAbstraction ? 0 : Math.max(0, expected - allAbstracts.length);
-  serverAbstractionFailedCount += earlierUnread + merged;
+  serverAbstractionFailedCount += earlierUnread + unreadAdded;
 
   const addedAbstractCount = (usedServerAbstraction && importedContinuation)
     ? Math.max(0, allAbstracts.length - priorCount)
     : newAbstracts.length;
-  const completedTotalAfter = completedDocumentsForJob(allAbstracts.length, totalAfter - earlierUnread - merged);
+  const completedTotalAfter = completedDocumentsForJob(allAbstracts.length, totalAfter - earlierUnread - unreadAdded);
   const failedTotalAfter = failedDocumentsForJob(serverAbstractionFailedCount, completedTotalAfter, totalAfter);
 
   if (activeProgressTimer) activeProgressTimer.phase = 'synthesis';
@@ -7266,13 +7271,11 @@ async function analyzeAdditional(additionalOptions = {}) {
         });
       }, run);
       if (isAnalysisCanceled(run)) return;
-      const unreadNow = serverAbstractionFailedCount - earlierUnread - merged;
+      const unreadNow = serverAbstractionFailedCount - earlierUnread - unreadAdded;
       const omitted = [
         ...(unreadNow ? [`${unreadNow} abstraction chunk(s) failed and were omitted from browser synthesis.`] : []),
         ...(earlierUnread ? [`${earlierUnread} document(s) failed in the earlier run and were omitted from browser synthesis.`] : []),
-        ...(merged
-          ? [`Only ${allAbstracts.length} of ${expected} documents could be matched to a reading. Files with the same name may have been combined.`]
-          : []),
+        ...(unreadAdded ? [`${unreadAdded} added document(s) had no usable reading and were omitted from browser synthesis.`] : []),
       ];
       exportResult = {
         status: omitted.length ? 'partial_failed' : 'complete',

@@ -379,39 +379,18 @@ function buildDdlQueries(q) {
     q`
       CREATE OR REPLACE FUNCTION finalize_analysis_uploads(job_key text, expected_status text)
       RETURNS SETOF analysis_jobs LANGUAGE plpgsql AS $$
-      DECLARE replaced text[];
       BEGIN
         PERFORM id FROM analysis_jobs WHERE id = job_key AND status = expected_status FOR UPDATE;
         IF NOT FOUND THEN RETURN; END IF;
-        IF NOT EXISTS (SELECT 1 FROM document_chunks WHERE job_id = job_key) OR EXISTS (
-          SELECT 1 FROM document_chunks WHERE job_id = job_key AND
-          (upload_status <> 'uploaded' OR (split_parent_chunk_id IS NULL AND abstraction_status <> 'completed'
-            AND NOT (abstraction_status = 'failed' AND starts_with(COALESCE(fingerprint, ''), 'continuation:'))
-            AND (COALESCE(blob_url, '') = '' OR NOT starts_with(blob_key, 'jobs/' || job_key || '/chunks/' || id || '/'))))
-        ) THEN RETURN; END IF;
-        -- A document carried over unread is dropped only here, once its replacement is uploaded, and only when
-        -- there are at least as many uploads as earlier documents with that name and size.
-        WITH docs AS (
-          SELECT d.id, d.original_filename, d.size_bytes, starts_with(COALESCE(d.fingerprint, ''), 'continuation:') AS carried
-          FROM job_documents d
-          WHERE d.job_id = job_key AND EXISTS (SELECT 1 FROM document_chunks c WHERE c.document_id = d.id)
-        ), covered AS (
-          SELECT original_filename, size_bytes FROM docs GROUP BY original_filename, size_bytes
-          HAVING COUNT(*) FILTER (WHERE carried) > 0
-            AND COUNT(*) FILTER (WHERE NOT carried) >= COUNT(*) FILTER (WHERE carried)
-        )
-        SELECT array_agg(docs.id) INTO replaced
-        FROM docs JOIN covered USING (original_filename, size_bytes)
-        WHERE docs.carried AND EXISTS (
-          SELECT 1 FROM document_chunks c WHERE c.document_id = docs.id AND c.abstraction_status = 'failed'
-        );
-        DELETE FROM job_documents WHERE id = ANY(replaced);
         RETURN QUERY UPDATE analysis_jobs SET status = 'ready', current_phase = 'ready',
-          uploads_finalized_at = now(), updated_at = now(),
-          total_documents = GREATEST(total_documents - COALESCE(cardinality(replaced), 0), 0),
-          total_chunks = (SELECT COUNT(*)::integer FROM document_chunks WHERE job_id = job_key),
-          completed_chunks = (SELECT COUNT(*)::integer FROM document_chunks WHERE job_id = job_key)
-          WHERE id = job_key RETURNING *;
+          uploads_finalized_at = now(), updated_at = now()
+          WHERE id = job_key AND EXISTS (SELECT 1 FROM document_chunks WHERE job_id = job_key)
+          AND NOT EXISTS (
+            SELECT 1 FROM document_chunks WHERE job_id = job_key AND
+            (upload_status <> 'uploaded' OR (split_parent_chunk_id IS NULL AND abstraction_status <> 'completed'
+              AND NOT (abstraction_status = 'failed' AND starts_with(COALESCE(fingerprint, ''), 'continuation:'))
+              AND (COALESCE(blob_url, '') = '' OR NOT starts_with(blob_key, 'jobs/' || job_key || '/chunks/' || id || '/'))))
+          ) RETURNING *;
       END $$
     `,
     q`
