@@ -941,6 +941,19 @@ test('follow-up questions tell the model what the opinion left out', async () =>
   }
 });
 
+test('an abstract is reused only when the whole file matches', async () => {
+  const fingerprint = 'scan.csv:1000:same-sample';
+  const { id, made } = await seedJob([
+    { name: 'one.csv', chunks: [{ text: 'DOC TYPE: Deed', fingerprint, checksum: 'a'.repeat(64) }] },
+    { name: 'two.csv', chunks: [{ pending: true, fingerprint, checksum: 'b'.repeat(64) }] },
+    { name: 'three.csv', chunks: [{ pending: true, fingerprint, checksum: 'a'.repeat(64) }] },
+  ]);
+  const chunks = await store.listChunks(id);
+  assert.equal(made.length, 3);
+  assert.equal(await store.findReusableAbstractForChunk(id, chunks[1]), null);
+  assert.equal((await store.findReusableAbstractForChunk(id, chunks[2])).abstractText, 'DOC TYPE: Deed');
+});
+
 // --- run ---
 for (const { name, fn } of tests) {
   try {

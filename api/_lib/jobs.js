@@ -1543,13 +1543,15 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
     async findReusableAbstractForChunk(jobId, chunk) {
       await ensureSchema();
       if (!chunk) return null;
-      if (!chunk.fingerprint) return null;
+      // The fingerprint samples only part of a file, so the full checksum has to match too.
+      if (!chunk.fingerprint || !chunk.checksumSha256) return null;
       const byFingerprint = await sql`
         SELECT da.*, dc.id AS chunk_id_ref
         FROM document_abstracts da
         INNER JOIN document_chunks dc ON dc.id = da.chunk_id
         WHERE da.job_id = ${jobId}
           AND dc.fingerprint = ${chunk.fingerprint}
+          AND dc.checksum_sha256 = ${chunk.checksumSha256}
           AND dc.id <> ${chunk.id}
           AND dc.abstraction_status = 'completed'
           AND COALESCE(length(da.abstract_text), 0) > 0
