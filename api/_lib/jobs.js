@@ -2220,51 +2220,64 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
         const failedDocuments = Array.isArray(payload.failedDocuments) ? payload.failedDocuments : [];
         const readDocumentIds = Array.isArray(payload.readDocumentIds) ? payload.readDocumentIds : [];
         const stillUnread = 'The server still had unread pages when this opinion was saved, so it is not marked complete.';
+        // A browser can miss unread documents, so any the server knows of are added to the opinion's list.
+        const checkUnread = status === 'complete' || payload.synthesisDriver === 'browser';
         if (!isValidStatusTransition(job.status, status)) return null;
         const rows = await sql`
-          WITH saved_job AS (
+          WITH unread_parts AS (
+            SELECT document_id, id AS part_id, original_filename, chunk_order AS position
+            FROM document_chunks
+            WHERE job_id = ${jobId}::text
+              AND ${checkUnread}::boolean
+              AND COALESCE(abstraction_status, 'pending') NOT IN ('completed', 'split_superseded')
+              AND (document_id = ANY(${readDocumentIds}::text[])) IS NOT TRUE
+            UNION ALL
+            SELECT id, NULL, original_filename, NULL
+            FROM job_documents
+            WHERE job_id = ${jobId}::text
+              AND ${checkUnread}::boolean
+              AND COALESCE(upload_status, '') NOT IN ('uploaded', 'skipped')
+              AND NOT (id = ANY(${readDocumentIds}::text[]))
+          ), unread_documents AS (
+            SELECT DISTINCT ON (COALESCE(u.document_id, u.part_id))
+              u.position,
+              jsonb_strip_nulls(jsonb_build_object(
+                'id', CASE WHEN u.document_id IS NULL THEN u.part_id END,
+                'documentId', u.document_id,
+                'originalFilename', COALESCE(d.original_filename, u.original_filename),
+                'partlyRead', CASE WHEN EXISTS (
+                  SELECT 1 FROM document_chunks c
+                  WHERE c.job_id = ${jobId}::text AND c.document_id = u.document_id AND c.abstraction_status = 'completed'
+                ) THEN true END
+              )) AS entry
+            FROM unread_parts u
+            LEFT JOIN job_documents d ON d.id = u.document_id
+            WHERE NOT EXISTS (
+              SELECT 1 FROM jsonb_array_elements(${JSON.stringify(failedDocuments)}::jsonb) listed
+              WHERE listed->>'documentId' = u.document_id OR listed->>'id' = u.part_id
+            )
+            ORDER BY COALESCE(u.document_id, u.part_id), u.position
+          ), unlisted AS (
+            SELECT COALESCE(jsonb_agg(entry ORDER BY position), '[]'::jsonb) AS entries,
+              LEAST(${job.totalDocuments}::integer, COUNT(*)::integer + ${failedDocuments.length}::integer) AS unread_count
+            FROM unread_documents
+          ), saved_job AS (
             UPDATE analysis_jobs
             SET status = CASE
-                  WHEN ${status}::text = 'complete' AND (
-                    EXISTS (
-                      SELECT 1
-                      FROM document_chunks
-                      WHERE job_id = ${jobId}::text
-                        AND COALESCE(abstraction_status, 'pending') NOT IN ('completed', 'split_superseded')
-                        AND (document_id = ANY(${readDocumentIds}::text[])) IS NOT TRUE
-                    )
-                    OR EXISTS (
-                      SELECT 1
-                      FROM job_documents
-                      WHERE job_id = ${jobId}::text
-                        AND COALESCE(upload_status, '') NOT IN ('uploaded', 'skipped')
-                        AND NOT (id = ANY(${readDocumentIds}::text[]))
-                    )
-                  ) THEN 'partial_failed'
+                  WHEN ${status}::text = 'complete' AND EXISTS (SELECT 1 FROM unread_parts) THEN 'partial_failed'
                   ELSE ${status}::text
                 END,
                 current_phase = CASE
-                  WHEN ${status}::text = 'complete' AND (
-                    EXISTS (
-                      SELECT 1
-                      FROM document_chunks
-                      WHERE job_id = ${jobId}::text
-                        AND COALESCE(abstraction_status, 'pending') NOT IN ('completed', 'split_superseded')
-                        AND (document_id = ANY(${readDocumentIds}::text[])) IS NOT TRUE
-                    )
-                    OR EXISTS (
-                      SELECT 1
-                      FROM job_documents
-                      WHERE job_id = ${jobId}::text
-                        AND COALESCE(upload_status, '') NOT IN ('uploaded', 'skipped')
-                        AND NOT (id = ANY(${readDocumentIds}::text[]))
-                    )
-                  ) THEN 'complete with synthesis warnings'
+                  WHEN ${status}::text = 'complete' AND EXISTS (SELECT 1 FROM unread_parts) THEN 'complete with synthesis warnings'
                   WHEN status = ${status}::text THEN current_phase
                   WHEN ${status}::text = 'complete' THEN 'complete'
                   WHEN ${status}::text = 'partial_failed' THEN 'complete with synthesis warnings'
                   ELSE 'synthesis failed'
                 END,
+                failed_documents = CASE WHEN unlisted.entries = '[]'::jsonb THEN failed_documents
+                  ELSE GREATEST(failed_documents, unlisted.unread_count) END,
+                completed_documents = CASE WHEN unlisted.entries = '[]'::jsonb THEN completed_documents
+                  ELSE LEAST(completed_documents, total_documents - GREATEST(failed_documents, unlisted.unread_count)) END,
                 synthesis_preview_text = NULL,
                 synthesis_preview_complete = false,
                 synthesis_preview_degraded = false,
@@ -2275,13 +2288,14 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
                 synthesis_merge_lease_expires_at = NULL,
                 completed_at = COALESCE(completed_at, now()),
                 updated_at = now()
+            FROM unlisted
             WHERE id = ${jobId}::text
               AND status = ${job.status}::text
               AND (${payload.mergeWorkerId ?? null}::text IS NULL OR (
                 synthesis_plan_id = ${payload.planId || null}::text
                 AND synthesis_merge_worker_id = ${payload.mergeWorkerId ?? null}::text
               ))
-            RETURNING id, status
+            RETURNING id, status, unlisted.entries
           )
           INSERT INTO job_results (
             id, job_id, plan_id, status,
@@ -2293,7 +2307,7 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
             ${id}::text, saved_job.id, ${payload.planId || null}::text, saved_job.status,
             ${payload.finalTitleOpinion || ''},
             CASE WHEN saved_job.status = ${status}::text THEN ${JSON.stringify(warnings)}::jsonb ELSE ${JSON.stringify([...warnings, stillUnread])}::jsonb END,
-            ${JSON.stringify(failedDocuments)}::jsonb,
+            ${JSON.stringify(failedDocuments)}::jsonb || saved_job.entries,
             ${payload.modelUsed || null}::text, ${payload.inputTokens ?? null}::integer, ${payload.outputTokens ?? null}::integer, ${payload.payloadBytes ?? null}::integer,
             ${payload.synthesisDurationMs ?? null}::integer, now()
           FROM saved_job
