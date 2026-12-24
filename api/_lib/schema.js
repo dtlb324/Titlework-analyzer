@@ -380,6 +380,7 @@ function buildDdlQueries(q) {
           AND NOT EXISTS (
             SELECT 1 FROM document_chunks WHERE job_id = job_key AND
             (upload_status <> 'uploaded' OR (split_parent_chunk_id IS NULL AND abstraction_status <> 'completed'
+              AND NOT (abstraction_status = 'failed' AND starts_with(COALESCE(fingerprint, ''), 'continuation:'))
               AND (COALESCE(blob_url, '') = '' OR NOT starts_with(blob_key, 'jobs/' || job_key || '/chunks/' || id || '/'))))
           ) RETURNING *;
       END $$

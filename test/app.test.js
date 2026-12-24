@@ -534,7 +534,7 @@ test('import-continuation API route is wired', () => {
   const jobsSource = readFileSync(join(root, 'api/_lib/jobs.js'), 'utf8');
   assert(routeSource.includes("second === 'import-continuation'"), 'Missing import-continuation route');
   assert(routeSource.includes('validateImportContinuationInput'), 'Route should validate import-continuation body');
-  assert(jobsSource.includes('async importContinuationAbstracts(targetJobId, sourceJobId)'), 'Job store should implement continuation import');
+  assert(jobsSource.includes('async importContinuationAbstracts(targetJobId, sourceJobId, { replacements = [] } = {})'), 'Job store should implement continuation import');
 });
 
 test('server synthesis keeps the tab-open notice (worker loop is off in production)', () => {

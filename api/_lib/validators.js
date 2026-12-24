@@ -510,7 +510,12 @@ export function validateImportContinuationInput(input) {
   if (!sourceJobId || !/^job_[a-z0-9_-]+$/i.test(sourceJobId)) {
     return { valid: false, reason: 'sourceJobId must be a valid job id.' };
   }
-  return { valid: true, value: { sourceJobId } };
+  const replacements = Array.isArray(input.replacements)
+    ? input.replacements.slice(0, MAX_TOTAL_DOCUMENTS)
+      .map(item => ({ filename: truncateText(item?.filename, MAX_FILENAME_LENGTH), sizeBytes: toInteger(item?.sizeBytes, null) }))
+      .filter(item => item.filename && Number.isInteger(item.sizeBytes))
+    : [];
+  return { valid: true, value: { sourceJobId, replacements } };
 }
 
 export function validatePatchChunkInput(input, context = {}) {

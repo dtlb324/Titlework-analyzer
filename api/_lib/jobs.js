@@ -2381,7 +2381,7 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
       };
     },
 
-    async importContinuationAbstracts(targetJobId, sourceJobId) {
+    async importContinuationAbstracts(targetJobId, sourceJobId, { replacements = [] } = {}) {
       await ensureSchema();
       const [sourceJob, targetJob] = await Promise.all([
         this.getJob(sourceJobId, { includePreview: false }),
@@ -2407,6 +2407,17 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
       if (!completed.length) {
         return { imported: 0, sourceJobId, targetJobId };
       }
+      const replaced = new Set(replacements.map(item => `${item.filename}|${item.sizeBytes}`));
+      const failedRows = (await sql`
+        SELECT dc.*,
+          COALESCE(jd.original_filename, dc.original_filename) AS source_filename,
+          jd.size_bytes AS source_size_bytes
+        FROM document_chunks dc
+        LEFT JOIN job_documents jd ON jd.id = dc.document_id
+        WHERE dc.job_id = ${sourceJobId}
+          AND dc.abstraction_status = 'failed'
+        ORDER BY dc.chunk_order ASC
+      `).filter(row => !replaced.has(`${row.source_filename}|${row.source_size_bytes}`));
       const seenDocKeys = new Set();
       const docsToInsert = [];
       const seenChunkKeys = new Set();
@@ -2450,6 +2461,11 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
           split_from: row.splitFrom ?? null,
           fingerprint: importFingerprint,
           model_used: row.modelUsed || null,
+          media_type: 'application/pdf',
+          size_bytes: 0,
+          abstraction_status: 'completed',
+          error_type: null,
+          error_message: null,
         });
         abstractsToInsert.push({
           id: `abs_${randomUUID()}`,
@@ -2463,6 +2479,46 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
           attempt_count: row.attemptCount || 1,
         });
       }
+
+      const readDocumentKeys = new Set(seenDocKeys);
+      for (const row of failedRows) {
+        const sourceDocumentKey = `continuation:${sourceJobId}:${row.document_id || row.id}`;
+        if (!seenDocKeys.has(sourceDocumentKey)) {
+          seenDocKeys.add(sourceDocumentKey);
+          docsToInsert.push({
+            id: `doc_${randomUUID()}`,
+            original_filename: row.source_filename,
+            media_type: row.media_type,
+            size_bytes: row.source_size_bytes ?? row.size_bytes ?? 0,
+            page_start: row.page_start ?? null,
+            page_end: row.page_end ?? null,
+            split_from: row.split_from ?? null,
+            fingerprint: sourceDocumentKey,
+            checksum_sha256: null,
+            upload_status: 'uploaded',
+          });
+        }
+        chunksToInsert.push({
+          seq: chunksToInsert.length,
+          id: `chk_${randomUUID()}`,
+          source_doc_fingerprint: sourceDocumentKey,
+          original_filename: row.original_filename,
+          blob_key: row.blob_key,
+          blob_url: row.blob_url || null,
+          page_start: row.page_start ?? null,
+          page_end: row.page_end ?? null,
+          split_from: row.split_from ?? null,
+          fingerprint: `continuation:${sourceJobId}:${row.id}`,
+          model_used: null,
+          media_type: row.media_type,
+          size_bytes: row.size_bytes ?? 0,
+          abstraction_status: 'failed',
+          error_type: row.abstraction_error_type || 'unread_in_earlier_run',
+          error_message: row.abstraction_error_message || 'This document was not read in the earlier run.',
+        });
+      }
+      const carriedDocumentIds = docsToInsert.filter(doc => !readDocumentKeys.has(doc.fingerprint)).map(doc => doc.id);
+      const carriedDocuments = carriedDocumentIds.length;
 
       const sourceDocumentKeys = [...seenDocKeys];
 
@@ -2520,11 +2576,13 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
           candidates AS (
             SELECT
               c.seq, c.id, rd.id AS document_id, c.original_filename, c.blob_key, c.blob_url,
-              c.page_start, c.page_end, c.split_from, c.fingerprint, c.model_used
+              c.page_start, c.page_end, c.split_from, c.fingerprint, c.model_used,
+              c.media_type, c.size_bytes, c.abstraction_status, c.error_type, c.error_message
             FROM jsonb_to_recordset(${JSON.stringify(chunksToInsert)}::jsonb) AS c(
               seq integer, id text, source_doc_fingerprint text, original_filename text,
               blob_key text, blob_url text, page_start integer, page_end integer,
-              split_from text, fingerprint text, model_used text
+              split_from text, fingerprint text, model_used text, media_type text, size_bytes integer,
+              abstraction_status text, error_type text, error_message text
             )
             JOIN resolved_docs rd ON rd.fingerprint = c.source_doc_fingerprint
             WHERE EXISTS (
@@ -2543,14 +2601,16 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
             id, job_id, document_id, chunk_order, original_filename, blob_key,
             blob_url, media_type, size_bytes, page_start, page_end, split_from,
             fingerprint, checksum_sha256, upload_status, abstraction_status,
-            abstraction_completed_at, model_used
+            abstraction_completed_at, model_used, abstraction_error_type, abstraction_error_message
           )
           SELECT
             cand.id, ${targetJobId}, cand.document_id,
             (SELECT max_order FROM base_order) + (ROW_NUMBER() OVER (ORDER BY cand.seq))::integer,
-            cand.original_filename, cand.blob_key, cand.blob_url, 'application/pdf', 0,
+            cand.original_filename, cand.blob_key, cand.blob_url, cand.media_type, cand.size_bytes,
             cand.page_start, cand.page_end, cand.split_from,
-            cand.fingerprint, NULL, 'uploaded', 'completed', now(), cand.model_used
+            cand.fingerprint, NULL, 'uploaded', cand.abstraction_status,
+            CASE WHEN cand.abstraction_status = 'completed' THEN now() END,
+            cand.model_used, cand.error_type, cand.error_message
           FROM candidates cand
           RETURNING id, document_id, chunk_order
         `,
@@ -2581,6 +2641,17 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
           SELECT COALESCE(MAX(chunk_order), -1)::integer AS max_order
           FROM document_chunks
           WHERE job_id = ${targetJobId}
+        `,
+        // Only rows inserted by this import have these ids, so a repeated import adds nothing.
+        q`
+          UPDATE analysis_jobs
+          SET total_documents = total_documents + (
+                SELECT COUNT(*)::integer FROM job_documents
+                WHERE job_id = ${targetJobId} AND id = ANY(${carriedDocumentIds}::text[])
+              ),
+              updated_at = now()
+          WHERE id = ${targetJobId}
+            AND EXISTS (SELECT 1 FROM job_documents WHERE job_id = ${targetJobId} AND id = ANY(${carriedDocumentIds}::text[]))
         `,
       ];
 
@@ -2616,7 +2687,7 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
       if (imported > 0) {
         await refreshUploadCounts(targetJobId);
       }
-      return { imported, sourceJobId, targetJobId, nextChunkOrder };
+      return { imported, carriedDocuments, sourceJobId, targetJobId, nextChunkOrder };
     },
 
     async finalizeUploads(jobId) {

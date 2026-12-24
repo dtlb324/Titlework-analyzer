@@ -240,6 +240,34 @@ test('job names are one line, and a blank phase is not sent on as an old one', (
   assert.equal('currentPhase' in validatePatchJobInput({ currentPhase: ' ' }, existing).patch, false);
 });
 
+test('adding documents keeps the earlier failures on the new job', async () => {
+  const source = await seedJob([goodDocs(1)[0], { name: 'release.pdf', chunks: [{ fail: true }] }]);
+  await processSynthesisJob(source.id, { store, modelClient: async () => reply(opinionCiting(1)) });
+  const target = await store.createJob({ subjectTract: 'SE/4 Section 14', contextNotes: '', totalDocuments: 2 });
+  const imported = await store.importContinuationAbstracts(target.id, source.id);
+  assert.equal(imported.carriedDocuments, 1);
+  const again = await store.importContinuationAbstracts(target.id, source.id);
+  assert.equal(again.imported, 0, 'a repeated import adds nothing');
+  const made = await addDocuments(target.id, [{ name: 'new.pdf', chunks: [{ text: 'DOC TYPE: Deed' }] }], imported.nextChunkOrder);
+  assert.equal((await store.finalizeUploads(target.id)).ready, true);
+  await readChunks(target.id, made);
+  await processSynthesisJob(target.id, { store, modelClient: async () => reply(opinionCiting(1, 2)) });
+  const job = await store.getJob(target.id);
+  const result = await store.getJobResult(target.id);
+  assert.equal(job.status, 'partial_failed');
+  assert.deepEqual([job.completedDocuments, job.failedDocuments, job.totalDocuments], [2, 1, 3]);
+  assert.deepEqual(result.failedDocuments.map(d => d.filename), ['release.pdf']);
+});
+
+test('uploading the same failed file again replaces the carried failure', async () => {
+  const source = await seedJob([goodDocs(1)[0], { name: 'release.pdf', chunks: [{ fail: true }] }]);
+  await processSynthesisJob(source.id, { store, modelClient: async () => reply(opinionCiting(1)) });
+  const target = await store.createJob({ subjectTract: 'T', contextNotes: '', totalDocuments: 2 });
+  const imported = await store.importContinuationAbstracts(target.id, source.id, { replacements: [{ filename: 'release.pdf', sizeBytes: 10 }] });
+  assert.equal(imported.carriedDocuments, 0);
+  assert.equal((await store.listFailedChunks(target.id)).length, 0);
+});
+
 // --- run ---
 for (const { name, fn } of tests) {
   try {
