@@ -110,8 +110,9 @@ test('C1: synthesis on a complete job is refused before planning, so the saved o
 });
 
 test('C2: a complete job with leftover pending chunks is not listed, claimed, retried or reverted', async () => {
-  const ids = await jobWithChunk({ jobStatus: 'ready', chunkStatus: 'pending' });
+  const ids = await jobWithChunk({ jobStatus: 'ready', chunkStatus: 'completed' });
   await store.saveJobResult(ids.jobId, { status: 'complete', finalTitleOpinion: 'Browser opinion' });
+  await pg.db.query("UPDATE document_chunks SET abstraction_status = 'pending' WHERE id = $1", [ids.chunkId]);
 
   assert.equal((await store.listRunnableAbstractionJobIds(100)).includes(ids.jobId), false);
   assert.equal(await store.claimChunkForAbstraction(ids.jobId, ids.chunkId, { workerId: 'wkr_late', leaseMs: 60_000, maxAttempts: 5 }), null);
@@ -122,10 +123,10 @@ test('C2: a complete job with leftover pending chunks is not listed, claimed, re
 });
 
 test('C2: an abstract that lands after the job completed does not delete the opinion', async () => {
-  const ids = await jobWithChunk({ jobStatus: 'abstracting', chunkStatus: 'processing' });
-  await pg.db.query("UPDATE document_chunks SET abstraction_worker_id = 'wkr_slow' WHERE id = $1", [ids.chunkId]);
+  const ids = await jobWithChunk({ jobStatus: 'abstracting', chunkStatus: 'completed' });
   await pg.db.query("UPDATE analysis_jobs SET status = 'synthesizing', uploads_finalized_at = now() WHERE id = $1", [ids.jobId]);
   await store.saveJobResult(ids.jobId, { status: 'complete', finalTitleOpinion: 'Browser opinion' });
+  await pg.db.query("UPDATE document_chunks SET abstraction_status = 'processing', abstraction_worker_id = 'wkr_slow' WHERE id = $1", [ids.chunkId]);
 
   const saved = await store.saveDocumentAbstract({
     jobId: ids.jobId, documentId: ids.documentId, chunkId: ids.chunkId,
