@@ -4470,8 +4470,14 @@ async function runServerSynthesis(jobId, totalDocs, items, onProgress, run) {
 function unreadParts(status) {
   return [
     ...(status?.failedChunks || []),
-    ...(status?.unreadDocuments || []).map(doc => ({ ...doc, errorMessage: 'No page of this document was read.' })),
+    ...(status?.unreadDocuments || []).map(doc => ({ ...doc, neverRead: true, errorMessage: 'No page of this document was read.' })),
   ];
+}
+
+// An upload that stopped early leaves a document without pages on the server, though this tab may have read the file.
+function readInThisTab(part, readings) {
+  const ids = [part.documentId, part.sourceDocumentKey].filter(Boolean);
+  return readings.some(item => ids.includes(item.documentId) || ids.includes(item.sourceDocumentKey));
 }
 
 // Each original file with no usable reading. Readings are in file order, and a split PDF is several files.
@@ -6248,7 +6254,7 @@ async function rereadJobPdfsAsHighDpi(job) {
       : await fetchServerAbstracts(job.id).catch(() => cached);
     const mergedAbstracts = groupAbstractsBySourceDocument(rawAbstracts);
     const failedChunks = await fetchServerAbstractionStatus(job.id)
-      .then(data => unreadParts(data?.status))
+      .then(data => unreadParts(data?.status).filter(part => !(part.neverRead && readInThisTab(part, mergedAbstracts))))
       .catch(() => null);
     const unreadDocumentIds = new Set((failedChunks || []).map(chunk => chunk.documentId));
     const candidates = findHighDpiRereadCandidates(mergedAbstracts, sourceFiles, { includeMissing: true, unreadDocumentIds });

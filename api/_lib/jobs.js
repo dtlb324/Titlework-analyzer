@@ -1616,7 +1616,7 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
       // While work is pending, a document without a reading is not unread yet.
       const settled = !(counts.pending || counts.processing || counts.retry_wait);
       const unreadDocuments = settled
-        ? (await this.listUnreadDocuments(jobId)).map(row => ({ documentId: row.id, originalFilename: row.filename }))
+        ? (await this.listUnreadDocuments(jobId)).map(row => ({ documentId: row.id, originalFilename: row.filename, sourceDocumentKey: row.fingerprint }))
         : [];
       return {
         total,
@@ -1733,7 +1733,7 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
     async listUnreadDocuments(jobId) {
       await ensureSchema();
       return sql`
-        SELECT d.id, d.original_filename AS filename, d.media_type, d.size_bytes, d.page_start, d.page_end, d.split_from, d.checksum_sha256
+        SELECT d.id, d.original_filename AS filename, d.media_type, d.size_bytes, d.page_start, d.page_end, d.split_from, d.checksum_sha256, d.fingerprint
         FROM job_documents d
         WHERE d.job_id = ${jobId}
           AND NOT EXISTS (
@@ -2788,7 +2788,39 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
       if (existing.status !== 'ready') {
         assertValidStatusTransition(existing.status, 'ready');
       }
-      const rows = await sql`SELECT * FROM finalize_analysis_uploads(${jobId}, ${existing.status})`;
+      // Closing uploads locks the job, so no import or new file can race the second step, and both happen or neither does.
+      // The deleted rows hold no pages, and listUnreadDocuments already ignores them.
+      const buildCloseQueries = q => [
+        q`SELECT * FROM finalize_analysis_uploads(${jobId}, ${existing.status})`,
+        q`
+          WITH replaced AS (
+            DELETE FROM job_documents d
+            WHERE d.job_id = ${jobId}
+              AND EXISTS (SELECT 1 FROM analysis_jobs j WHERE j.id = d.job_id AND j.status = 'ready')
+              AND starts_with(COALESCE(d.fingerprint, ''), 'continuation:')
+              AND length(d.checksum_sha256) = 64
+              AND NOT EXISTS (SELECT 1 FROM document_chunks c WHERE c.document_id = d.id)
+              AND EXISTS (
+                SELECT 1 FROM job_documents o
+                JOIN document_chunks c ON c.document_id = o.id
+                WHERE o.job_id = d.job_id AND o.checksum_sha256 = d.checksum_sha256
+              )
+            RETURNING d.id
+          )
+          UPDATE analysis_jobs
+          SET total_documents = GREATEST(total_documents - (SELECT COUNT(*)::integer FROM replaced), completed_documents + failed_documents)
+          WHERE id = ${jobId} AND EXISTS (SELECT 1 FROM replaced)
+          RETURNING *
+        `,
+      ];
+      let results;
+      if (typeof sql.transaction === 'function') {
+        results = await sql.transaction(buildCloseQueries);
+      } else {
+        results = [];
+        for (const stmt of buildCloseQueries(sql)) results.push(await stmt);
+      }
+      const [rows, counted] = results;
       if (!rows[0]) {
         const latest = await this.getJob(jobId);
         if (!latest) return null;
@@ -2797,27 +2829,6 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
         assertValidStatusTransition(latest.status, 'ready');
         throw new JobApiError(`Job status changed concurrently from ${existing.status} to ${latest.status}.`, 409);
       }
-      // Uploads are closed, so no import or new file can race this. The row holds no pages, and listUnreadDocuments
-      // already ignores it, so only the total depends on this step.
-      const counted = await sql`
-        WITH replaced AS (
-          DELETE FROM job_documents d
-          WHERE d.job_id = ${jobId}
-            AND starts_with(COALESCE(d.fingerprint, ''), 'continuation:')
-            AND length(d.checksum_sha256) = 64
-            AND NOT EXISTS (SELECT 1 FROM document_chunks c WHERE c.document_id = d.id)
-            AND EXISTS (
-              SELECT 1 FROM job_documents o
-              JOIN document_chunks c ON c.document_id = o.id
-              WHERE o.job_id = d.job_id AND o.checksum_sha256 = d.checksum_sha256
-            )
-          RETURNING d.id
-        )
-        UPDATE analysis_jobs
-        SET total_documents = GREATEST(total_documents - (SELECT COUNT(*)::integer FROM replaced), completed_documents + failed_documents)
-        WHERE id = ${jobId} AND EXISTS (SELECT 1 FROM replaced)
-        RETURNING *
-      `;
       return { ready: true, job: rowToJob(counted[0] || rows[0]), pendingChunks: 0 };
     },
   };

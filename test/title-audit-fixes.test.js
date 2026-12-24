@@ -1166,11 +1166,12 @@ test('closing uploads never removes a file that is still being added, and a late
   // Runs `during` just before the statement that closes uploads.
   const racing = during => {
     let done = false;
-    const wrapped = async (strings, ...values) => {
-      if (!done && strings.join('').includes('finalize_analysis_uploads(')) { done = true; await during(); }
-      return sql(strings, ...values);
+    const wrapped = (strings, ...values) => sql(strings, ...values);
+    wrapped.transaction = async build => {
+      if (!done && String(build).includes('finalize_analysis_uploads(')) { done = true; await during(); }
+      return sql.transaction(build);
     };
-    return createPostgresJobStore({ sql: Object.assign(wrapped, { transaction: sql.transaction?.bind(sql) }) });
+    return createPostgresJobStore({ sql: wrapped });
   };
 
   const open = await store.createJob({ title: 'open', subjectTract: 'Section 14', totalDocuments: 2 });
@@ -1195,6 +1196,57 @@ test('closing uploads never removes a file that is still being added, and a late
   assert.equal(closed.job.totalDocuments, 2);
   assert.deepEqual((await store.listUnreadDocuments(next.id)).map(d => d.filename), ['again.pdf']); // uploaded, not read yet
   assert.equal((await store.finalizeUploads(next.id)).job.totalDocuments, 2);
+
+  // Nothing is removed when uploads cannot close yet.
+  const early = await store.createJob({ title: 'early', subjectTract: 'Section 14', totalDocuments: 2 });
+  await store.importContinuationAbstracts(early.id, id, { newDocuments: 2 });
+  const again = await register(early.id, 'again.pdf');
+  await upload(early.id, await addChunk(early.id, again, 5));
+  const countDocuments = async () => (await db.query('SELECT count(*)::int AS n FROM job_documents WHERE job_id = $1', [early.id])).rows[0].n;
+  const before = await countDocuments();
+  await assert.rejects(racing(() => store.createChunk(early.id, again.id, { originalFilename: 'again.pdf', fingerprint: 'page 2', mediaType: 'application/pdf', sizeBytes: 10, chunkOrder: 6, uploadStatus: 'pending' })).finalizeUploads(early.id), /changed during finalization/);
+  assert.equal(await countDocuments(), before);
+
+  // An interruption leaves uploads open, so a retry still corrects the total.
+  const retried = await store.createJob({ title: 'retried', subjectTract: 'Section 14', totalDocuments: 1 });
+  await store.importContinuationAbstracts(retried.id, id, { newDocuments: 1 });
+  await upload(retried.id, await addChunk(retried.id, await register(retried.id, 'again.pdf'), 5));
+  const cutOff = (strings, ...values) => {
+    if (strings.join('').includes('DELETE FROM job_documents')) throw new Error('connection lost');
+    return sql(strings, ...values);
+  };
+  cutOff.transaction = build => sql.transaction(txn => build((strings, ...values) => (
+    strings.join('').includes('DELETE FROM job_documents') ? txn`SELECT 1 / 0` : txn(strings, ...values)
+  )));
+  await assert.rejects(createPostgresJobStore({ sql: cutOff }).finalizeUploads(retried.id));
+  assert.equal((await store.getJob(retried.id)).status, 'uploading');
+  assert.equal((await store.finalizeUploads(retried.id)).job.totalDocuments, 2);
+});
+
+test('a high-DPI re-read does not call a file unread when this tab read it', async () => {
+  // The upload stopped after a file was registered, so the server holds the document without its pages.
+  for (const [label, reading, status] of [
+    ['matched by document id', { sourceDocumentKey: 'doc_9' }, 'complete'],
+    ['matched by source key', { sourceDocumentKey: 'cached.png:4:abc' }, 'complete'],
+    ['only the name matches', { sourceDocumentKey: 'cached.png:4:other' }, 'partial_failed'],
+    ['its page failed on the server', { documentId: 'doc_8' }, 'partial_failed'],
+  ]) {
+    const server = makeJobServer({ hooks: {
+      'GET /api/jobs/job_1/abstraction/status': async () => jsonResponse(200, { status: {
+        failedChunks: label.includes('failed') ? [{ documentId: 'doc_8', originalFilename: 'cached.png' }] : [],
+        unreadDocuments: label.includes('failed') ? [] : [{ documentId: 'doc_9', originalFilename: 'cached.png', sourceDocumentKey: 'cached.png:4:abc' }],
+      } }),
+    } });
+    const app = loadIndex({ fetchImpl: server.fetch });
+    app.ctx.abstractPdfAsHighDpiImages = async () => ({ abstract: 'DOC TYPE: Deed' });
+    app.ctx.hierarchicalSynthesis = async () => opinionCiting(1, 2);
+    app.ctx.READINGS = [{ filename: 'cached.png', abstract: 'DOC TYPE: Release', ...reading }, { filename: 'b.pdf', documentId: 'd2', abstract: 'GRANTOR: ILLEGIBLE - VERIFY MANUALLY' }];
+    app.run(`sessionSourceFilesByJob.set('job_1', [{ name: 'b.pdf', type: 'application/pdf', documentId: 'd2', sourceFile: {} }]);
+      sessionAbstractsByJob.set('job_1', READINGS);
+      rdLatestJob = { ...rdLatestJob, jobId: 'job_1', result: { synthesisDriver: 'browser' } };`);
+    await app.ctx.rereadJobPdfsAsHighDpi({ id: 'job_1', status: 'partial_failed', totalDocuments: 2 });
+    assert.equal(server.state.resultSaves.at(-1).status, status, label);
+  }
 });
 
 test('a browser-written opinion names documents the server holds but never read', async () => {
