@@ -582,6 +582,9 @@ test('synthesis enqueue and abstraction retry propagate update failures in every
       planJobSynthesis: async () => ({ plan: { planId: 'plan_test' } }),
       uploadsStillOpen: () => false, getAbstractionSnapshot: async () => ({}), publicSynthesisStatus: status => status,
       isInvalidJobStatusTransition, DEFAULT_STALE_LEASE_MS: 1000, nowIso: () => 'test-time',
+      markExpiredFailedChunks: async () => [],
+      ORIGINAL_FILE_EXPIRED_TYPE: 'original_file_expired',
+      ORIGINAL_FILE_EXPIRED_MESSAGE: 'The original file expired and is no longer available.',
     });
     for (const status of statuses) {
       const failure = new Error(`database offline while ${name}/${status}`);

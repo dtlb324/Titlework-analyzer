@@ -3,9 +3,9 @@ import { PDFDocument, StandardFonts } from 'pdf-lib';
 import { createPgliteSql } from './helpers/pglite-sql.js';
 import { disposeAll, jsonResponse, loadIndex, makeJobServer } from './helpers/browser-index-harness.js';
 import { createPostgresJobStore } from '../api/_lib/jobs.js';
-import { parseStorageUrl, resolveReadableObject } from '../api/_lib/storage.js';
+import { ORIGINAL_FILE_EXPIRED_MESSAGE, parseStorageUrl, resolveReadableObject } from '../api/_lib/storage.js';
 import { processSynthesisJob, PARTIAL_SYNTHESIS_PROMPT } from '../api/_lib/synthesis.js';
-import { enqueueAbstractionJob, processAbstractionBatch, processSynthesisBatch } from '../api/_lib/queue.js';
+import { enqueueAbstractionJob, processAbstractionBatch, processSynthesisBatch, retryFailedAbstractionChunks } from '../api/_lib/queue.js';
 import { validateCreateChunkInput, validateCreateJobInput, validateCreateDocumentInput, validateImportContinuationInput, validatePatchJobInput } from '../api/_lib/validators.js';
 
 const tests = [];
@@ -782,6 +782,98 @@ test('unread pages on the server are counted as documents, not as pages', async 
     },
   });
   assert.deepEqual([job.completedDocuments, job.failedDocuments, job.totalDocuments], [1, 1, 2]);
+});
+
+test('saveJobResult downgrades complete to partial_failed when a document is still unread', async () => {
+  const { id } = await seedJob([goodDocs(1)[0], failing('lost.pdf')]);
+  const saved = await store.saveJobResult(id, { status: 'complete', finalTitleOpinion: opinionCiting(1) });
+  const job = await store.getJob(id);
+  const result = await store.getJobResult(id);
+  assert.equal(saved.status, 'partial_failed');
+  assert.equal(job.status, 'partial_failed');
+  assert.equal(job.currentPhase, 'complete with synthesis warnings');
+  assert.equal(result.status, 'partial_failed');
+});
+
+test('saveJobResult keeps complete when every document was read', async () => {
+  const { id } = await seedJob(goodDocs(1));
+  const saved = await store.saveJobResult(id, { status: 'complete', finalTitleOpinion: opinionCiting(1) });
+  const job = await store.getJob(id);
+  const result = await store.getJobResult(id);
+  assert.equal(saved.status, 'complete');
+  assert.equal(job.status, 'complete');
+  assert.equal(job.currentPhase, 'complete');
+  assert.equal(result.status, 'complete');
+});
+
+test('continuation import copies carried unread blobs into the target job prefix', async () => {
+  const copies = [];
+  globalThis.__TITLE_ANALYZER_OBJECT_COPIER__ = async ({ sourceKey, destKey }) => {
+    copies.push({ sourceKey, destKey });
+    return { blobKey: destKey, blobUrl: `gs://bucket/${destKey}` };
+  };
+  try {
+    const source = await finishedSource([goodDocs(1)[0], failing('lost.pdf')]);
+    const sourceChunk = (await store.listChunks(source.id)).find(chunk => chunk.originalFilename === 'lost.pdf');
+    const target = await openTarget(2);
+    await store.importContinuationAbstracts(target.id, source.id);
+    const carried = (await store.listChunks(target.id)).find(chunk => chunk.abstractionStatus === 'failed');
+    assert.equal(copies.length, 1);
+    assert.equal(copies[0].sourceKey, sourceChunk.blobKey);
+    assert.equal(carried.blobKey, copies[0].destKey);
+    assert.ok(carried.blobKey.startsWith(`jobs/${target.id}/chunks/${carried.id}/`));
+    assert.equal(carried.blobUrl, `gs://bucket/${carried.blobKey}`);
+  } finally {
+    delete globalThis.__TITLE_ANALYZER_OBJECT_COPIER__;
+  }
+});
+
+test('continuation import marks a carried unread document expired when the source file is gone', async () => {
+  globalThis.__TITLE_ANALYZER_OBJECT_COPIER__ = async () => {
+    throw Object.assign(new Error('No such object'), { code: 404 });
+  };
+  try {
+    const source = await finishedSource([goodDocs(1)[0], failing('lost.pdf')]);
+    const target = await openTarget(2);
+    await store.importContinuationAbstracts(target.id, source.id);
+    const carried = (await store.listChunks(target.id)).find(chunk => chunk.abstractionStatus === 'failed');
+    assert.equal(carried.abstractionErrorType, 'original_file_expired');
+    assert.equal(carried.abstractionErrorMessage, ORIGINAL_FILE_EXPIRED_MESSAGE);
+  } finally {
+    delete globalThis.__TITLE_ANALYZER_OBJECT_COPIER__;
+  }
+});
+
+test('retrying a carried unread document whose file expired reports a non-retriable error', async () => {
+  globalThis.__TITLE_ANALYZER_OBJECT_COPIER__ = async ({ destKey }) => ({ blobKey: destKey, blobUrl: `gs://bucket/${destKey}` });
+  globalThis.__TITLE_ANALYZER_OBJECT_EXISTS__ = async () => false;
+  try {
+    const source = await finishedSource([goodDocs(1)[0], failing('lost.pdf')]);
+    const { target } = await addFiles(source, [], 2);
+    await assert.rejects(
+      retryFailedAbstractionChunks(target.id, { store }),
+      err => err.statusCode === 409 && err.message === ORIGINAL_FILE_EXPIRED_MESSAGE,
+    );
+    const unread = await store.listFailedChunks(target.id);
+    assert.equal(unread.length, 1);
+    assert.equal(unread[0].abstractionErrorType, 'original_file_expired');
+    assert.equal(await store.retryFailedChunks(target.id), 0);
+  } finally {
+    delete globalThis.__TITLE_ANALYZER_OBJECT_COPIER__;
+    delete globalThis.__TITLE_ANALYZER_OBJECT_EXISTS__;
+  }
+});
+
+test('a failed added document is named and does not also show a generic failed-to-read notice', async () => {
+  const { app, saved } = await addWithStorage({ driver: 'browser', names: ['c.png', 'blank.png'] });
+  assert.deepEqual(saved.failedDocuments.map(doc => doc.filename || doc.originalFilename), ['blank.png']);
+  app.ctx.SAVED = saved;
+  const notices = [...app.run('rdCompletenessNotices({ failedDocuments: 2 }, SAVED)')];
+  const texts = notices.map(notice => notice.text).join(' ');
+  assert.match(texts, /blank\.png/);
+  assert.doesNotMatch(texts, /had no usable reading/);
+  assert.equal(notices.filter(notice => /failed to read/.test(notice.text)).length, 0);
+  assert.equal(notices.filter(notice => notice.kind === 'omitted_documents').length, 1);
 });
 
 test('a first run that leaves pages unread is not reported complete', async () => {

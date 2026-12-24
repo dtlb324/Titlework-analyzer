@@ -41,7 +41,14 @@ import {
   isInvalidJobStatusTransition,
 } from './validators.js';
 import { createSchemaEnsurer } from './schema.js';
-import { validateChunkFinalizationStorage } from './storage.js';
+import {
+  canCopyCarriedUnreadObjects,
+  copyCarriedUnreadObject,
+  isOriginalFileExpiredError,
+  ORIGINAL_FILE_EXPIRED_MESSAGE,
+  ORIGINAL_FILE_EXPIRED_TYPE,
+  validateChunkFinalizationStorage,
+} from './storage.js';
 
 let cachedStore = null;
 
@@ -507,6 +514,7 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
           AND (${chunkId}::text IS NULL OR id = ${chunkId}::text)
           AND abstraction_status IN ('failed', 'retry_wait')
           AND COALESCE(blob_url, '') <> ''
+          AND COALESCE(abstraction_error_type, '') <> 'original_file_expired'
           AND EXISTS (
             SELECT 1 FROM analysis_jobs j
             WHERE j.id = document_chunks.job_id
@@ -1172,6 +1180,23 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
       await ensureSchema();
       const rows = await resetChunksForRetry(jobId);
       return rows.length;
+    },
+
+    async markFailedChunkExpired(jobId, chunkId) {
+      await ensureSchema();
+      const rows = await sql`
+        UPDATE document_chunks
+        SET
+          abstraction_error_type = ${ORIGINAL_FILE_EXPIRED_TYPE},
+          abstraction_error_message = ${ORIGINAL_FILE_EXPIRED_MESSAGE},
+          updated_at = now()
+        WHERE job_id = ${jobId}
+          AND id = ${chunkId}
+          AND abstraction_status IN ('failed', 'retry_wait')
+        RETURNING *
+      `;
+      if (!rows[0]) return null;
+      return rowToChunk(rows[0]);
     },
 
     async markChunkAbstractionFailed(jobId, chunkId, failure) {
@@ -2153,15 +2178,46 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
         const warnings = Array.isArray(payload.warnings) ? payload.warnings : [];
         const failedDocuments = Array.isArray(payload.failedDocuments) ? payload.failedDocuments : [];
         if (!isValidStatusTransition(job.status, status)) return null;
-        const nextPhase = job.status === status ? null
-          : status === 'complete' ? 'complete'
-          : status === 'partial_failed' ? 'complete with synthesis warnings'
-          : 'synthesis failed';
         const rows = await sql`
           WITH saved_job AS (
             UPDATE analysis_jobs
-            SET status = ${status}::text,
-                current_phase = COALESCE(${nextPhase}::text, current_phase),
+            SET status = CASE
+                  WHEN ${status}::text = 'complete' AND (
+                    EXISTS (
+                      SELECT 1
+                      FROM document_chunks
+                      WHERE job_id = ${jobId}::text
+                        AND COALESCE(abstraction_status, 'pending') NOT IN ('completed', 'split_superseded')
+                    )
+                    OR EXISTS (
+                      SELECT 1
+                      FROM job_documents
+                      WHERE job_id = ${jobId}::text
+                        AND COALESCE(upload_status, '') NOT IN ('uploaded', 'skipped')
+                    )
+                  ) THEN 'partial_failed'
+                  ELSE ${status}::text
+                END,
+                current_phase = CASE
+                  WHEN ${status}::text = 'complete' AND (
+                    EXISTS (
+                      SELECT 1
+                      FROM document_chunks
+                      WHERE job_id = ${jobId}::text
+                        AND COALESCE(abstraction_status, 'pending') NOT IN ('completed', 'split_superseded')
+                    )
+                    OR EXISTS (
+                      SELECT 1
+                      FROM job_documents
+                      WHERE job_id = ${jobId}::text
+                        AND COALESCE(upload_status, '') NOT IN ('uploaded', 'skipped')
+                    )
+                  ) THEN 'complete with synthesis warnings'
+                  WHEN status = ${status}::text THEN current_phase
+                  WHEN ${status}::text = 'complete' THEN 'complete'
+                  WHEN ${status}::text = 'partial_failed' THEN 'complete with synthesis warnings'
+                  ELSE 'synthesis failed'
+                END,
                 synthesis_preview_text = NULL,
                 synthesis_preview_complete = false,
                 synthesis_preview_degraded = false,
@@ -2178,7 +2234,7 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
                 synthesis_plan_id = ${payload.planId || null}::text
                 AND synthesis_merge_worker_id = ${payload.mergeWorkerId ?? null}::text
               ))
-            RETURNING id
+            RETURNING id, status
           )
           INSERT INTO job_results (
             id, job_id, plan_id, status,
@@ -2187,7 +2243,7 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
             synthesis_duration_ms, generated_at
           )
           SELECT
-            ${id}::text, saved_job.id, ${payload.planId || null}::text, ${status}::text,
+            ${id}::text, saved_job.id, ${payload.planId || null}::text, saved_job.status,
             ${payload.finalTitleOpinion || ''}, ${JSON.stringify(warnings)}::jsonb, ${JSON.stringify(failedDocuments)}::jsonb,
             ${payload.modelUsed || null}::text, ${payload.inputTokens ?? null}::integer, ${payload.outputTokens ?? null}::integer, ${payload.payloadBytes ?? null}::integer,
             ${payload.synthesisDurationMs ?? null}::integer, now()
@@ -2494,6 +2550,7 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
 
       // seq is the chunk's place in the source job, so pages read later still land in page order.
       const readDocumentKeys = new Set(seenDocKeys);
+      const copyCarriedBlobs = canCopyCarriedUnreadObjects();
       for (const row of failedRows) {
         const sourceDocumentKey = `continuation:${sourceJobId}:${row.document_id || row.id}`;
         if (!seenDocKeys.has(sourceDocumentKey)) {
@@ -2511,13 +2568,38 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
             upload_status: 'uploaded',
           });
         }
+        const chunkId = `chk_${randomUUID()}`;
+        const chunkFilename = row.original_filename || row.source_filename || row.id;
+        let blobKey = row.blob_key;
+        let blobUrl = row.blob_url || null;
+        let errorType = row.abstraction_error_type || 'unread_in_earlier_run';
+        let errorMessage = row.abstraction_error_message || 'This document was not read in the earlier run.';
+        if (copyCarriedBlobs) {
+          const destKey = buildChunkBlobKey(targetJobId, chunkId, chunkFilename);
+          try {
+            const copied = await copyCarriedUnreadObject({
+              sourceKey: row.blob_key,
+              sourceUrl: row.blob_url,
+              destKey,
+              mediaType: row.media_type,
+            });
+            if (copied?.blobKey) {
+              blobKey = copied.blobKey;
+              blobUrl = copied.blobUrl || blobUrl;
+            }
+          } catch (err) {
+            if (!isOriginalFileExpiredError(err)) throw err;
+            errorType = ORIGINAL_FILE_EXPIRED_TYPE;
+            errorMessage = ORIGINAL_FILE_EXPIRED_MESSAGE;
+          }
+        }
         chunksToInsert.push({
           seq: row.chunk_order,
-          id: `chk_${randomUUID()}`,
+          id: chunkId,
           source_doc_fingerprint: sourceDocumentKey,
           original_filename: row.original_filename,
-          blob_key: row.blob_key,
-          blob_url: row.blob_url || null,
+          blob_key: blobKey,
+          blob_url: blobUrl,
           page_start: row.page_start ?? null,
           page_end: row.page_end ?? null,
           split_from: row.split_from ?? null,
@@ -2526,8 +2608,8 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
           media_type: row.media_type,
           size_bytes: row.size_bytes ?? 0,
           abstraction_status: 'failed',
-          error_type: row.abstraction_error_type || 'unread_in_earlier_run',
-          error_message: row.abstraction_error_message || 'This document was not read in the earlier run.',
+          error_type: errorType,
+          error_message: errorMessage,
         });
       }
       const carriedDocumentIds = docsToInsert.filter(doc => !readDocumentKeys.has(doc.fingerprint)).map(doc => doc.id);

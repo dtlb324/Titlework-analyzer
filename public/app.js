@@ -2856,7 +2856,7 @@ function rdCompletenessNotices(job, result) {
       unread += Number(unreadPages[1]);
       continue;
     }
-    const omitted = text.match(/^(\d+)\s+(?:abstraction\s+)?(chunk|document|file)[^.]*\b(failed|omitted)\b/i);
+    const omitted = text.match(/^(\d+)\s+(?:abstraction\s+|added\s+)?(chunk|document|file)[^.]*\b(failed|omitted|no usable reading)\b/i);
     if (omitted) {
       const n = Number(omitted[1]);
       const noun = /chunk/i.test(omitted[2]) ? 'failed document part' : 'failed document';
@@ -7158,6 +7158,7 @@ async function analyzeAdditional(additionalOptions = {}) {
   let usedServerAbstraction = false;
   let serverAbstractionFailedCount = 0;
   let unreadAdded = 0;
+  let failedAddedDocuments = [];
   let serverUnreadIds = [];
 
   if (uploadRegistration.durable) {
@@ -7194,7 +7195,17 @@ async function analyzeAdditional(additionalOptions = {}) {
         f.documentId = ids.get(original);
       }
       newAbstracts = groupAbstractsBySourceDocument(readings.map((reading, i) => ({ ...reading, documentId: newFiles[i]?.documentId })));
-      unreadAdded = new Set(ids.values()).size - newAbstracts.length;
+      const readAddedIds = new Set(newAbstracts.map(item => item.documentId).filter(Boolean));
+      failedAddedDocuments = [];
+      for (const [original, id] of ids) {
+        if (readAddedIds.has(id)) continue;
+        failedAddedDocuments.push({
+          documentId: id,
+          filename: original.name,
+          originalFilename: original.name,
+        });
+      }
+      unreadAdded = failedAddedDocuments.length;
     } catch (e) {
       if (isAnalysisCanceled(run)) return;
       const completedTotal = completedDocumentsForJob(Math.max(priorCount, activeJobCompletedDocuments), totalAfter);
@@ -7317,7 +7328,7 @@ async function analyzeAdditional(additionalOptions = {}) {
         status: omitted.length ? 'partial_failed' : 'complete',
         finalTitleOpinion: synthesis,
         warnings: omitted,
-        failedDocuments: [],
+        failedDocuments: failedAddedDocuments,
         modelUsed: SYNTHESIS_MODEL,
         synthesisDriver: 'browser',
       };

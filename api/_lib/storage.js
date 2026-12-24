@@ -318,14 +318,19 @@ export async function readObject(chunk, options = {}) {
   const maxBytes = options.maxBytes ?? config.maxUploadBytes;
   const parts = [];
   let total = 0;
-  for await (const part of file.createReadStream()) {
-    total += part.byteLength;
-    if (total > maxBytes) {
-      const error = new Error('Chunk storage bytes exceed the admitted raw byte limit.');
-      error.status = 413;
-      throw error;
+  try {
+    for await (const part of file.createReadStream()) {
+      total += part.byteLength;
+      if (total > maxBytes) {
+        const error = new Error('Chunk storage bytes exceed the admitted raw byte limit.');
+        error.status = 413;
+        throw error;
+      }
+      parts.push(part);
     }
-    parts.push(part);
+  } catch (err) {
+    if (isMissingObjectError(err)) throw expiredFileError(err);
+    throw err;
   }
   const [metadata] = await file.getMetadata().catch(() => [{}]);
   return {
@@ -350,6 +355,88 @@ export async function objectExists(chunk, options = {}) {
   const bucket = options.bucket || await getBucket({ ...config, bucket: ref.bucket || config.bucket });
   const [exists] = await bucket.file(objectKey).exists();
   return Boolean(exists);
+}
+
+export const ORIGINAL_FILE_EXPIRED_TYPE = 'original_file_expired';
+export const ORIGINAL_FILE_EXPIRED_MESSAGE = 'The original file expired and is no longer available.';
+
+export function isOriginalFileExpiredError(err) {
+  if (!err) return false;
+  if (err.code === ORIGINAL_FILE_EXPIRED_TYPE) return true;
+  const message = String(err.message || err || '');
+  return /no such object|original file expired/i.test(message);
+}
+
+function isMissingObjectError(err) {
+  if (isOriginalFileExpiredError(err)) return true;
+  const status = Number(err?.code ?? err?.statusCode ?? err?.status ?? err?.response?.status);
+  return status === 404;
+}
+
+export function canCopyCarriedUnreadObjects() {
+  return Boolean(globalThis.__TITLE_ANALYZER_OBJECT_COPIER__ || storageIsConfigured());
+}
+
+function expiredFileError(cause) {
+  const error = new Error(ORIGINAL_FILE_EXPIRED_MESSAGE);
+  error.code = ORIGINAL_FILE_EXPIRED_TYPE;
+  error.statusCode = 404;
+  if (cause) error.cause = cause;
+  return error;
+}
+
+export async function copyCarriedUnreadObject({ sourceKey, sourceUrl, destKey, mediaType } = {}, options = {}) {
+  if (!sourceKey) throw expiredFileError();
+  const copier = options.objectCopier || globalThis.__TITLE_ANALYZER_OBJECT_COPIER__;
+  if (copier) {
+    try {
+      const copied = await copier({ sourceKey, sourceUrl, destKey, mediaType });
+      return {
+        blobKey: copied?.blobKey || destKey,
+        blobUrl: copied?.blobUrl || sourceUrl || null,
+      };
+    } catch (err) {
+      if (isMissingObjectError(err)) throw expiredFileError(err);
+      throw err;
+    }
+  }
+  const config = options.config || getStorageConfig();
+  if (!config.bucket) return null;
+  const bucket = options.bucket || await getBucket(config);
+  try {
+    const [exists] = await bucket.file(sourceKey).exists();
+    if (!exists) throw expiredFileError();
+    await bucket.file(sourceKey).copy(bucket.file(destKey));
+  } catch (err) {
+    if (err?.code === ORIGINAL_FILE_EXPIRED_TYPE) throw err;
+    if (isMissingObjectError(err)) throw expiredFileError(err);
+    throw err;
+  }
+  return {
+    blobKey: destKey,
+    blobUrl: buildObjectUrl(config.bucket, destKey),
+  };
+}
+
+export async function jobObjectIsMissing(chunk, options = {}) {
+  const existsHook = options.objectExists || globalThis.__TITLE_ANALYZER_OBJECT_EXISTS__;
+  if (existsHook) return !(await existsHook(chunk));
+  if (!storageIsConfigured() && !options.bucket) return false;
+  const objectKey = chunk?.objectKey || chunk?.blobKey;
+  if (!objectKey) return true;
+  try {
+    const config = options.config || getStorageConfig();
+    const location = chunk?.blobUrl || chunk?.objectUrl
+      ? resolveReadableObject(chunk, config)
+      : { bucket: config.bucket, objectKey };
+    if (!location.bucket || !location.objectKey) return true;
+    const bucket = options.bucket || await getBucket({ ...config, bucket: location.bucket });
+    const [exists] = await bucket.file(location.objectKey).exists();
+    return !exists;
+  } catch (err) {
+    if (isMissingObjectError(err)) return true;
+    throw err;
+  }
 }
 
 export async function writeObject(parentChunk, childName, bytes, options = {}) {
