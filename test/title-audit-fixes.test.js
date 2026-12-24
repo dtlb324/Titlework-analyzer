@@ -1158,6 +1158,45 @@ test('uploading the same file again clears a carried document that was never rea
   }
 });
 
+test('closing uploads never removes a file that is still being added, and a late import cannot leave a stray document', async () => {
+  const checksumSha256 = 'd'.repeat(64);
+  const register = (jobId, name) => store.createDocument(jobId, { originalFilename: name, mediaType: 'application/pdf', sizeBytes: 10, fingerprint: name, checksumSha256, uploadStatus: 'pending' });
+  const addChunk = (jobId, document, order) => store.createChunk(jobId, document.id, { originalFilename: document.originalFilename, fingerprint: document.id, mediaType: 'application/pdf', sizeBytes: 10, chunkOrder: order, uploadStatus: 'pending' });
+  const upload = (jobId, chunk) => store.updateChunk(jobId, chunk.id, { uploadStatus: 'uploaded', blobKey: chunk.blobKey, blobUrl: `gs://fixture/${chunk.blobKey}` });
+  // Runs `during` just before the statement that closes uploads.
+  const racing = during => {
+    let done = false;
+    const wrapped = async (strings, ...values) => {
+      if (!done && strings.join('').includes('finalize_analysis_uploads(')) { done = true; await during(); }
+      return sql(strings, ...values);
+    };
+    return createPostgresJobStore({ sql: Object.assign(wrapped, { transaction: sql.transaction?.bind(sql) }) });
+  };
+
+  const open = await store.createJob({ title: 'open', subjectTract: 'Section 14', totalDocuments: 2 });
+  await upload(open.id, await addChunk(open.id, await register(open.id, 'first.pdf'), 0));
+  const late = await register(open.id, 'late.pdf');
+  let lateChunk;
+  await assert.rejects(racing(async () => { lateChunk = await addChunk(open.id, late, 1); }).finalizeUploads(open.id), /changed during finalization/);
+  assert.ok(lateChunk);
+  await upload(open.id, lateChunk);
+  // The same bytes registered twice, with pages under only one of them.
+  const twin = await register(open.id, 'twin.pdf');
+  assert.equal((await store.finalizeUploads(open.id)).job.totalDocuments, 2);
+  assert.ok(await store.getDocument(open.id, twin.id));
+  assert.ok(!(await store.listUnreadDocuments(open.id)).some(d => d.id === twin.id));
+
+  const { id } = await seedJob(goodDocs(1));
+  await db.query("INSERT INTO job_documents (id, job_id, original_filename, media_type, size_bytes, checksum_sha256) VALUES ($1, $2, 'release.pdf', 'application/pdf', 10, $3)", [`doc_${id}_x`, id, checksumSha256]);
+  await processSynthesisJob(id, { store, modelClient: async () => reply(opinionCiting(1)) });
+  const next = await store.createJob({ title: 'next', subjectTract: 'Section 14', totalDocuments: 1 });
+  await upload(next.id, await addChunk(next.id, await register(next.id, 'again.pdf'), 5));
+  const closed = await racing(() => store.importContinuationAbstracts(next.id, id, { newDocuments: 1 })).finalizeUploads(next.id);
+  assert.equal(closed.job.totalDocuments, 2);
+  assert.deepEqual((await store.listUnreadDocuments(next.id)).map(d => d.filename), ['again.pdf']); // uploaded, not read yet
+  assert.equal((await store.finalizeUploads(next.id)).job.totalDocuments, 2);
+});
+
 test('a browser-written opinion names documents the server holds but never read', async () => {
   const status = { total: 2, completed: 2, failed: 0, pending: 0, processing: 0, retry_wait: 0, failedChunks: [], unreadDocuments: [{ documentId: 'd9', originalFilename: 'release.pdf' }] };
   const server = makeJobServer();

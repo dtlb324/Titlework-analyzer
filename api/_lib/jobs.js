@@ -1744,6 +1744,17 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
           AND NOT EXISTS (
             SELECT 1 FROM document_chunks c WHERE c.document_id = d.id AND c.abstraction_status = 'failed'
           )
+          -- The same bytes were uploaded as another document, whose own pages show whether they were read.
+          -- A name and size are not enough, because two different deeds can share both.
+          AND NOT (
+            length(COALESCE(d.checksum_sha256, '')) = 64
+            AND NOT EXISTS (SELECT 1 FROM document_chunks c WHERE c.document_id = d.id)
+            AND EXISTS (
+              SELECT 1 FROM job_documents o
+              JOIN document_chunks c ON c.document_id = o.id
+              WHERE o.job_id = d.job_id AND o.checksum_sha256 = d.checksum_sha256
+            )
+          )
         ORDER BY d.created_at, d.id
       `;
     },
@@ -2777,27 +2788,6 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
       if (existing.status !== 'ready') {
         assertValidStatusTransition(existing.status, 'ready');
       }
-      // Every file is known now, so a carried document that was never read gives way to an upload of the same bytes.
-      // A name and size are not enough, because two different deeds can share both.
-      await sql`
-        WITH replaced AS (
-          DELETE FROM job_documents d
-          WHERE d.job_id = ${jobId}
-            AND length(d.checksum_sha256) = 64
-            AND NOT EXISTS (SELECT 1 FROM document_chunks c WHERE c.document_id = d.id)
-            AND EXISTS (
-              SELECT 1 FROM job_documents o
-              JOIN document_chunks c ON c.document_id = o.id
-              WHERE o.job_id = d.job_id AND o.checksum_sha256 = d.checksum_sha256
-            )
-            AND EXISTS (SELECT 1 FROM analysis_jobs j WHERE j.id = d.job_id AND j.status IN ('created', 'uploading'))
-          RETURNING d.fingerprint
-        )
-        UPDATE analysis_jobs
-        SET total_documents = GREATEST(total_documents - counted.n, completed_documents + failed_documents), updated_at = now()
-        FROM (SELECT COUNT(*)::integer AS n FROM replaced WHERE starts_with(COALESCE(fingerprint, ''), 'continuation:')) counted
-        WHERE id = ${jobId} AND counted.n > 0
-      `;
       const rows = await sql`SELECT * FROM finalize_analysis_uploads(${jobId}, ${existing.status})`;
       if (!rows[0]) {
         const latest = await this.getJob(jobId);
@@ -2807,7 +2797,28 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
         assertValidStatusTransition(latest.status, 'ready');
         throw new JobApiError(`Job status changed concurrently from ${existing.status} to ${latest.status}.`, 409);
       }
-      return { ready: true, job: rowToJob(rows[0]), pendingChunks: 0 };
+      // Uploads are closed, so no import or new file can race this. The row holds no pages, and listUnreadDocuments
+      // already ignores it, so only the total depends on this step.
+      const counted = await sql`
+        WITH replaced AS (
+          DELETE FROM job_documents d
+          WHERE d.job_id = ${jobId}
+            AND starts_with(COALESCE(d.fingerprint, ''), 'continuation:')
+            AND length(d.checksum_sha256) = 64
+            AND NOT EXISTS (SELECT 1 FROM document_chunks c WHERE c.document_id = d.id)
+            AND EXISTS (
+              SELECT 1 FROM job_documents o
+              JOIN document_chunks c ON c.document_id = o.id
+              WHERE o.job_id = d.job_id AND o.checksum_sha256 = d.checksum_sha256
+            )
+          RETURNING d.id
+        )
+        UPDATE analysis_jobs
+        SET total_documents = GREATEST(total_documents - (SELECT COUNT(*)::integer FROM replaced), completed_documents + failed_documents)
+        WHERE id = ${jobId} AND EXISTS (SELECT 1 FROM replaced)
+        RETURNING *
+      `;
+      return { ready: true, job: rowToJob(counted[0] || rows[0]), pendingChunks: 0 };
     },
   };
 }
