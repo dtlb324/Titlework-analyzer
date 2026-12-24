@@ -2391,7 +2391,7 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
       };
     },
 
-    async importContinuationAbstracts(targetJobId, sourceJobId) {
+    async importContinuationAbstracts(targetJobId, sourceJobId, { countedUnread = 0 } = {}) {
       await ensureSchema();
       const [sourceJob, targetJob] = await Promise.all([
         this.getJob(sourceJobId, { includePreview: false }),
@@ -2462,7 +2462,7 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
         const chunkFilename = row.originalFilename || row.sourceFilename || row.chunkId;
         const blobKey = buildChunkBlobKey(targetJobId, chunkId, chunkFilename);
         chunksToInsert.push({
-          seq: chunksToInsert.length,
+          seq: row.chunkOrder,
           id: chunkId,
           source_doc_fingerprint: sourceDocumentKey,
           original_filename: chunkFilename,
@@ -2492,6 +2492,7 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
         });
       }
 
+      // seq is the chunk's place in the source job, so pages read later still land in page order.
       const readDocumentKeys = new Set(seenDocKeys);
       for (const row of failedRows) {
         const sourceDocumentKey = `continuation:${sourceJobId}:${row.document_id || row.id}`;
@@ -2511,7 +2512,7 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
           });
         }
         chunksToInsert.push({
-          seq: chunksToInsert.length,
+          seq: row.chunk_order,
           id: `chk_${randomUUID()}`,
           source_doc_fingerprint: sourceDocumentKey,
           original_filename: row.original_filename,
@@ -2658,10 +2659,10 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
         // Only rows inserted by this import have these ids, so a repeated import adds nothing.
         q`
           UPDATE analysis_jobs
-          SET total_documents = total_documents + (
+          SET total_documents = total_documents + GREATEST(0, (
                 SELECT COUNT(*)::integer FROM job_documents
                 WHERE job_id = ${targetJobId} AND id = ANY(${carriedDocumentIds}::text[])
-              ),
+              ) - ${countedUnread}::integer),
               updated_at = now()
           WHERE id = ${targetJobId}
             AND EXISTS (SELECT 1 FROM job_documents WHERE job_id = ${targetJobId} AND id = ANY(${carriedDocumentIds}::text[]))

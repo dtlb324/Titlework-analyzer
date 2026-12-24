@@ -519,7 +519,7 @@ test('analyzeAdditional uses durable upload and server abstraction when storage 
   assert(script.includes('async function importContinuationAbstracts'), 'Missing continuation import helper');
   assert(script.includes('registerJobUploads(job.id, newFiles, { chunkOrderOffset })'), 'Additional analysis should offset new docs after imported priors');
   assert(script.includes('runServerDocumentAbstraction(job.id, newFiles'), 'Additional analysis should prefer server abstraction');
-  assert(script.includes('importContinuationAbstracts(job.id, sourceJobId)'), 'Additional analysis should import prior server abstracts');
+  assert(script.includes('importContinuationAbstracts(job.id, sourceJobId, unreadExtra)'), 'Additional analysis should import prior server abstracts');
   assert(script.includes('importedContinuation'), 'Additional analysis should track continuation import success');
 });
 
@@ -534,7 +534,7 @@ test('import-continuation API route is wired', () => {
   const jobsSource = readFileSync(join(root, 'api/_lib/jobs.js'), 'utf8');
   assert(routeSource.includes("second === 'import-continuation'"), 'Missing import-continuation route');
   assert(routeSource.includes('validateImportContinuationInput'), 'Route should validate import-continuation body');
-  assert(jobsSource.includes('async importContinuationAbstracts(targetJobId, sourceJobId)'), 'Job store should implement continuation import');
+  assert(jobsSource.includes('async importContinuationAbstracts(targetJobId, sourceJobId, { countedUnread = 0 } = {})'), 'Job store should implement continuation import');
 });
 
 test('server synthesis keeps the tab-open notice (worker loop is off in production)', () => {

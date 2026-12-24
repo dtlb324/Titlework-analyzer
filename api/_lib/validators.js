@@ -516,7 +516,12 @@ export function validateImportContinuationInput(input) {
   if (!sourceJobId || !/^job_[a-z0-9_-]+$/i.test(sourceJobId)) {
     return { valid: false, reason: 'sourceJobId must be a valid job id.' };
   }
-  return { valid: true, value: { sourceJobId } };
+  // How many of the source's unread documents the new job's total already includes.
+  const countedUnread = input.countedUnread ?? 0;
+  if (!Number.isInteger(countedUnread) || countedUnread < 0) {
+    return { valid: false, reason: 'countedUnread must be a non-negative integer.' };
+  }
+  return { valid: true, value: { sourceJobId, countedUnread } };
 }
 
 export function validatePatchChunkInput(input, context = {}) {
