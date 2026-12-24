@@ -7241,16 +7241,18 @@ async function analyzeAdditional(additionalOptions = {}) {
   let totalAfter;
   let earlierUnread;
   let unreadExtra; // Earlier unread documents with no reading at all; partly read ones are already in priorCount.
-  let earlierUnreadDocuments = unreadInOpinion(latestTitleOpinion(), sessionReadDocumentsByJob.get(sourceJobId));
+  // A browser-written opinion has no source job on the server, so sourceJobId can be an older job than the one shown.
+  const earlierJobId = latestTitleOpinion()?.exportContext?.job?.id || sourceJobId;
+  let earlierUnreadDocuments = unreadInOpinion(latestTitleOpinion(), sessionReadDocumentsByJob.get(earlierJobId));
   // Re-read since that opinion was written, which only happens when the re-read's own opinion could not be saved.
   const rereadSince = unreadInOpinion(latestTitleOpinion()).length - earlierUnreadDocuments.length;
-  const copyEarlierJob = Boolean(!skipDurableUpload && sourceJobId && canImportFromServer() && !sessionReadDocumentsByJob.get(sourceJobId)?.size);
+  const copyEarlierJob = Boolean(!skipDurableUpload && sourceJobId && canImportFromServer() && !sessionReadDocumentsByJob.get(earlierJobId)?.size);
   try {
     priorAbstracts = await resolvePriorAbstractsForContinuation();
     if (isStale()) return;
     priorCount = priorAbstracts.length;
     const earlierJob = latestTitleOpinion()?.exportContext?.job;
-    const scope = await scopeForContinuation(earlierJob?.id || sourceJobId);
+    const scope = await scopeForContinuation(earlierJobId);
     if (isStale()) return;
     ({ tract, ctx } = scope);
     earlierUnread = Math.max(0, (earlierJob ? failedDocumentCount(earlierJob.failedDocuments) : scope.unread) - rereadSince);
@@ -7281,7 +7283,7 @@ async function analyzeAdditional(additionalOptions = {}) {
   if (!job) return;
   buildStarting = false;
 
-  const priorSourceFiles = (sourceJobId && sessionSourceFilesByJob.get(sourceJobId)) || lastCompletedSourceFiles || [];
+  const priorSourceFiles = sessionSourceFilesByJob.get(earlierJobId) || lastCompletedSourceFiles || [];
   let combinedSourceFiles = [...priorSourceFiles, ...newFiles];
   sessionSourceFilesByJob.set(job.id, combinedSourceFiles);
   lastCompletedSourceFiles = combinedSourceFiles;
