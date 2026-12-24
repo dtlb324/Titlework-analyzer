@@ -50,8 +50,6 @@ import {
   validateChunkFinalizationStorage,
 } from './storage.js';
 
-const STILL_UNREAD_WARNING = 'The server still had unread pages when this opinion was saved, so it is not marked complete.';
-
 let cachedStore = null;
 
 export {
@@ -2221,6 +2219,7 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
         const warnings = Array.isArray(payload.warnings) ? payload.warnings : [];
         const failedDocuments = Array.isArray(payload.failedDocuments) ? payload.failedDocuments : [];
         const readDocumentIds = Array.isArray(payload.readDocumentIds) ? payload.readDocumentIds : [];
+        const stillUnread = 'The server still had unread pages when this opinion was saved, so it is not marked complete.';
         if (!isValidStatusTransition(job.status, status)) return null;
         const rows = await sql`
           WITH saved_job AS (
@@ -2293,7 +2292,7 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
           SELECT
             ${id}::text, saved_job.id, ${payload.planId || null}::text, saved_job.status,
             ${payload.finalTitleOpinion || ''},
-            CASE WHEN saved_job.status = ${status}::text THEN ${JSON.stringify(warnings)}::jsonb ELSE ${JSON.stringify([...warnings, STILL_UNREAD_WARNING])}::jsonb END,
+            CASE WHEN saved_job.status = ${status}::text THEN ${JSON.stringify(warnings)}::jsonb ELSE ${JSON.stringify([...warnings, stillUnread])}::jsonb END,
             ${JSON.stringify(failedDocuments)}::jsonb,
             ${payload.modelUsed || null}::text, ${payload.inputTokens ?? null}::integer, ${payload.outputTokens ?? null}::integer, ${payload.payloadBytes ?? null}::integer,
             ${payload.synthesisDurationMs ?? null}::integer, now()
