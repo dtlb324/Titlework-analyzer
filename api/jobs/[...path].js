@@ -294,8 +294,8 @@ async function handleImportContinuation(req, res, requestId, store, jobId) {
   if (!body) return;
   const validation = validateImportContinuationInput(body);
   if (!validation.valid) return res.status(400).json({ error: validation.reason, requestId });
-  const { sourceJobId, countedUnread } = validation.value;
-  const result = await store.importContinuationAbstracts(jobId, sourceJobId, { countedUnread });
+  const { sourceJobId, newDocuments } = validation.value;
+  const result = await store.importContinuationAbstracts(jobId, sourceJobId, { newDocuments });
   return res.status(200).json({ ...result, requestId });
 }
 

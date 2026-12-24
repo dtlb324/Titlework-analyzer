@@ -2391,7 +2391,7 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
       };
     },
 
-    async importContinuationAbstracts(targetJobId, sourceJobId, { countedUnread = 0 } = {}) {
+    async importContinuationAbstracts(targetJobId, sourceJobId, { newDocuments = null } = {}) {
       await ensureSchema();
       const [sourceJob, targetJob] = await Promise.all([
         this.getJob(sourceJobId, { includePreview: false }),
@@ -2619,7 +2619,7 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
           )
           SELECT
             cand.id, ${targetJobId}, cand.document_id,
-            (SELECT max_order FROM base_order) + (ROW_NUMBER() OVER (ORDER BY cand.seq))::integer,
+            (SELECT max_order FROM base_order) + (ROW_NUMBER() OVER (ORDER BY cand.seq, cand.page_start NULLS LAST, cand.fingerprint))::integer,
             cand.original_filename, cand.blob_key, cand.blob_url, cand.media_type, cand.size_bytes,
             cand.page_start, cand.page_end, cand.split_from,
             cand.fingerprint, NULL, 'uploaded', cand.abstraction_status,
@@ -2656,16 +2656,23 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
           FROM document_chunks
           WHERE job_id = ${targetJobId}
         `,
-        // Only rows inserted by this import have these ids, so a repeated import adds nothing.
+        // The total is what was copied plus the documents being added. A page that does not say how many it adds
+        // left the unread ones out, so only those inserted by this import are added to its total.
         q`
           UPDATE analysis_jobs
-          SET total_documents = total_documents + GREATEST(0, (
-                SELECT COUNT(*)::integer FROM job_documents
-                WHERE job_id = ${targetJobId} AND id = ANY(${carriedDocumentIds}::text[])
-              ) - ${countedUnread}::integer),
+          SET total_documents = CASE
+                WHEN ${newDocuments}::integer IS NULL THEN total_documents + (
+                  SELECT COUNT(*)::integer FROM job_documents
+                  WHERE job_id = ${targetJobId} AND id = ANY(${carriedDocumentIds}::text[])
+                )
+                ELSE ${newDocuments}::integer + (
+                  SELECT COUNT(*)::integer FROM job_documents
+                  WHERE job_id = ${targetJobId} AND starts_with(COALESCE(fingerprint, ''), 'continuation:')
+                )
+              END,
               updated_at = now()
-          WHERE id = ${targetJobId}
-            AND EXISTS (SELECT 1 FROM job_documents WHERE job_id = ${targetJobId} AND id = ANY(${carriedDocumentIds}::text[]))
+          WHERE id = ${targetJobId} AND status IN ('created', 'uploading')
+          RETURNING total_documents
         `,
       ];
 
@@ -2701,7 +2708,8 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
       if (imported > 0) {
         await refreshUploadCounts(targetJobId);
       }
-      return { imported, carriedDocuments, unreadDocuments, sourceJobId, targetJobId, nextChunkOrder };
+      const totalDocuments = results[6]?.[0]?.total_documents;
+      return { imported, carriedDocuments, unreadDocuments, totalDocuments, sourceJobId, targetJobId, nextChunkOrder };
     },
 
     async finalizeUploads(jobId) {

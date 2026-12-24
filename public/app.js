@@ -23,6 +23,7 @@ const ABSTRACT_ESCALATION_MODEL = 'claude-sonnet-5-6';
 const SYNTHESIS_MODEL = 'claude-sonnet-5-6';
 const SYNTHESIS_PARTIAL_MODEL = 'gemini-helium';
 const ABSTRACT_MAX_TOKENS = 2000;
+const JOB_DOCUMENT_LIMIT = 2000; // Matches MAX_TOTAL_DOCUMENTS on the server.
 const SYNTHESIS_PARTIAL_MAX_TOKENS = 5000;
 const ABSTRACT_ESCALATION_MAX_TOKENS = 4096;
 const SYNTHESIS_MAX_TOKENS = 8000;
@@ -2842,11 +2843,17 @@ function rdCompletenessNotices(job, result) {
   }
   const missingNames = [...new Set((result?.failedDocuments || []).map(d => d?.filename || d?.originalFilename || d?.name).filter(Boolean))];
   if (missingNames.length) add('omitted_names', `Not reflected in this opinion: ${missingNames.join(', ')}.`);
+  let unread = 0;
   for (const w of warnings) {
     const text = (typeof w === 'string' ? w : (w && typeof w.message === 'string' ? w.message : '')).trim();
     if (!text || text === 'synthesis_driver:browser') continue;
     if (/opinion[^.]*truncat|truncat[^.]*(opinion|last section|output limit)/i.test(text)) {
       add('truncated_opinion', 'The opinion was cut off at the model’s length limit; its last section may be missing text.');
+      continue;
+    }
+    const unreadPages = text.match(/^(\d+) document\(s\) (?:could not be|were not) fully read/);
+    if (unreadPages) {
+      unread += Number(unreadPages[1]);
       continue;
     }
     const omitted = text.match(/^(\d+)\s+(?:abstraction\s+)?(chunk|document|file)[^.]*\b(failed|omitted)\b/i);
@@ -2862,8 +2869,9 @@ function rdCompletenessNotices(job, result) {
     }
     add('other', text);
   }
+  if (unread) add('unread_pages', `${plural(unread, 'document')} ${unread === 1 ? 'was not fully read. Its' : 'were not fully read. Their'} unread pages are not reflected in this opinion.`);
   const jobFailed = failedDocumentCount(job?.failedDocuments);
-  if (jobFailed && !seen.has('omitted_documents')) {
+  if (jobFailed && !seen.has('omitted_documents') && !seen.has('unread_pages')) {
     add('failed_documents', `${plural(jobFailed, 'document')} failed to read and may be missing from this opinion.`);
   }
   return notices;
@@ -4468,10 +4476,14 @@ async function runServerDocumentAbstraction(jobId, fileList, items, run) {
   }
   activeJobCompletedDocuments = Math.max(activeJobCompletedDocuments, abstracts.length);
   updateProgress(85, `Loaded ${abstracts.length} saved server abstract${abstracts.length === 1 ? '' : 's'}...`, items);
+  const identified = (status.failedChunks || []).filter(chunk => chunk.documentId);
+  const unreadDocumentIds = [...new Set(identified.map(chunk => chunk.documentId))];
   return {
     abstracts,
     failedChunkCount: status.failed || 0,
-    unreadDocumentIds: [...new Set((status.failedChunks || []).map(chunk => chunk.documentId).filter(Boolean))],
+    unreadDocumentIds,
+    // A failed chunk that does not say which document it belongs to counts as one of its own.
+    unreadCount: unreadDocumentIds.length + Math.max(0, (status.failed || 0) - identified.length),
   };
 }
 
@@ -4486,10 +4498,10 @@ function failedDocumentsForJob(failedCount, completedCount, totalDocuments) {
   return Math.min(failed, Math.max(0, total - completed));
 }
 
-async function importContinuationAbstracts(jobId, sourceJobId, countedUnread) {
+async function importContinuationAbstracts(jobId, sourceJobId, newDocuments) {
   const data = await durableJsonFetch(`/api/jobs/${encodeURIComponent(jobId)}/import-continuation`, {
     method: 'POST',
-    body: JSON.stringify({ sourceJobId, countedUnread }),
+    body: JSON.stringify({ sourceJobId, newDocuments }),
   });
   return data;
 }
@@ -4882,8 +4894,9 @@ function renderHomeSubtitle() {
   const el = document.getElementById('homeSubtitle');
   if (!el) return;
   const count = files.length;
+  const unread = failedDocumentCount(latestTitleOpinion()?.exportContext?.job?.failedDocuments);
   el.textContent = conversationHistory.some((m, i) => m.role === 'assistant' && (m.kind === 'title-opinion' || i === 1))
-    ? 'Analysis complete. Review the draft opinion below, ask a follow-up, or add documents.'
+    ? `${unread ? 'Analysis finished, but not every document was fully read.' : 'Analysis complete.'} Review the draft opinion below, ask a follow-up, or add documents.`
     : count
       ? `${count} document${count === 1 ? '' : 's'} ready. Review the list, then build the chain of title.`
       : 'Add optional tract context, then stage up to 400 files for one chain-of-title run.';
@@ -7061,12 +7074,16 @@ async function analyzeAdditional(additionalOptions = {}) {
     ({ tract, ctx } = scope);
     earlierUnread = earlierJob ? failedDocumentCount(earlierJob.failedDocuments) : scope.unread;
     const earlierTotal = Number(earlierJob?.totalDocuments) || scope.total;
-    unreadExtra = Math.min(earlierUnread, Math.max(0, earlierTotal - priorCount));
+    // Without a record of how many had no reading, the earlier total is the best evidence.
+    unreadExtra = Math.min(earlierUnread, Number.isInteger(earlierJob?.whollyUnread)
+      ? earlierJob.whollyUnread
+      : (earlierTotal ? Math.max(0, earlierTotal - priorCount) : earlierUnread));
     totalAfter = priorCount + newFiles.length + unreadExtra;
     job = await createAnalysisJob({
       subjectTract: tract,
       contextNotes: ctx,
-      totalDocuments: totalAfter,
+      // Earlier unread documents must not push a job that would otherwise fit over the limit.
+      totalDocuments: Math.max(priorCount + newFiles.length, Math.min(totalAfter, JOB_DOCUMENT_LIMIT)),
     }, isStale);
   } catch (e) {
     if (isStale()) return;
@@ -7096,11 +7113,11 @@ async function analyzeAdditional(additionalOptions = {}) {
   let chunkOrderOffset = 0;
   if (copyEarlierJob) {
     try {
-      const imported = await importContinuationAbstracts(job.id, sourceJobId, unreadExtra);
+      const imported = await importContinuationAbstracts(job.id, sourceJobId, newFiles.length);
       importedContinuation = (imported.imported || 0) > 0;
       if (importedContinuation) {
-        const extra = Math.max(unreadExtra, imported.carriedDocuments || 0);
-        totalAfter += extra - unreadExtra;
+        const extra = Number.isInteger(imported.carriedDocuments) ? imported.carriedDocuments : unreadExtra;
+        totalAfter = Number.isInteger(imported.totalDocuments) ? imported.totalDocuments : totalAfter + extra - unreadExtra;
         unreadExtra = extra;
         earlierUnread = Math.max(earlierUnread, imported.unreadDocuments || 0);
       }
@@ -7149,7 +7166,7 @@ async function analyzeAdditional(additionalOptions = {}) {
       newAbstracts = groupAbstractsBySourceDocument(serverAbstraction.abstracts);
       usedServerAbstraction = true;
       serverUnreadIds = serverAbstraction.unreadDocumentIds;
-      serverAbstractionFailedCount = serverUnreadIds.length || serverAbstraction.failedChunkCount;
+      serverAbstractionFailedCount = serverAbstraction.unreadCount;
     } catch (serverErr) {
       if (isAnalysisCanceled(run)) return;
       if (!serverErr.browserFallback) return showServerRunUnconfirmed(job.id, serverErr);
@@ -7328,7 +7345,7 @@ async function analyzeAdditional(additionalOptions = {}) {
       content: synthesis,
       kind: 'title-opinion',
       sourceJobId: usedServerSynthesis ? job.id : null,
-      exportContext: homeRunExportContext(job.id, totalAfter, completedTotalAfter, serverAbstractionFailedCount, exportResult),
+      exportContext: homeRunExportContext(job.id, totalAfter, completedTotalAfter, serverAbstractionFailedCount, exportResult, Math.max(0, serverAbstractionFailedCount - partlyRead)),
     });
 
     setTimeout(() => {
@@ -7475,9 +7492,9 @@ function homeExportContext() {
   return null;
 }
 
-function homeRunExportContext(jobId, totalDocuments, completedDocuments, failedDocuments, result) {
+function homeRunExportContext(jobId, totalDocuments, completedDocuments, failedDocuments, result, whollyUnread) {
   return {
-    job: { id: jobId, status: result?.status, totalDocuments, completedDocuments, failedDocuments },
+    job: { id: jobId, status: result?.status, totalDocuments, completedDocuments, failedDocuments, whollyUnread },
     result: {
       warnings: Array.isArray(result?.warnings) ? result.warnings.slice() : [],
       failedDocuments: Array.isArray(result?.failedDocuments) ? result.failedDocuments.slice() : [],

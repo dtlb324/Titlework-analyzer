@@ -516,12 +516,12 @@ export function validateImportContinuationInput(input) {
   if (!sourceJobId || !/^job_[a-z0-9_-]+$/i.test(sourceJobId)) {
     return { valid: false, reason: 'sourceJobId must be a valid job id.' };
   }
-  // How many of the source's unread documents the new job's total already includes.
-  const countedUnread = input.countedUnread ?? 0;
-  if (!Number.isInteger(countedUnread) || countedUnread < 0) {
-    return { valid: false, reason: 'countedUnread must be a non-negative integer.' };
+  // How many documents the page is about to add. Older pages do not send it.
+  const newDocuments = input.newDocuments ?? null;
+  if (newDocuments !== null && (!Number.isInteger(newDocuments) || newDocuments < 0 || newDocuments > MAX_TOTAL_DOCUMENTS)) {
+    return { valid: false, reason: `newDocuments must be an integer from 0 to ${MAX_TOTAL_DOCUMENTS}.` };
   }
-  return { valid: true, value: { sourceJobId, countedUnread } };
+  return { valid: true, value: { sourceJobId, newDocuments } };
 }
 
 export function validatePatchChunkInput(input, context = {}) {
