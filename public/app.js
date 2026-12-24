@@ -2852,7 +2852,7 @@ function rdCompletenessNotices(job, result) {
     const text = (typeof w === 'string' ? w : (w && typeof w.message === 'string' ? w.message : '')).trim();
     if (!text || text === 'synthesis_driver:browser') continue;
     // These name documents, so a file name must not be read as the message.
-    if (/^(?:The opinion (?:never cites|may contradict|cites documents)|Parts of these summaries) /.test(text)) {
+    if (/^(?:The opinion (?:never cites|may contradict|cites documents)|Parts of these summaries|These documents were not fully read,) /.test(text)) {
       add('other', text);
       continue;
     }
@@ -4491,9 +4491,15 @@ async function runServerDocumentAbstraction(jobId, fileList, items, run) {
     abstracts,
     failedChunkCount: status.failed || 0,
     unreadDocumentIds,
+    unreadNames: [...new Set((status.failedChunks || []).map(chunk => chunk.originalFilename).filter(Boolean))],
     // A failed chunk that does not say which document it belongs to counts as one of its own.
     unreadCount: unreadDocumentIds.length + Math.max(0, (status.failed || 0) - identified.length),
   };
+}
+
+// The count alone does not say which documents to check.
+function unreadNameWarnings(names) {
+  return globalThis.TitleOpinionChecks.listWarnings('These documents were not fully read, so check them by hand: ', names);
 }
 
 function completedDocumentsForJob(abstractCount, fileCount) {
@@ -6595,6 +6601,7 @@ async function runStagedAnalysis(files, runOptions = {}) {
   updateProgress(0, `Starting analysis of ${files.length} document${files.length === 1 ? '' : 's'}...`, items);
   let usedServerAbstraction = false;
   let serverAbstractionFailedCount = 0;
+  let serverUnreadNames = [];
 
   if (uploadRegistration.durable) {
     try {
@@ -6604,6 +6611,7 @@ async function runStagedAnalysis(files, runOptions = {}) {
       sessionAbstractsByJob.set(job.id, documentAbstracts.slice());
       usedServerAbstraction = true;
       serverAbstractionFailedCount = serverAbstraction.failedChunkCount;
+      serverUnreadNames = serverAbstraction.unreadNames;
     } catch (serverErr) {
       if (isAnalysisCanceled(run)) return;
       if (!serverErr.browserFallback) return showServerRunUnconfirmed(job.id, serverErr);
@@ -6725,7 +6733,7 @@ async function runStagedAnalysis(files, runOptions = {}) {
         status: browserResultStatus,
         finalTitleOpinion: synthesis,
         warnings: serverAbstractionFailedCount
-          ? [`${serverAbstractionFailedCount} abstraction chunk(s) failed and were omitted from browser synthesis.`]
+          ? [`${serverAbstractionFailedCount} abstraction chunk(s) failed and were omitted from browser synthesis.`, ...unreadNameWarnings(serverUnreadNames)]
           : [],
         failedDocuments: [],
         modelUsed: SYNTHESIS_MODEL,
@@ -7219,6 +7227,7 @@ async function analyzeAdditional(additionalOptions = {}) {
   let newAbstracts = [];
   let usedServerAbstraction = false;
   let serverAbstractionFailedCount = 0;
+  let serverUnreadNames = [];
   let unreadAdded = 0;
   let serverUnreadIds = [];
 
@@ -7229,6 +7238,7 @@ async function analyzeAdditional(additionalOptions = {}) {
       usedServerAbstraction = true;
       serverUnreadIds = serverAbstraction.unreadDocumentIds;
       serverAbstractionFailedCount = serverAbstraction.unreadCount;
+      serverUnreadNames = serverAbstraction.unreadNames;
     } catch (serverErr) {
       if (isAnalysisCanceled(run)) return;
       if (!serverErr.browserFallback) return showServerRunUnconfirmed(job.id, serverErr);
@@ -7378,7 +7388,7 @@ async function analyzeAdditional(additionalOptions = {}) {
       exportResult = {
         status: omitted.length ? 'partial_failed' : 'complete',
         finalTitleOpinion: synthesis,
-        warnings: omitted,
+        warnings: [...omitted, ...unreadNameWarnings(serverUnreadNames)],
         failedDocuments: [],
         modelUsed: SYNTHESIS_MODEL,
         synthesisDriver: 'browser',

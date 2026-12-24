@@ -287,6 +287,9 @@ function rowToFollowupMessage(row) {
   };
 }
 
+// What String.trim() removes, so SQL and synthesis agree on which readings are empty.
+const BLANK_CHARACTERS = '\t\n\v\f\r \u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff';
+
 export function getDatabaseUrl(env = process.env) {
   return env.DATABASE_URL || env.POSTGRES_URL || env.POSTGRES_PRISMA_URL || '';
 }
@@ -651,6 +654,38 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
 
     async createDocument(jobId, input) {
       await ensureSchema();
+      if (input.checksumSha256) {
+        // The same bytes as a carried document that was never read: take its place, so it is listed and counted once.
+        // A name and size are not enough, because two different deeds can share both.
+        const adopted = await sql`
+          WITH carried AS (
+            UPDATE job_documents
+            SET original_filename = ${input.originalFilename}, media_type = ${input.mediaType}, size_bytes = ${input.sizeBytes},
+                page_start = ${input.pageStart ?? null}, page_end = ${input.pageEnd ?? null}, split_from = ${input.splitFrom ?? null},
+                fingerprint = ${input.fingerprint ?? null}, upload_status = ${input.uploadStatus}, updated_at = now()
+            WHERE id = (
+              SELECT d.id FROM job_documents d
+              JOIN analysis_jobs j ON j.id = d.job_id
+              WHERE d.job_id = ${jobId}
+                AND j.status IN ('created', 'uploading')
+                AND d.checksum_sha256 = ${input.checksumSha256}
+                AND starts_with(COALESCE(d.fingerprint, ''), 'continuation:')
+                AND NOT EXISTS (SELECT 1 FROM document_chunks c WHERE c.document_id = d.id)
+              ORDER BY d.created_at, d.id
+              LIMIT 1
+              FOR UPDATE OF d
+            )
+            RETURNING *
+          ),
+          counted AS (
+            UPDATE analysis_jobs
+            SET total_documents = GREATEST(total_documents - 1, completed_documents + failed_documents), updated_at = now()
+            WHERE id = ${jobId} AND EXISTS (SELECT 1 FROM carried)
+          )
+          SELECT * FROM carried
+        `;
+        if (adopted[0]) return rowToDocument(adopted[0]);
+      }
       const id = `doc_${randomUUID()}`;
       const rows = await sql`
         WITH job_guard AS (
@@ -1724,13 +1759,13 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
     async listUnreadDocuments(jobId) {
       await ensureSchema();
       return sql`
-        SELECT d.id, d.original_filename AS filename, d.media_type, d.size_bytes, d.page_start, d.page_end, d.split_from
+        SELECT d.id, d.original_filename AS filename, d.media_type, d.size_bytes, d.page_start, d.page_end, d.split_from, d.checksum_sha256
         FROM job_documents d
         WHERE d.job_id = ${jobId}
           AND NOT EXISTS (
             SELECT 1 FROM document_abstracts a
             JOIN document_chunks c ON c.id = a.chunk_id
-            WHERE c.document_id = d.id AND a.abstract_text ~ '[^[:space:]]'
+            WHERE c.document_id = d.id AND btrim(a.abstract_text, ${BLANK_CHARACTERS}) <> ''
           )
           AND NOT EXISTS (
             SELECT 1 FROM document_chunks c WHERE c.document_id = d.id AND c.abstraction_status = 'failed'
@@ -2566,7 +2601,7 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
           page_end: row.page_end ?? null,
           split_from: row.split_from ?? null,
           fingerprint,
-          checksum_sha256: null,
+          checksum_sha256: row.checksum_sha256 ?? null,
           upload_status: 'uploaded',
         });
       }
@@ -2604,7 +2639,7 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
           AND NOT EXISTS (
             SELECT 1 FROM job_documents jd
             WHERE jd.job_id = ${targetJobId}
-              AND jd.fingerprint = d.fingerprint
+              AND (jd.fingerprint = d.fingerprint OR jd.checksum_sha256 = d.checksum_sha256)
           )
         `,
         q`

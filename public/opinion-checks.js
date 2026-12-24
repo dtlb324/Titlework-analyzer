@@ -8,18 +8,26 @@ globalThis.TitleOpinionChecks = (() => {
   const CITATION = new RegExp(String.raw`\b(doc(?:ument)?)(s?)\.?\s*#?\s*${NUMBER}`, 'gi');
   const NEXT = new RegExp(String.raw`^\s*(?:,\s*(?:and|&)?|and|&)\s*#?\s*${NUMBER}${UNIT}`, 'i');
 
+  // "Docs 2 – 3" and "Docs 2 through 9" name no document. "Docs 2, 3 – 1950 deeds" does.
+  const RANGE = /^\s*(?:[–—-]|to|thru|through)\s*(?:docs?\.?\s*)?#?\d{1,3}(?![\d/.,-]\d|\d)/i;
+
   const unstyled = text => String(text || '').replace(/[*_`]/g, '');
 
   function citedDocumentNumbers(text) {
     const cited = new Set();
     const source = unstyled(text);
     for (const match of source.matchAll(CITATION)) {
-      cited.add(Number(match[3]));
-      if (!match[2]) continue;
+      if (!match[2]) {
+        cited.add(Number(match[3]));
+        continue;
+      }
+      let number = match[3];
       let rest = source.slice(match.index + match[0].length, match.index + match[0].length + 40_000);
-      for (let next = rest.match(NEXT); next; next = rest.match(NEXT)) {
-        cited.add(Number(next[1]));
-        rest = rest.slice(next[0].length);
+      while (number) {
+        if (!RANGE.test(rest)) cited.add(Number(number));
+        const next = rest.match(NEXT);
+        number = next?.[1];
+        rest = rest.slice(next?.[0].length);
       }
     }
     return cited;
@@ -196,7 +204,8 @@ globalThis.TitleOpinionChecks = (() => {
   }
 
   // Only kinds that change what the row means are compared. Assignments, amendments and mixed instruments are left alone.
-  function instrumentKind(text) {
+  function instrumentKind(value) {
+    const text = value.replace(/\([^)]*\)|\bwith\b.*$/gi, ' ');
     if (UNREADABLE.test(text) || /assign|amend|ratif|correct|affidavit|memorandum|extension|option/i.test(text)) return null;
     const release = /\b(?:releases?|rel|rogl|rol|surrender|termination|satisfaction)\b/i.test(text);
     const trust = /\b(?:deed of trust|dot|mortgage)\b/i.test(text);
@@ -215,16 +224,19 @@ globalThis.TitleOpinionChecks = (() => {
 
   const FULL_INTEREST = /\bfull fee\b|\bentire fee\b|\b(?:all|whole|entire)\b[^\d|]{0,30}\bminerals?\b[^\d|]{0,20}\btract\b/i;
 
+  // "All of grantor's minerals" is whatever share the grantor held.
+  const OWNED_SHARE = /\bgrantors?\b|\b(?:his|her|their|its)\b|\bown(?:s|ed)\b|\bright,? title\b/i;
+
   const ROYALTY = /royalt|\bn?pri\b|\borri\b|\bri\b/i;
 
   function interestConflict(cell, fields) {
     if (UNREADABLE.test(cell) || UNREADABLE.test(fields.fraction)) return false;
     const source = statedInterest(fields.fraction);
-    const row = statedInterest(cell) || (!/\d/.test(cell) && FULL_INTEREST.test(cell) ? { value: 1, consistent: true } : null);
+    const row = statedInterest(cell) || (!/\d/.test(cell) && FULL_INTEREST.test(cell) && !OWNED_SHARE.test(cell) ? { value: 1, consistent: true } : null);
     if (row && !row.consistent) return true;
     if (/\broyalty deed\b/i.test(fields.type) && /\bminerals?\b|\bmi\b/i.test(cell) && !ROYALTY.test(cell)) return true;
     if (!source || !source.consistent || !row) return false;
-    if (row.value === 0 && instrumentKind(fields.type) !== 'deed') return false;
+    if (row.value === 0 && (instrumentKind(fields.type) !== 'deed' || /\bsurface\b/i.test(`${cell} ${fields.fraction}`))) return false;
     if (Math.abs(row.value - source.value) < 5e-4 * Math.max(source.value, 0.02)) return false;
     // "All, less a reserved 1/4" may be shown as 3/4.
     const reserved = UNREADABLE.test(fields.reservations) ? null : statedInterest(fields.reservations);
@@ -277,7 +289,7 @@ globalThis.TitleOpinionChecks = (() => {
       const at = pattern => cells[header.findIndex(name => pattern.test(name))] || '';
       rows.push({
         text: cells.join(' | '), type: at(/^(?:(?:doc|document|instrument)\.? type|type|instrument)$/),
-        dates: header.flatMap((name, i) => (/\bdated?\b|^(?:executed|recorded|filed)$/.test(name) ? [{ header: name, text: cells[i] || '' }] : [])),
+        dates: header.flatMap((name, i) => (/\bdated?\b|^(?:executed|recorded|filed)$/.test(name) && !/\beffective\b/.test(name) ? [{ header: name, text: cells[i] || '' }] : [])),
         recording: at(/^(?:recording(?!\s+date)|vol|book)/), grantor: at(/^grantor/), grantee: at(/^grantee/), interest: at(/^interest/),
       });
     }
@@ -304,5 +316,5 @@ globalThis.TitleOpinionChecks = (() => {
     ];
   }
 
-  return { citedDocumentNumbers, documentCoverageWarnings, abstractReviewWarnings, opinionConflictWarnings };
+  return { citedDocumentNumbers, listWarnings, documentCoverageWarnings, abstractReviewWarnings, opinionConflictWarnings };
 })();

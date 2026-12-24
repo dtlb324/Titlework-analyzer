@@ -788,13 +788,14 @@ test('a first run that leaves pages unread is not reported complete', async () =
   const server = makeJobServer();
   const app = loadIndex({ fetchImpl: server.fetch });
   app.ctx.registerJobUploads = async () => ({ durable: true, job: { id: 'job_1' } });
-  app.ctx.startServerAbstraction = async () => ({ status: { total: 2, completed: 1, failed: 1, pending: 0, processing: 0, retry_wait: 0, failedChunks: [{ documentId: 'd2' }] } });
+  app.ctx.startServerAbstraction = async () => ({ status: { total: 2, completed: 1, failed: 1, pending: 0, processing: 0, retry_wait: 0, failedChunks: [{ documentId: 'd2', originalFilename: 'b.png' }] } });
   app.ctx.fetchServerAbstracts = async () => [{ sourceFilename: 'a.png', documentId: 'd1', abstract: 'DOC TYPE: Deed' }];
   app.ctx.runServerSynthesis = async () => { throw Object.assign(new Error('unavailable'), { browserFallback: true }); };
   app.ctx.hierarchicalSynthesis = async () => opinionCiting(1);
   app.run("files = [{ name: 'a.png', size: 4, type: 'image/png', data: 'AAAA' }, { name: 'b.png', size: 4, type: 'image/png', data: 'BBBB' }];");
   await app.run('analyze()');
   assert.equal(server.state.resultSaves.at(-1).status, 'partial_failed');
+  assert.ok(server.state.resultSaves.at(-1).warnings.includes('These documents were not fully read, so check them by hand: b.png.'));
   assert.equal(app.run('latestTitleOpinion().exportContext.job.failedDocuments'), 1);
 });
 
@@ -889,6 +890,8 @@ test('citations are read one number at a time, never as a range or a fraction', 
   assert.deepEqual([...citedDocumentNumbers('Vol 3 (Doc 7); Docs 8, 9 and 10; Doc 11, 1/8 interest')], [7, 8, 9, 10, 11]);
   assert.deepEqual([...citedDocumentNumbers('Docs 1-120')], []);
   assert.deepEqual([...citedDocumentNumbers('Docs 1, 2; 3 wells are producing. Docs 4, 5, 6 wells. County filing Doc 7-54321. Docs 8, 9; 10 of them were recorded late.')], [1, 2, 4, 5, 8, 9]);
+  assert.deepEqual([...citedDocumentNumbers('Docs 2 – 3; Docs 4 through 6; Docs 7 to Doc 9; Docs 1, 5 - 8')], [9, 1]);
+  assert.deepEqual([...citedDocumentNumbers('Doc 1 - 1950 deed; Docs 2, 3 – 3/3/1950; Docs 4 and 5 - 1951 leases; Doc 6 to Jones')], [1, 2, 3, 4, 5, 6]);
   assert.deepEqual([...citedDocumentNumbers('Deed (Document 1); Release (Doc **2**); __Doc__ 3; `Doc 4`; Docs **5**, **6**')], [1, 2, 3, 4, 5, 6]);
   assert.deepEqual([...citedDocumentNumbers('Doc 1, 2 acres conveyed; Doc 3 and 4 tracts; Docs 5, 6 acres; Doc 7.5; Doc 8b; Doc 9, 2 wells')], [1, 3, 5, 9]);
   assert.deepEqual([...citedDocumentNumbers('Document 9; Documents 10 and 11; **Doc 12**; Doc #13; Doc. 014')], [9, 10, 11, 12, 13, 14]);
@@ -985,6 +988,10 @@ test('the opinion is compared with the documents it cites', async () => {
     'same kind of instrument': [{ type: 'ROGL' }, { type: 'Partial Release of Oil and Gas Lease' }],
     'assignment of a lease': [{ type: 'Assignment' }, { type: 'Assignment of Oil and Gas Lease' }],
     'release that conveys nothing': [{ type: 'Release', interest: '0%' }, { type: 'Release of Oil and Gas Lease', fraction: '1/8' }],
+    'all of the grantor’s minerals': [{ interest: 'All of grantor’s minerals in the tract' }],
+    'surface only': [{ type: 'WD', interest: '0% mineral interest; surface only' }, { type: 'Warranty Deed', fraction: '100% of surface estate', reservations: 'all minerals' }],
+    'effective date column': [{ date: '3/1/1950' }, {}, text => text.replace('| Date |', '| Effective Date |')],
+    'lease with a surrender clause': [{ type: 'Oil and Gas Lease (with right of surrender)' }, { type: 'Oil and Gas Lease' }],
     'all of what the grantor owned': [{ interest: 'All of his interest' }],
     'typed date column': [{ date: '4/9/1950' }, {}, text => text.replace('| Date |', '| Date Recorded |')],
     'matching row': [], 'product only': [{ interest: '1/16 MI' }], 'percent': [{ interest: '6.25%' }],
@@ -1086,13 +1093,13 @@ test('changing the numbering version never costs a saved opinion or a finished p
 });
 
 test('a document nothing was read from keeps its job and any later job from being complete', async () => {
-  for (const blank of [false, true]) {
+  for (const blank of [null, " \n\t", '\u00a0', '\ufeff']) {
     const { id } = await seedJob(blank ? [...goodDocs(1), { name: 'release.pdf', chunks: [{ text: 'DOC TYPE: Release' }] }] : goodDocs(1));
-    if (blank) await db.query("UPDATE document_abstracts SET abstract_text = E' \n\t' WHERE chunk_id IN (SELECT id FROM document_chunks WHERE job_id = $1 AND original_filename = 'release.pdf')", [id]);
+    if (blank) await db.query("UPDATE document_abstracts SET abstract_text = $2 WHERE chunk_id IN (SELECT id FROM document_chunks WHERE job_id = $1 AND original_filename = 'release.pdf')", [id, blank]);
     else await db.query("INSERT INTO job_documents (id, job_id, original_filename, media_type, size_bytes) VALUES ($1, $2, 'release.pdf', 'application/pdf', 10)", [`doc_${id}_x`, id]);
     await processSynthesisJob(id, { store, modelClient: async () => reply(opinionCiting(1)) });
     const result = await store.getJobResult(id);
-    assert.equal(result.status, 'partial_failed', `blank=${blank}`);
+    assert.equal(result.status, 'partial_failed', `blank=${JSON.stringify(blank)}`);
     assert.deepEqual(result.failedDocuments.map(d => d.filename), ['release.pdf']);
 
     const next = await store.createJob({ title: 'next', subjectTract: 'Section 14', totalDocuments: 0 });
@@ -1101,6 +1108,41 @@ test('a document nothing was read from keeps its job and any later job from bein
     assert.equal((await store.importContinuationAbstracts(next.id, id, { newDocuments: 0 })).totalDocuments, 2);
     assert.deepEqual((await store.listUnreadDocuments(next.id)).map(d => d.filename), ['release.pdf']);
   }
+});
+
+test('uploading the same file again clears a carried document that was never read, and a different file does not', async () => {
+  const [same, other] = ['a'.repeat(64), 'b'.repeat(64)];
+  const upload = checksumSha256 => ({ originalFilename: 'release.pdf', mediaType: 'application/pdf', sizeBytes: 10, chunkOrder: 1, splitFrom: null, fingerprint: `release.pdf:10:${checksumSha256 || 5}`, checksumSha256, uploadStatus: 'pending' });
+  for (const [sourceChecksum, checksum, uploadFirst, cleared] of [[same, same, false, true], [same, same, true, true], [same, other, false, false], [same, null, false, false], [null, null, false, false]]) {
+    const label = JSON.stringify([sourceChecksum?.[0], checksum?.[0], uploadFirst]);
+    const { id } = await seedJob(goodDocs(1));
+    await db.query("INSERT INTO job_documents (id, job_id, original_filename, media_type, size_bytes, checksum_sha256) VALUES ($1, $2, 'release.pdf', 'application/pdf', 10, $3)", [`doc_${id}_x`, id, sourceChecksum]);
+    await processSynthesisJob(id, { store, modelClient: async () => reply(opinionCiting(1)) });
+    const next = await store.createJob({ title: 'next', subjectTract: 'Section 14', totalDocuments: 1 });
+    if (!uploadFirst) await store.importContinuationAbstracts(next.id, id, { newDocuments: 1 });
+    const document = await store.createDocument(next.id, upload(checksum));
+    assert.equal((await store.findDocumentByFingerprint(next.id, upload(checksum).fingerprint)).id, document.id, label);
+    for (let i = 0; i < 2; i++) {
+      const { totalDocuments } = await store.importContinuationAbstracts(next.id, id, { newDocuments: 1 });
+      assert.equal(totalDocuments, cleared ? 2 : 3, label);
+      assert.equal((await store.getJob(next.id)).totalDocuments, cleared ? 2 : 3, label);
+    }
+    const names = (await store.listUnreadDocuments(next.id)).map(d => d.id);
+    assert.equal(names.length, cleared ? 1 : 2, label); // the upload itself has not been read yet
+    assert.ok(names.includes(document.id), label);
+  }
+});
+
+test('registering the re-upload corrects the total by itself', async () => {
+  const checksumSha256 = 'c'.repeat(64);
+  const { id } = await seedJob(goodDocs(1));
+  await db.query("INSERT INTO job_documents (id, job_id, original_filename, media_type, size_bytes, checksum_sha256) VALUES ($1, $2, 'release.pdf', 'application/pdf', 10, $3)", [`doc_${id}_x`, id, checksumSha256]);
+  await processSynthesisJob(id, { store, modelClient: async () => reply(opinionCiting(1)) });
+  const next = await store.createJob({ title: 'next', subjectTract: 'Section 14', totalDocuments: 1 });
+  assert.equal((await store.importContinuationAbstracts(next.id, id, { newDocuments: 1 })).totalDocuments, 3);
+  await store.createDocument(next.id, { originalFilename: 'renamed.pdf', mediaType: 'application/pdf', sizeBytes: 10, fingerprint: 'renamed', checksumSha256, uploadStatus: 'pending' });
+  assert.equal((await store.getJob(next.id)).totalDocuments, 2);
+  assert.deepEqual((await store.listUnreadDocuments(next.id)).map(d => d.filename), ['renamed.pdf']);
 });
 
 test('a refusal is not retried, and an unexplained stop still is', async () => {
