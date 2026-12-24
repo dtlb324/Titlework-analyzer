@@ -336,6 +336,24 @@ test('a high-DPI re-read reports pages it could not reach', async () => {
   assert.deepEqual(saved.failedDocuments.map(d => d.originalFilename), ['deed.pdf']);
 });
 
+test('documents lost with a failed segment are named and not counted as analyzed', async () => {
+  const { id } = await seedJob(goodDocs(4));
+  await processSynthesisJob(id, { store, config: { chunkSize: 2, maxAttempts: 1 }, modelClient: async request => {
+    const text = JSON.stringify(request.messages);
+    if (request.system !== PARTIAL_SYNTHESIS_PROMPT) return reply(opinionCiting(1, 2, 3, 4));
+    if (text.includes('deed-1.pdf') || text.includes('deed-2.pdf')) throw Object.assign(new Error('bad request'), { status: 400 });
+    return reply(SEGMENT);
+  } });
+  const result = await store.getJobResult(id);
+  assert.equal(result.status, 'partial_failed');
+  assert.deepEqual(result.failedDocuments.map(d => d.filename), ['deed-1.pdf', 'deed-2.pdf']);
+  const app = loadIndex({ fetchImpl: offline });
+  app.ctx.JOB = await store.getJob(id);
+  app.ctx.RESULT = result;
+  assert.equal(app.run('rdDocumentsAnalyzedLine(JOB, RESULT)'), 'Documents analyzed: 2 of 4');
+  assert.match(app.run('JSON.stringify(rdCompletenessNotices(JOB, RESULT))'), /Not reflected in this opinion: deed-1\.pdf, deed-2\.pdf\./);
+});
+
 // --- run ---
 for (const { name, fn } of tests) {
   try {

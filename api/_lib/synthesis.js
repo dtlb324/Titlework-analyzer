@@ -1801,7 +1801,7 @@ export async function processSynthesisJob(jobId, options = {}) {
             status: resultStatus,
             finalTitleOpinion: validation.ok ? merged.text : '',
             warnings: warningsAccum,
-            failedDocuments: failedDocs,
+            failedDocuments: [...failedDocs, ...documentsLostWithSegments(failedSegments)],
             modelUsed: merged.model,
             inputTokens: tokensAccum.inputTokens,
             outputTokens: tokensAccum.outputTokens,
@@ -1925,6 +1925,17 @@ async function collectFailedDocuments(store, jobId) {
     errorType: chunk.abstractionErrorType,
     errorMessage: chunk.abstractionErrorMessage,
   }));
+}
+
+const LOST_SEGMENT_ERROR = 'synthesis_segment_failed';
+
+function documentsLostWithSegments(failedSegments) {
+  return failedSegments.flatMap(segment => (segment.documentIds || []).map((id, i) => ({
+    documentId: id,
+    filename: segment.filenames?.[i] || id,
+    errorType: LOST_SEGMENT_ERROR,
+    errorMessage: `Read, but left out of the opinion because part ${segment.segmentIndex + 1} of the synthesis failed.`,
+  })));
 }
 
 function segmentResultWarnings(segment) {

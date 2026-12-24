@@ -2835,6 +2835,8 @@ function rdCompletenessNotices(job, result) {
   if (excluded) {
     add('omitted_documents', `Excluded ${plural(excluded, 'failed document')}. ${excluded === 1 ? 'It' : 'They'} could not be read and ${excluded === 1 ? 'is' : 'are'} not reflected in this opinion.`);
   }
+  const missingNames = [...new Set((result?.failedDocuments || []).map(d => d?.filename || d?.originalFilename || d?.name).filter(Boolean))];
+  if (missingNames.length) add('omitted_names', `Not reflected in this opinion: ${missingNames.join(', ')}.`);
   for (const w of warnings) {
     const text = (typeof w === 'string' ? w : (w && typeof w.message === 'string' ? w.message : '')).trim();
     if (!text || text === 'synthesis_driver:browser') continue;
@@ -2862,11 +2864,12 @@ function rdCompletenessNotices(job, result) {
   return notices;
 }
 
-function rdDocumentsAnalyzedLine(job) {
+function rdDocumentsAnalyzedLine(job, result = null) {
   const total = Number(job?.totalDocuments);
   const done = Number(job?.completedDocuments);
   if (!(total > 0) || job?.completedDocuments == null || !Number.isFinite(done)) return '';
-  return `Documents analyzed: ${done} of ${total}`;
+  const lost = (result?.failedDocuments || []).filter(d => d?.errorType === 'synthesis_segment_failed').length;
+  return `Documents analyzed: ${Math.max(0, done - lost)} of ${total}`;
 }
 
 function rdNoticeBlock(notices, docsLine) {
@@ -2897,7 +2900,7 @@ function renderJobResults(job, result) {
   const failedDocs = Array.isArray(result.failedDocuments) ? result.failedDocuments : [];
   const synthesisDriver = result.synthesisDriver
     || (warnings.some(w => String(w) === 'synthesis_driver:browser') ? 'browser' : 'server');
-  const noticeHtml = rdNoticeBlock(rdCompletenessNotices(job, result), rdDocumentsAnalyzedLine(job));
+  const noticeHtml = rdNoticeBlock(rdCompletenessNotices(job, result), rdDocumentsAnalyzedLine(job, result));
   const opinionText = String(result.finalTitleOpinion);
   rdLatestJob = { jobId: job.id, job, result };
   const renderSig = JSON.stringify([job.id, opinionText, warnings, failedDocs.length, synthesisDriver, job.totalDocuments ?? null, job.completedDocuments ?? null, failedDocumentCount(job.failedDocuments)]);
@@ -7492,7 +7495,7 @@ function downloadPDF(options = {}) {
   const unshown = { count: 0 };
   const notices = (exportCtx ? rdCompletenessNotices(exportCtx.job, exportCtx.result) : [])
     .map(n => ({ ...n, text: pdfSafeText(n.text, unshown) }));
-  const docsLine = exportCtx ? rdDocumentsAnalyzedLine(exportCtx.job) : '';
+  const docsLine = exportCtx ? rdDocumentsAnalyzedLine(exportCtx.job, exportCtx.result) : '';
 
   const closedRawOpinions = Array.from(rootElement.querySelectorAll('details.rd-raw:not([open])'));
   closedRawOpinions.forEach(d => { d.open = true; });
