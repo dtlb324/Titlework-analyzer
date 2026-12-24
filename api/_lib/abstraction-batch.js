@@ -455,6 +455,7 @@ export async function processMultiChunkAbstraction(chunks, options = {}) {
           usage: finalUsage,
           latencyMs: Date.now() - startedAt,
           attemptCount: Math.max(1, Number(item.chunk.abstractionAttempts) || 1),
+          qualityContext: buildEscalationQualityContext(item.chunk, item.delivery),
         });
         batchResults.push(saved);
         held.delete(item.chunk.id);

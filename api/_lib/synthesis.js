@@ -1587,6 +1587,7 @@ export async function processSynthesisJob(jobId, options = {}) {
   const contextNotes = job.contextNotes || options.contextNotes || '';
 
   let result = existingResult || null;
+  const reviewWarnings = abstractReviewWarnings(abstracts);
   let failedDocumentRefs = null;
   async function failedDocumentsForMerge() {
     if (!failedDocumentRefs) failedDocumentRefs = await collectFailedDocuments(store, jobId);
@@ -1599,7 +1600,7 @@ export async function processSynthesisJob(jobId, options = {}) {
   }
   async function appendResultWarnings(warnings) {
     const splitWarnings = await splitDegradationWarningsForMerge();
-    for (const warning of splitWarnings) {
+    for (const warning of [...reviewWarnings, ...splitWarnings]) {
       if (!warnings.includes(warning)) warnings.push(warning);
     }
     return warnings;
@@ -1655,7 +1656,7 @@ export async function processSynthesisJob(jobId, options = {}) {
       const failedDocs = await failedDocumentsForMerge();
       if (failedDocs.length) opinionWarnings.push(`${failedDocs.length} document abstract(s) excluded due to abstraction failure.`);
       await appendResultWarnings(opinionWarnings);
-      const status = !validation.ok ? 'failed' : failedDocs.length ? 'partial_failed' : 'complete';
+      const status = !validation.ok ? 'failed' : failedDocs.length || reviewWarnings.length ? 'partial_failed' : 'complete';
       const resultPayload = {
         planId,
         status,
@@ -1710,7 +1711,7 @@ export async function processSynthesisJob(jobId, options = {}) {
         const failedDocs = await failedDocumentsForMerge();
         if (failedDocs.length) warningsAccum.push(`${failedDocs.length} document abstract(s) excluded due to abstraction failure.`);
         await appendResultWarnings(warningsAccum);
-        const status = !validation.ok ? 'failed' : failedDocs.length ? 'partial_failed' : 'complete';
+        const status = !validation.ok ? 'failed' : failedDocs.length || reviewWarnings.length ? 'partial_failed' : 'complete';
         const resultPayload = {
           planId,
           status,
@@ -1938,6 +1939,13 @@ function withDocumentsLostWithSegments(failedDocs, failedSegments) {
     errorMessage: `Read, but left out of the opinion because part ${segment.segmentIndex + 1} of the synthesis failed.`,
   })));
   return [...failedDocs, ...lost.filter(doc => !alreadyListed.has(doc.documentId))];
+}
+
+function abstractReviewWarnings(abstracts) {
+  return abstracts.flatMap(item => {
+    const reasons = [...String(item.abstract || '').matchAll(/^REVIEW REQUIRED: .*?\(([^)]*)\)/gm)].map(match => match[1]);
+    return reasons.length ? [`Check ${item.filename} against the source: ${[...new Set(reasons)].join(', ')}.`] : [];
+  });
 }
 
 function segmentResultWarnings(segment) {

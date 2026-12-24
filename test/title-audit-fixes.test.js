@@ -798,6 +798,53 @@ test('a first run that leaves pages unread is not reported complete', async () =
   assert.equal(app.run('latestTitleOpinion().exportContext.job.failedDocuments'), 1);
 });
 
+async function deedPdf() {
+  const pdf = await PDFDocument.create();
+  const font = await pdf.embedFont(StandardFonts.Helvetica);
+  const page = pdf.addPage([900, 700]);
+  const text = 'WARRANTY DEED. John Smith, Grantor, to Mary Jones, Grantee, dated March 3, 1950, conveys an undivided 1/16 mineral interest in Section 14, Block 5. Recorded Volume 12, Page 34.';
+  for (let i = 0; i < 8; i++) page.drawText(text, { x: 10, y: 650 - i * 30, size: 8, font });
+  return Buffer.from(await pdf.save());
+}
+const deedAbstract = fraction => `DOC TYPE: Mineral Deed\nDATE EXECUTED: March 3, 1950\nDATE RECORDED: not stated\nRECORDING REF: Volume 12, Page 34\nGRANTOR: John Smith\nGRANTEE: Mary Jones\nLEGAL DESC: Section 14, Block 5\nMINERALS: yes\nFRACTION CONVEYED: ${fraction}\nRESERVATIONS: none stated\nISSUES: none noted\nCONFIDENCE: High.`;
+
+for (const path of ['single', 'batch']) {
+  for (const escalation of ['agrees', 'unavailable', 'corrects']) {
+    test(`a wrong fraction is flagged (${path} read, second model ${escalation})`, async () => {
+      const { processChunkAbstraction } = await import('../api/_lib/abstraction.js');
+      const { processMultiChunkAbstraction } = await import('../api/_lib/abstraction-batch.js');
+      const names = path === 'batch' ? ['a.pdf', 'b.pdf'] : ['a.pdf'];
+      const { id, made } = await seedJob(names.map(name => ({ name, chunks: [{ pending: true }] })));
+      const bytes = await deedPdf();
+      const options = {
+        store, workerId: 'w', globalStart: 0,
+        blobLoader: async () => ({ bytes, mediaType: 'application/pdf' }),
+        modelClient: async request => {
+          if (request.escalation && escalation === 'unavailable') throw Object.assign(new Error('down'), { status: 503 });
+          if (request.escalation) return reply(deedAbstract(escalation === 'corrects' ? '1/16' : '1/6'));
+          return reply(request.responseSchema?.type === 'array'
+            ? JSON.stringify(names.map((_, i) => ({ docIndex: i + 1, abstract: deedAbstract('1/6') })))
+            : deedAbstract('1/6'));
+        },
+      };
+      const chunks = made.map(item => item.chunk);
+      if (path === 'batch') await processMultiChunkAbstraction(await store.listChunks(id), options);
+      else await processChunkAbstraction(chunks[0], options);
+      const [first] = await store.listDocumentAbstracts(id);
+      await processSynthesisJob(id, { store, modelClient: async () => reply(opinionCiting(1, 2)) });
+      const result = await store.getJobResult(id);
+      if (escalation === 'corrects') {
+        assert.ok(!first.abstractText.includes('REVIEW REQUIRED'));
+        assert.equal(result.status, 'complete');
+      } else {
+        assert.match(first.abstractText, /REVIEW REQUIRED: .*fraction_mismatch/);
+        assert.equal(result.status, 'partial_failed');
+        assert.ok(result.warnings.some(w => w.startsWith('Check a.pdf against the source: fraction_mismatch')), JSON.stringify(result.warnings));
+      }
+    });
+  }
+}
+
 // --- run ---
 for (const { name, fn } of tests) {
   try {

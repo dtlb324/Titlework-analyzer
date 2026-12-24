@@ -1107,6 +1107,21 @@ export async function runModelAbstraction({
   };
 }
 
+const SOURCE_CONFLICT_REASON = /^(?:fraction_mismatch|reservation_fraction_mismatch|legal_desc_mismatch|low_text_match|inverted_dates|minerals_without_fraction|identity_field_mismatch:.+)$/;
+
+// The note travels inside the abstract, so reuse and later jobs keep it.
+export function noteUnresolvedConflicts(text, context = null) {
+  if (!context || context.isCsv || context.checkStructure === false) return text;
+  const { reasons } = validateAbstractQuality(text, {
+    documentText: context.documentText ?? null,
+    textCoverage: context.textCoverage ?? 'full',
+  });
+  const conflicts = reasons.filter(reason => SOURCE_CONFLICT_REASON.test(reason));
+  return conflicts.length
+    ? `${text}\nREVIEW REQUIRED: This abstract may not match the source document (${conflicts.join(', ')}). Verify manually.`
+    : text;
+}
+
 export async function persistCompletedAbstract({
   store,
   chunk,
@@ -1118,12 +1133,13 @@ export async function persistCompletedAbstract({
   usage,
   latencyMs,
   attemptCount,
+  qualityContext = null,
 }) {
   const record = {
     jobId: chunk.jobId,
     documentId: chunk.documentId,
     chunkId: chunk.id,
-    abstractText: stripDocumentLabel(abstractText, sequenceIndex + 1),
+    abstractText: noteUnresolvedConflicts(stripDocumentLabel(abstractText, sequenceIndex + 1), qualityContext),
     modelUsed,
     payloadBytes,
     latencyMs,
@@ -1558,6 +1574,7 @@ export async function processChunkAbstraction(chunk, options = {}) {
       usage: modelResult.usage,
       latencyMs: Date.now() - startedAt,
       attemptCount,
+      qualityContext: buildEscalationQualityContext(processingChunk, delivery),
     });
     if (saved.status === 'completed') {
       logChunkStage('saved', processingChunk, { workerId, attemptCount, payloadBytes: finalPayloadBytes, elapsedMs: Date.now() - startedAt }, stageLoggingEnabled);
