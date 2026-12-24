@@ -187,7 +187,8 @@ async function handleJobDetail(req, res, requestId, store, jobId) {
   if (!validation.valid) {
     return res.status(validation.statusCode).json({ error: validation.reason, requestId });
   }
-  const updated = await store.updateJob(jobId, validation.patch);
+  // expectedStatus lets a page refuse to take over a job that changed after the page loaded it.
+  const updated = await store.updateJob(jobId, validation.patch, typeof body.expectedStatus === 'string' ? { expectedStatus: body.expectedStatus } : {});
   return res.status(200).json({ job: publicJob(updated), requestId });
 }
 
