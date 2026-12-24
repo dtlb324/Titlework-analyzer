@@ -889,6 +889,21 @@ test('citations are read one number at a time, never as a range or a fraction', 
   assert.deepEqual([...citedDocumentNumbers('Docs 1-120')], [1]);
 });
 
+test('browser opinions get the same review and coverage checks', () => {
+  const app = loadIndex({ fetchImpl: offline });
+  app.ctx.DOCS = [
+    { filename: 'a.pdf', abstract: 'DOC TYPE: Deed\nREVIEW REQUIRED: This abstract may not match the source document (fraction_mismatch). Verify manually.' },
+    { filename: 'lien.pdf', abstract: 'DOC TYPE: Deed of Trust' },
+  ];
+  app.ctx.TEXT = opinionCiting(1);
+  const checked = JSON.parse(app.run("JSON.stringify(withOpinionChecks({ status: 'complete', finalTitleOpinion: TEXT, warnings: [] }, DOCS))"));
+  assert.equal(checked.status, 'partial_failed');
+  assert.deepEqual(checked.warnings, [
+    'Check a.pdf against the source: fraction_mismatch.',
+    'The opinion never cites these documents, so check them by hand: lien.pdf (Doc 2).',
+  ]);
+});
+
 // --- run ---
 for (const { name, fn } of tests) {
   try {

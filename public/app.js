@@ -5822,6 +5822,43 @@ function buildSynthesisChunks(abstracts, tract, ctx, preamble, systemPrompt) {
   return chunks;
 }
 
+function citedDocumentNumbers(text) {
+  const cited = new Set();
+  for (const match of String(text || '').matchAll(/\bDocs?\.?\s*#?\s*(\d+(?![\d/])(?:\s*(?:,|&|and)\s*(?:and\s*)?(?:Docs?\.?\s*#?\s*)?\d+(?![\d/]))*)/gi)) {
+    for (const number of match[1].match(/\d+/g)) cited.add(Number(number));
+  }
+  return cited;
+}
+
+function documentCoverageWarnings(abstracts, opinion) {
+  const cited = citedDocumentNumbers(opinion);
+  const missing = abstracts.map((item, index) => ({ number: item.docNumber || index + 1, filename: item.filename }))
+    .filter(item => !cited.has(item.number));
+  if (!missing.length) return [];
+  if (missing.length === abstracts.length) {
+    return ['The opinion does not cite its source documents by number, so check that every document was considered.'];
+  }
+  return [`The opinion never cites these documents, so check them by hand: ${missing.map(item => `${item.filename} (Doc ${item.number})`).join(', ')}.`];
+}
+
+function abstractReviewWarnings(abstracts) {
+  return abstracts.flatMap(item => {
+    const reasons = [...String(item.abstract || '').matchAll(/^REVIEW REQUIRED: .*?\(([^)]*)\)/gm)].map(match => match[1]);
+    return reasons.length ? [`Check ${item.filename} against the source: ${[...new Set(reasons)].join(', ')}.`] : [];
+  });
+}
+
+// An opinion must cite every document and must not rest on a reading that conflicts with its source.
+function withOpinionChecks(result, abstracts) {
+  const documents = groupAbstractsBySourceDocument(abstracts);
+  const problems = [...abstractReviewWarnings(documents), ...documentCoverageWarnings(documents, result.finalTitleOpinion)];
+  return {
+    ...result,
+    status: problems.length ? 'partial_failed' : result.status,
+    warnings: [...result.warnings, ...problems],
+  };
+}
+
 async function hierarchicalSynthesis(abstracts, tract, ctx, onProgress, run = null) {
   if (run && isAnalysisCanceled(run)) return '';
   abstracts = groupAbstractsBySourceDocument(abstracts).map((item, index) => ({ ...item, docNumber: index + 1 }));
@@ -6104,7 +6141,7 @@ async function rereadFlaggedPdfsAsHighDpi() {
     const isPartial = missingDocsCount > 0;
     const totalDocs = sourceList.length || documentAbstracts.length;
     const completedDocs = completedDocumentsForJob(documentAbstracts.length, totalDocs);
-    const exportResult = {
+    const exportResult = withOpinionChecks({
       status: isPartial ? 'partial_failed' : 'complete',
       finalTitleOpinion: synthesis,
       warnings: isPartial
@@ -6113,7 +6150,7 @@ async function rereadFlaggedPdfsAsHighDpi() {
       failedDocuments: isPartial ? priorFailedDocs : [],
       modelUsed: SYNTHESIS_MODEL,
       synthesisDriver: 'browser',
-    };
+    }, documentAbstracts);
     let savedResultOk = false;
     if (jobId) {
       const jobTotalDocs = Number(currentJobData?.totalDocuments) || totalDocs;
@@ -6245,7 +6282,7 @@ async function rereadJobPdfsAsHighDpi(job) {
       totalDocs,
     );
     try {
-      await saveBrowserJobResult(job.id, {
+      await saveBrowserJobResult(job.id, withOpinionChecks({
         status: remainingFailed || statusUnknown ? 'partial_failed' : 'complete',
         finalTitleOpinion: synthesis,
         warnings: [
@@ -6259,7 +6296,7 @@ async function rereadJobPdfsAsHighDpi(job) {
         })),
         modelUsed: SYNTHESIS_MODEL,
         synthesisDriver: 'browser',
-      });
+      }, mergedAbstracts));
     } catch (err) {
       await restoreJobAfterFailedSave(job.id, reopened);
       throw err;
@@ -6708,6 +6745,7 @@ async function runStagedAnalysis(files, runOptions = {}) {
         modelUsed: SYNTHESIS_MODEL,
         synthesisDriver: 'browser',
       };
+      exportResult = withOpinionChecks(exportResult, documentAbstracts);
       if (!await saveBrowserResultOrWarn(job.id, exportResult)) exportResult = { ...exportResult, status: null };
     }
     if (isAnalysisCanceled(run)) return;
@@ -7335,6 +7373,7 @@ async function analyzeAdditional(additionalOptions = {}) {
         modelUsed: SYNTHESIS_MODEL,
         synthesisDriver: 'browser',
       };
+      exportResult = withOpinionChecks(exportResult, allAbstracts);
       if (!await saveBrowserResultOrWarn(job.id, exportResult)) exportResult = { ...exportResult, status: null };
     }
     if (isAnalysisCanceled(run)) return;
