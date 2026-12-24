@@ -106,6 +106,10 @@ function isSafeObjectKey(objectKey) {
   return objectKey.split('/').every(segment => segment && segment !== '.' && segment !== '..');
 }
 
+function isCarriedChunk(chunk) {
+  return String(chunk?.fingerprint || '').startsWith('continuation:');
+}
+
 export function resolveReadableObject(chunk, config = getStorageConfig()) {
   const objectUrl = chunk?.objectUrl || chunk?.blobUrl;
   if (typeof objectUrl !== 'string' || !isAllowedStorageUrl(objectUrl)) {
@@ -115,7 +119,11 @@ export function resolveReadableObject(chunk, config = getStorageConfig()) {
   }
   const ref = parseStorageUrl(objectUrl, config.bucket);
   const objectKey = chunk?.objectKey || chunk?.blobKey || ref.objectKey;
-  if (!isSafeObjectKey(objectKey) || !chunk?.jobId || !objectKey.startsWith(`jobs/${chunk.jobId}/`)) {
+  // A failure carried over from an earlier job keeps its file in that job's folder. Only the server writes that key.
+  const inJobFolder = isCarriedChunk(chunk)
+    ? /^jobs\/[^/]+\/chunks\//.test(objectKey)
+    : objectKey.startsWith(`jobs/${chunk?.jobId}/`);
+  if (!isSafeObjectKey(objectKey) || !chunk?.jobId || !inJobFolder) {
     const error = new Error('Chunk storage key must stay inside the job prefix.');
     error.statusCode = 400;
     throw error;
@@ -159,7 +167,7 @@ export function validateChunkFinalizationStorage(chunk) {
   if (!chunk || chunk.uploadStatus !== 'uploaded') return { kind: 'not_uploaded', valid: true };
   if (chunk.splitParentChunkId) return { kind: 'split_child', valid: true };
   if (chunk.abstractionStatus === 'completed') return { kind: 'completed_abstract', valid: true };
-  if (chunk.abstractionStatus === 'failed' && String(chunk.fingerprint || '').startsWith('continuation:')) {
+  if (chunk.abstractionStatus === 'failed' && isCarriedChunk(chunk)) {
     return { kind: 'carried_failure', valid: true };
   }
   const objectRef = { jobId: chunk.jobId, chunkId: chunk.id, objectKey: chunk.blobKey, objectUrl: chunk.blobUrl };

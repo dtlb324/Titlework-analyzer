@@ -3,6 +3,7 @@ import { PDFDocument, StandardFonts } from 'pdf-lib';
 import { createPgliteSql } from './helpers/pglite-sql.js';
 import { disposeAll, jsonResponse, loadIndex, makeJobServer } from './helpers/browser-index-harness.js';
 import { createPostgresJobStore } from '../api/_lib/jobs.js';
+import { parseStorageUrl, resolveReadableObject } from '../api/_lib/storage.js';
 import { processSynthesisJob, PARTIAL_SYNTHESIS_PROMPT } from '../api/_lib/synthesis.js';
 import { validateCreateJobInput, validatePatchJobInput } from '../api/_lib/validators.js';
 
@@ -418,6 +419,21 @@ test('retrying a carried failure waits until the new uploads are finalized', asy
   assert.equal((await store.getJob(target.id)).status, 'uploading');
   assert.equal((await store.finalizeUploads(target.id)).ready, true);
   assert.equal(await store.retryFailedChunks(target.id), 1);
+});
+
+test('a carried failure can be read again from where the earlier job stored it', async () => {
+  const source = await seedJob([goodDocs(1)[0], { name: 'release.pdf', chunks: [{ fail: true }] }]);
+  await processSynthesisJob(source.id, { store, modelClient: async () => reply(opinionCiting(1)) });
+  const target = await store.createJob({ subjectTract: 'T', contextNotes: '', totalDocuments: 1 });
+  await store.importContinuationAbstracts(target.id, source.id);
+  const [carried] = await store.listFailedChunks(target.id);
+  const [original] = await store.listFailedChunks(source.id);
+  const chunk = (await store.listChunks(target.id)).find(c => c.id === carried.id);
+  const config = { bucket: parseStorageUrl(chunk.blobUrl).bucket };
+  assert.equal(resolveReadableObject(chunk, config).objectKey, (await store.listChunks(source.id)).find(c => c.id === original.id).blobKey);
+  assert.throws(() => resolveReadableObject({ ...chunk, fingerprint: 'abc' }, config), /inside the job prefix/);
+  const outside = 'ops/rate-limits/x.json';
+  assert.throws(() => resolveReadableObject({ ...chunk, blobKey: outside, blobUrl: `gs://${config.bucket}/${outside}` }, config), 'only files in a job folder can be read');
 });
 
 // --- run ---
