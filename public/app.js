@@ -5305,7 +5305,7 @@ async function callBackend(messages, system, options = {}, retryCount = 0) {
     throw makeBackendError('API error: ' + (errMsg || 'HTTP ' + response.status));
   }
 
-  if (data.stop_reason === 'max_tokens') {
+  if (data.stop_reason === 'max_tokens' || data.stop_reason === 'model_context_window_exceeded') {
     throw makeBackendError(`Output truncated: ${options.label || 'The model request'} hit its output limit before finishing, so the partial answer was not used.`, 'output_truncated');
   }
   return data.content?.map(b => b.text || '').join('') || '';

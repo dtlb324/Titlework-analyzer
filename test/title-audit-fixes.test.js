@@ -904,6 +904,28 @@ test('browser opinions get the same review and coverage checks', () => {
   ]);
 });
 
+test('a refused or cut-off reply is an error, not an answer', async () => {
+  const { invokeModel } = await import('../api/_lib/model-client.js');
+  const realFetch = globalThis.fetch;
+  const saved = { gemini: process.env.GEMINI_API_KEY, provider: process.env.MODEL_PROVIDER };
+  process.env.GEMINI_API_KEY = 'fixture-not-a-real-key';
+  delete process.env.MODEL_PROVIDER;
+  try {
+    for (const [finishReason, ok] of [['STOP', true], ['MAX_TOKENS', true], ['RECITATION', false], ['SAFETY', false]]) {
+      globalThis.fetch = async () => Response.json({ candidates: [{ finishReason, content: { parts: [{ text: 'partial' }] } }] });
+      const call = invokeModel({ model: 'gemini-helium', maxTokens: 10, messages: [{ role: 'user', content: 'a' }] });
+      if (ok) assert.equal((await call).text, 'partial');
+      else await assert.rejects(call, new RegExp(`stopped before finishing \\(${finishReason}\\)`));
+    }
+  } finally {
+    globalThis.fetch = realFetch;
+    if (saved.gemini === undefined) delete process.env.GEMINI_API_KEY; else process.env.GEMINI_API_KEY = saved.gemini;
+    if (saved.provider !== undefined) process.env.MODEL_PROVIDER = saved.provider;
+  }
+  const app = loadIndex({ fetchImpl: async () => jsonResponse(200, { content: [{ type: 'text', text: 'half' }], stop_reason: 'model_context_window_exceeded' }) });
+  await assert.rejects(app.run("callBackend([{ role: 'user', content: 'x' }], 'system', {})"), /Output truncated/);
+});
+
 // --- run ---
 for (const { name, fn } of tests) {
   try {
