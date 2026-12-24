@@ -4362,8 +4362,10 @@ async function saveBrowserJobResult(jobId, result) {
     method: 'POST',
     body: JSON.stringify(result),
   }))?.result;
-  if (!saved?.status || saved.status === result.status) return result;
-  return { ...result, status: saved.status, warnings: saved.warnings || result.warnings };
+  if (!saved?.status) return result;
+  const failedDocuments = failedDocumentList(saved.failedDocuments);
+  if (saved.status === result.status && failedDocuments.length <= failedDocumentList(result.failedDocuments).length) return result;
+  return { ...result, status: saved.status, warnings: saved.warnings || result.warnings, failedDocuments };
 }
 
 async function saveBrowserResultOrWarn(jobId, result) {
@@ -6145,11 +6147,13 @@ async function rereadFlaggedPdfsAsHighDpi() {
     let savedResultOk = false;
     if (jobId) {
       const jobTotalDocs = Number(currentJobData?.totalDocuments) || totalDocs;
-      const reopened = await reopenJobForBrowserResult(jobId, currentJobData?.status, completedDocs, missingDocsCount, jobTotalDocs);
-      const saved = await saveBrowserResultOrWarn(jobId, exportResult);
+      const reopened = await reopenJobForBrowserResult(jobId, currentJobData?.status);
+      if (reopened === false) showError('This opinion was not saved because the job changed during the re-read. Export it as a PDF before leaving this page.');
+      const saved = reopened === false ? null : await saveBrowserResultOrWarn(jobId, exportResult);
       savedResultOk = Boolean(saved);
       if (saved) exportResult = saved;
-      if (savedResultOk) await applyReopenedCounts(jobId, reopened);
+      const unreadCount = Math.max(missingDocsCount, exportResult.failedDocuments.length);
+      if (savedResultOk) await applyReopenedCounts(jobId, reopened, Math.min(completedDocs, jobTotalDocs - unreadCount), unreadCount, jobTotalDocs);
       else await restoreJobAfterFailedSave(jobId, reopened);
     }
     const synthesisInput = buildAbstractInput(
@@ -6182,21 +6186,21 @@ async function rereadFlaggedPdfsAsHighDpi() {
   }
 }
 
-async function reopenJobForBrowserResult(jobId, status, completedDocs, failedCount, totalDocs) {
+async function reopenJobForBrowserResult(jobId, status) {
   if (status !== 'failed' && status !== 'partial_failed') return null;
-  const completed = Math.min(completedDocs, Math.max(0, Number(totalDocs) || 0));
   const patched = await safePatchAnalysisJob(jobId, {
     status: 'synthesizing',
+    expectedStatus: status,
     currentPhase: 'Re-synthesizing after high-DPI page read',
   });
-  return patched?.status === 'synthesizing'
-    ? { previousStatus: status, counts: { completedDocuments: completed, failedDocuments: failedDocumentsForJob(failedCount, completed, totalDocs) } }
-    : null;
+  // Another tab may have pressed Retry. Saving over that run would leave its pages unread with nothing to read them.
+  return patched?.status === 'synthesizing' ? { previousStatus: status } : false;
 }
 
-async function applyReopenedCounts(jobId, reopened) {
+async function applyReopenedCounts(jobId, reopened, completedDocs, failedCount, totalDocs) {
   if (!reopened) return;
-  await safePatchAnalysisJob(jobId, reopened.counts);
+  const completedDocuments = Math.min(completedDocs, Math.max(0, Number(totalDocs) || 0));
+  await safePatchAnalysisJob(jobId, { completedDocuments, failedDocuments: failedDocumentsForJob(failedCount, completedDocuments, totalDocs) });
 }
 
 async function restoreJobAfterFailedSave(jobId, reopened) {
@@ -6206,6 +6210,8 @@ async function restoreJobAfterFailedSave(jobId, reopened) {
     currentPhase: 'High-DPI re-read result was not saved',
   });
 }
+
+const JOB_CHANGED_MESSAGE = 'The job changed during the re-read, so nothing was saved. Reload it and try again.';
 
 async function rereadJobPdfsAsHighDpi(job) {
   if (!job?.id || job.status === 'complete' || highDpiRereadInFlight || actionInFlight || activeAnalysisRun || buildStarting) return;
@@ -6226,14 +6232,16 @@ async function rereadJobPdfsAsHighDpi(job) {
       ? cached
       : await fetchServerAbstracts(job.id).catch(() => { usesTabReadings = true; return cached; });
     const mergedAbstracts = groupAbstractsBySourceDocument(rawAbstracts);
-    const failedChunks = await fetchServerAbstractionStatus(job.id)
-      .then(data => data?.status?.failedChunks || [])
-      .catch(() => null);
+    const serverStatus = await fetchServerAbstractionStatus(job.id).then(data => data || {}, err => {
+      throw Object.assign(new Error('Could not check which pages are unread. Try again in a moment.'), { status: err?.status });
+    });
+    if (serverStatus.job?.status && serverStatus.job.status !== job.status) throw new Error(JOB_CHANGED_MESSAGE);
+    const failedChunks = serverStatus.status?.failedChunks || [];
     // What this tab read counts only while its readings are the ones in use.
     const readHere = new Set(usesTabReadings ? sessionReadDocumentsByJob.get(job.id) : []);
     // A browser-written opinion can leave out documents the server has no record of.
     const unreadInResult = writtenInBrowser ? failedDocumentList(rdLatestJob.result.failedDocuments) : [];
-    const unread = new Map(unreadDocumentsFrom([...(failedChunks || []), ...unreadInResult])
+    const unread = new Map(unreadDocumentsFrom([...failedChunks, ...unreadInResult])
       .filter(doc => !readHere.has(doc.documentId)).map(doc => [unreadKey(doc), doc]));
     // Read in this tab, but the opinion that used the reading could not be saved.
     const unsavedReadings = unreadInResult.filter(doc => doc.documentId && readHere.has(doc.documentId)).length;
@@ -6276,25 +6284,21 @@ async function rereadJobPdfsAsHighDpi(job) {
     const ctx = job.contextNotes || '';
     const synthesis = await hierarchicalSynthesis(mergedAbstracts, tract, ctx, () => {});
     const totalDocs = job.totalDocuments || sourceFiles.length || mergedAbstracts.length;
+    const countUnread = documents => {
+      const partlyRead = documents.filter(doc => doc.partlyRead).length;
+      const failed = Math.max(0, totalDocs - mergedAbstracts.length, documents.length + unnamedUnread);
+      return { partlyRead, failed, neverRead: failed - partlyRead, completed: completedDocumentsForJob(mergedAbstracts.length - partlyRead, totalDocs) };
+    };
     const failedDocuments = markPartlyRead([...unread.values()], mergedAbstracts);
-    const partlyRead = failedDocuments.filter(doc => doc.partlyRead).length;
-    const remainingFailed = Math.max(0, totalDocs - mergedAbstracts.length, unread.size + unnamedUnread);
-    const neverRead = remainingFailed - partlyRead;
-    const statusUnknown = failedChunks === null;
-    const reopened = await reopenJobForBrowserResult(
-      job.id,
-      job.status,
-      completedDocumentsForJob(mergedAbstracts.length - partlyRead, totalDocs),
-      remainingFailed,
-      totalDocs,
-    );
+    const { partlyRead, neverRead, failed } = countUnread(failedDocuments);
+    const reopened = await reopenJobForBrowserResult(job.id, job.status);
+    if (reopened === false) throw new Error(JOB_CHANGED_MESSAGE);
     let result = {
-      status: remainingFailed || statusUnknown ? 'partial_failed' : 'complete',
+      status: failed ? 'partial_failed' : 'complete',
       finalTitleOpinion: synthesis,
       warnings: [
         ...(neverRead ? [`${neverRead} document(s) failed and were omitted from browser synthesis.`] : []),
         ...(partlyRead ? [`${partlyRead} document(s) could not be fully read; the unread pages were omitted from browser synthesis.`] : []),
-        ...(statusUnknown ? ['Could not check whether every page was read.'] : []),
       ],
       failedDocuments,
       readDocumentIds: [...readHere],
@@ -6307,7 +6311,8 @@ async function rereadJobPdfsAsHighDpi(job) {
       await restoreJobAfterFailedSave(job.id, reopened);
       throw err;
     }
-    await applyReopenedCounts(job.id, reopened);
+    const saved = countUnread(result.failedDocuments);
+    await applyReopenedCounts(job.id, reopened, saved.completed, saved.failed, totalDocs);
     if (onHomePage) {
       // Otherwise the home page keeps the older opinion, and questions or added documents build on it.
       const question = conversationHistory[homeOpinionIndex - 1];
@@ -6319,7 +6324,7 @@ async function rereadJobPdfsAsHighDpi(job) {
         content: synthesis,
         kind: 'title-opinion',
         sourceJobId: job.id,
-        exportContext: homeRunExportContext(job.id, totalDocs, completedDocumentsForJob(mergedAbstracts.length - partlyRead, totalDocs), remainingFailed, result, neverRead),
+        exportContext: homeRunExportContext(job.id, totalDocs, saved.completed, saved.failed, result, saved.neverRead),
       };
       renderResults();
     }
@@ -7606,8 +7611,18 @@ function homeExportContext() {
 }
 
 function homeRunExportContext(jobId, totalDocuments, completedDocuments, failedDocuments, result, whollyUnread) {
+  // The server may have added unread documents to the list when it saved the opinion.
+  const listed = failedDocumentList(result?.failedDocuments).filter(doc => doc?.errorType !== 'synthesis_segment_failed');
+  const unread = Math.max(failedDocumentCount(failedDocuments), listed.length);
   return {
-    job: { id: jobId, status: result?.status, totalDocuments, completedDocuments, failedDocuments, whollyUnread },
+    job: {
+      id: jobId,
+      status: result?.status,
+      totalDocuments,
+      completedDocuments: Math.min(completedDocuments, Math.max(0, totalDocuments - unread)),
+      failedDocuments: unread,
+      whollyUnread: Number.isInteger(whollyUnread) ? Math.max(whollyUnread, listed.filter(doc => !doc.partlyRead).length) : whollyUnread,
+    },
     result: {
       warnings: Array.isArray(result?.warnings) ? result.warnings.slice() : [],
       failedDocuments: Array.isArray(result?.failedDocuments) ? result.failedDocuments.slice() : [],
