@@ -325,7 +325,7 @@ export async function invokeGeminiGenerateContent(request, options = {}) {
       text,
       model: data.modelVersion || model,
       usage: normalizeGeminiUsage(data.usageMetadata),
-      stopReason: data?.candidates?.[0]?.finishReason || null,
+      stopReason: data?.candidates?.[0]?.finishReason || data?.promptFeedback?.blockReason || null,
       thoughtSummaries: thoughtSummaries.length ? thoughtSummaries : undefined,
       thinkingConfig: thinkingConfig || (isGeminiHeliumModel(model) ? body.generationConfig.thinkingConfig : undefined),
       raw: data,

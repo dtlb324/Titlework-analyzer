@@ -1724,13 +1724,13 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
     async listUnreadDocuments(jobId) {
       await ensureSchema();
       return sql`
-        SELECT d.id, d.original_filename AS filename
+        SELECT d.id, d.original_filename AS filename, d.media_type, d.size_bytes, d.page_start, d.page_end, d.split_from
         FROM job_documents d
         WHERE d.job_id = ${jobId}
           AND NOT EXISTS (
             SELECT 1 FROM document_abstracts a
             JOIN document_chunks c ON c.id = a.chunk_id
-            WHERE c.document_id = d.id AND btrim(a.abstract_text) <> ''
+            WHERE c.document_id = d.id AND a.abstract_text ~ '[^[:space:]]'
           )
           AND NOT EXISTS (
             SELECT 1 FROM document_chunks c WHERE c.document_id = d.id AND c.abstraction_status = 'failed'
@@ -2448,7 +2448,8 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
         ORDER BY dc.chunk_order ASC
       `;
       const completed = sourceRows.filter(row => String(row.abstractText || '').trim().length > 0);
-      if (!completed.length && !failedRows.length) {
+      const unreadRows = await this.listUnreadDocuments(sourceJobId);
+      if (!completed.length && !failedRows.length && !unreadRows.length) {
         return { imported: 0, carriedDocuments: 0, unreadDocuments: 0, sourceJobId, targetJobId };
       }
       const seenDocKeys = new Set();
@@ -2551,9 +2552,27 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
           error_message: row.abstraction_error_message || 'This document was not read in the earlier run.',
         });
       }
+      // Nothing was read from these and no part of them failed, so the document alone is carried and stays listed as unread.
+      for (const row of unreadRows) {
+        const fingerprint = `continuation:${sourceJobId}:${row.id}`;
+        if (seenDocKeys.has(fingerprint)) continue;
+        seenDocKeys.add(fingerprint);
+        docsToInsert.push({
+          id: `doc_${randomUUID()}`,
+          original_filename: row.filename,
+          media_type: row.media_type,
+          size_bytes: row.size_bytes ?? 0,
+          page_start: row.page_start ?? null,
+          page_end: row.page_end ?? null,
+          split_from: row.split_from ?? null,
+          fingerprint,
+          checksum_sha256: null,
+          upload_status: 'uploaded',
+        });
+      }
       const carriedDocumentIds = docsToInsert.filter(doc => !readDocumentKeys.has(doc.fingerprint)).map(doc => doc.id);
       const carriedDocuments = carriedDocumentIds.length;
-      const unreadDocuments = new Set(failedRows.map(row => row.document_id || row.id)).size;
+      const unreadDocuments = new Set([...failedRows.map(row => row.document_id || row.id), ...unreadRows.map(row => row.id)]).size;
 
       const sourceDocumentKeys = [...seenDocKeys];
 

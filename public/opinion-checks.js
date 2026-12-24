@@ -2,15 +2,17 @@
 // so it has no imports or exports.
 globalThis.TitleOpinionChecks = (() => {
   // "Doc 7", "Document 7", "Docs 8, 9 and 10". A bare number joins the list only after a plural, so "Doc 1, 2 acres"
-  // cites one document.
-  const NUMBER = String.raw`0*(\d{1,4})(?![\d/%]|[.,]\d|[a-z])`;
-  const UNIT = String.raw`(?!\s*(?:net|gross|mineral|royalty|surface|acres?|ac\b|tracts?|lots?|sections?|years?|feet|ft\b|percent|%|x\b|×))`;
+  // cites one document. "Doc 2-54321" is a county filing number, and a range is not a citation.
+  const NUMBER = String.raw`0*(\d{1,4})(?![\d/%]|[.,–-]\d|[a-z])`;
+  const UNIT = String.raw`(?!\s*(?:net|gross|mineral|royalty|surface|acres?|ac\b|tracts?|lots?|sections?|years?|feet|ft\b|percent|%|x\b|×|(?:producing\s+)?wells?\b|leases?\b|parcels?|blocks?\b|heirs?\b|children|persons?\b|part(?:y|ies)\b|shares?\b|units?\b|miles?\b|varas?\b|rods?\b|months?\b|days?\b|deeds?\b|instruments?\b))`;
   const CITATION = new RegExp(String.raw`\b(doc(?:ument)?)(s?)\.?\s*#?\s*${NUMBER}`, 'gi');
-  const NEXT = new RegExp(String.raw`^\s*(?:,\s*(?:and|&)?|and|&|;)\s*#?\s*${NUMBER}${UNIT}`, 'i');
+  const NEXT = new RegExp(String.raw`^\s*(?:,\s*(?:and|&)?|and|&)\s*#?\s*${NUMBER}${UNIT}`, 'i');
+
+  const unstyled = text => String(text || '').replace(/[*_`]/g, '');
 
   function citedDocumentNumbers(text) {
     const cited = new Set();
-    const source = String(text || '');
+    const source = unstyled(text);
     for (const match of source.matchAll(CITATION)) {
       cited.add(Number(match[3]));
       if (!match[2]) continue;
@@ -83,9 +85,12 @@ globalThis.TitleOpinionChecks = (() => {
     return days;
   }
 
-  function dateConflict(cell, fields) {
-    const row = calendarDays(cell);
-    const sources = [fields.executed, fields.recorded];
+  // A column headed "Date Recorded" or "Date Executed" is held to that date; a plain "Date" may show either.
+  function dateConflict({ text, header }, fields) {
+    const row = calendarDays(text);
+    const recorded = /\b(?:rec|recorded|recording|filed|filing)\b/.test(header);
+    const executed = /\b(?:exec|executed|execution|signed)\b/.test(header);
+    const sources = recorded === executed ? [fields.executed, fields.recorded] : [recorded ? fields.recorded : fields.executed];
     if (!row.size || sources.some(text => /illegible|unclear|\?/i.test(text))) return false;
     const known = new Set(sources.flatMap(text => [...calendarDays(text)]));
     return known.size > 0 && [...row].some(day => !known.has(day));
@@ -105,7 +110,7 @@ globalThis.TitleOpinionChecks = (() => {
   }
 
   function referenceConflict(cell, fields) {
-    if (UNREADABLE.test(fields.reference)) return false;
+    if (UNREADABLE.test(fields.reference) || /\d\s?\?|\?\s?\d/.test(`${cell} ${fields.reference}`)) return false;
     for (const read of [volumePages, instrumentNumbers]) {
       const row = read(cell);
       const source = read(fields.reference);
@@ -127,7 +132,7 @@ globalThis.TitleOpinionChecks = (() => {
     if (a === b) return true;
     const [short, long] = a.length <= b.length ? [a, b] : [b, a];
     if (short[0] === long[0]) {
-      if (short.length === 1) return true;
+      if (short.length === 1 || (short.length >= 5 && long.startsWith(short))) return true;
       // Wm for William, Chas for Charles, Natl for National.
       if (short.length < 5 || long.length - short.length > 2) {
         let at = 0;
@@ -172,7 +177,7 @@ globalThis.TitleOpinionChecks = (() => {
       value: m[3] ? Number(m[3]) / 100
         : m[4] ? WORD_NUMBERS[m[4].toLowerCase()] / WORD_PARTS[m[5].toLowerCase().replace('-', '')]
           : Number(m[1].replace(/,/g, '')) / Number(m[2].replace(/,/g, '')),
-    })).filter(item => Number.isFinite(item.value) && item.value > 0);
+    })).filter(item => Number.isFinite(item.value));
     if (!found.length || found.length > 8) return null;
     const totals = [];
     let total = found[0].value;
@@ -190,15 +195,36 @@ globalThis.TitleOpinionChecks = (() => {
     return { value: totals.at(-1), consistent: totals.every(value => Math.abs(value - totals[0]) < 5e-4) };
   }
 
+  // Only kinds that change what the row means are compared. Assignments, amendments and mixed instruments are left alone.
+  function instrumentKind(text) {
+    if (UNREADABLE.test(text) || /assign|amend|ratif|correct|affidavit|memorandum|extension|option/i.test(text)) return null;
+    const release = /\b(?:releases?|rel|rogl|rol|surrender|termination|satisfaction)\b/i.test(text);
+    const trust = /\b(?:deed of trust|dot|mortgage)\b/i.test(text);
+    const deed = !trust && /\b(?:deed|quitclaim|md|rd|wd|swd|gwd|qcd)\b/i.test(text);
+    if (release) return deed ? null : 'release';
+    if (trust) return 'deed of trust';
+    const lease = /\b(?:leases?|ogl|ogml)\b/i.test(text);
+    if (lease) return deed ? null : 'lease';
+    return deed ? 'deed' : null;
+  }
+
+  function typeConflict(cell, source) {
+    const [row, known] = [instrumentKind(cell), instrumentKind(source)];
+    return Boolean(row && known && row !== known);
+  }
+
+  const FULL_INTEREST = /\bfull fee\b|\bentire fee\b|\b(?:all|whole|entire)\b[^\d|]{0,30}\bminerals?\b[^\d|]{0,20}\btract\b/i;
+
   const ROYALTY = /royalt|\bn?pri\b|\borri\b|\bri\b/i;
 
   function interestConflict(cell, fields) {
     if (UNREADABLE.test(cell) || UNREADABLE.test(fields.fraction)) return false;
     const source = statedInterest(fields.fraction);
-    const row = statedInterest(cell);
+    const row = statedInterest(cell) || (!/\d/.test(cell) && FULL_INTEREST.test(cell) ? { value: 1, consistent: true } : null);
     if (row && !row.consistent) return true;
     if (/\broyalty deed\b/i.test(fields.type) && /\bminerals?\b|\bmi\b/i.test(cell) && !ROYALTY.test(cell)) return true;
     if (!source || !source.consistent || !row) return false;
+    if (row.value === 0 && instrumentKind(fields.type) !== 'deed') return false;
     if (Math.abs(row.value - source.value) < 5e-4 * Math.max(source.value, 0.02)) return false;
     // "All, less a reserved 1/4" may be shown as 3/4.
     const reserved = UNREADABLE.test(fields.reservations) ? null : statedInterest(fields.reservations);
@@ -222,7 +248,8 @@ globalThis.TitleOpinionChecks = (() => {
 
   function rowConflicts(row, fields) {
     return [
-      dateConflict(row.date, fields) && 'date',
+      typeConflict(row.type, fields.type) && 'document type',
+      row.dates.some(cell => dateConflict(cell, fields)) && 'date',
       referenceConflict(row.recording, fields) && 'recording reference',
       partyConflict(row.grantor, fields.grantor) && 'grantor',
       partyConflict(row.grantee, fields.grantee) && 'grantee',
@@ -239,7 +266,7 @@ globalThis.TitleOpinionChecks = (() => {
       const isRow = line.startsWith('|') || (line.match(/\|/g) || []).length >= 2;
       if (!isRow) {
         const heading = line.replace(/^[#*\s\d.]+/, '').replace(/[*:\s]+$/, '');
-        if (/^chain of title\b/i.test(heading) && heading.length < 60) { inChain = true; header = null; }
+        if (/^(?:chain of title|title chain)\b/i.test(heading) && heading.length < 60) { inChain = true; header = null; }
         else if (/^#{1,6}\s/.test(line) || /^\*\*[^*]+\*\*:?$/.test(line)) inChain = false;
         continue;
       }
@@ -249,7 +276,9 @@ globalThis.TitleOpinionChecks = (() => {
       if (!header || cells.some(cell => /^grantor(?:s|\(s\))?$/i.test(cell))) { header = cells.map(cell => cell.toLowerCase()); continue; }
       const at = pattern => cells[header.findIndex(name => pattern.test(name))] || '';
       rows.push({
-        text: cells.join(' | '), date: at(/^date/), recording: at(/^(?:recording|vol|book)/), grantor: at(/^grantor/), grantee: at(/^grantee/), interest: at(/^interest/),
+        text: cells.join(' | '), type: at(/^(?:(?:doc|document|instrument)\.? type|type|instrument)$/),
+        dates: header.flatMap((name, i) => (/\bdated?\b|^(?:executed|recorded|filed)$/.test(name) ? [{ header: name, text: cells[i] || '' }] : [])),
+        recording: at(/^(?:recording(?!\s+date)|vol|book)/), grantor: at(/^grantor/), grantee: at(/^grantee/), interest: at(/^interest/),
       });
     }
     return rows;
@@ -268,7 +297,7 @@ globalThis.TitleOpinionChecks = (() => {
       if (found.length) conflicts.set(number, new Set([...(conflicts.get(number) || []), ...found]));
     }
     const contradicted = [...conflicts].map(([number, found]) => `${label(documents.get(number))}: ${[...found].join(' and ')}`);
-    const unknown = [...String(opinion || '').matchAll(/\bDocs?\.?\s*#?\s*(\d{1,4})(?![\d/%]|[.,]\d|[a-z])/gi)].map(m => Number(m[1])).filter(number => !documents.has(number));
+    const unknown = [...unstyled(opinion).matchAll(new RegExp(String.raw`\bDocs?\.?\s*#?\s*${NUMBER}`, 'gi'))].map(m => Number(m[1])).filter(number => !documents.has(number));
     return [
       ...listWarnings('The opinion may contradict these documents, so check them by hand: ', contradicted),
       ...listWarnings('The opinion cites documents that are not in this job: ', [...new Set(unknown)].map(number => `Doc ${number}`)),

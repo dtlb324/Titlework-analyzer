@@ -887,7 +887,9 @@ test('citations are read one number at a time, never as a range or a fraction', 
   await import('../public/opinion-checks.js');
   const { citedDocumentNumbers } = globalThis.TitleOpinionChecks;
   assert.deepEqual([...citedDocumentNumbers('Vol 3 (Doc 7); Docs 8, 9 and 10; Doc 11, 1/8 interest')], [7, 8, 9, 10, 11]);
-  assert.deepEqual([...citedDocumentNumbers('Docs 1-120')], [1]);
+  assert.deepEqual([...citedDocumentNumbers('Docs 1-120')], []);
+  assert.deepEqual([...citedDocumentNumbers('Docs 1, 2; 3 wells are producing. Docs 4, 5, 6 wells. County filing Doc 7-54321. Docs 8, 9; 10 of them were recorded late.')], [1, 2, 4, 5, 8, 9]);
+  assert.deepEqual([...citedDocumentNumbers('Deed (Document 1); Release (Doc **2**); __Doc__ 3; `Doc 4`; Docs **5**, **6**')], [1, 2, 3, 4, 5, 6]);
   assert.deepEqual([...citedDocumentNumbers('Doc 1, 2 acres conveyed; Doc 3 and 4 tracts; Docs 5, 6 acres; Doc 7.5; Doc 8b; Doc 9, 2 wells')], [1, 3, 5, 9]);
   assert.deepEqual([...citedDocumentNumbers('Document 9; Documents 10 and 11; **Doc 12**; Doc #13; Doc. 014')], [9, 10, 11, 12, 13, 14]);
   assert.deepEqual([...citedDocumentNumbers('Document No. 2001123; Document 2001123')], []);
@@ -972,12 +974,19 @@ test('the opinion is compared with the documents it cites', async () => {
   };
   const good = { date: '03/03/1950', ref: 'Vol 12, Pg 34 (Doc 1)', grantor: 'SMITH, John', grantee: 'Mary Jones', interest: '1/2 x 1/8 = 1/16' };
   const check = (row = {}, doc = {}, wrap = text => text) => {
-    const r = { ...good, ...row };
-    const text = wrap(`## CHAIN OF TITLE\n| # | Date | Doc Type | Recording Ref | Grantor | Grantee | Interest Conveyed | Running Balance | Flags |\n|---|---|---|---|---|---|---|---|---|\n| 1 | ${r.date} | MD | ${r.ref} | ${r.grantor} | ${r.grantee} | ${r.interest} | Jones: 1/16 | NONE |\n\n## FINAL OWNERSHIP DETERMINATION\n`);
+    const r = { type: 'MD', ...good, ...row };
+    const text = wrap(`## CHAIN OF TITLE\n| # | Date | Doc Type | Recording Ref | Grantor | Grantee | Interest Conveyed | Running Balance | Flags |\n|---|---|---|---|---|---|---|---|---|\n| 1 | ${r.date} | ${r.type} | ${r.ref} | ${r.grantor} | ${r.grantee} | ${r.interest} | Jones: 1/16 | NONE |\n\n## FINAL OWNERSHIP DETERMINATION\n`);
     return opinionConflictWarnings([{ filename: 'a.pdf', abstract: abstract(doc) }, { filename: 'b.pdf', abstract: abstract() }], text)
       .map(w => w.replace(/^.*a\.pdf \(Doc 1\): |\.$/g, ''));
   };
   const quiet = {
+    'shortened company': [{ grantee: 'Int’l Petro. Co.' }, { grantee: 'International Petroleum Company' }],
+    'partly illegible number': [{ ref: 'Instrument No. 2024-12346 (Doc 1)' }, { ref: 'Instrument No. 2024-12?46' }],
+    'same kind of instrument': [{ type: 'ROGL' }, { type: 'Partial Release of Oil and Gas Lease' }],
+    'assignment of a lease': [{ type: 'Assignment' }, { type: 'Assignment of Oil and Gas Lease' }],
+    'release that conveys nothing': [{ type: 'Release', interest: '0%' }, { type: 'Release of Oil and Gas Lease', fraction: '1/8' }],
+    'all of what the grantor owned': [{ interest: 'All of his interest' }],
+    'typed date column': [{ date: '4/9/1950' }, {}, text => text.replace('| Date |', '| Date Recorded |')],
     'matching row': [], 'product only': [{ interest: '1/16 MI' }], 'percent': [{ interest: '6.25%' }],
     'ISO date': [{ date: '1950-03-03' }], 'recording date': [{ date: 'Apr. 9, 1950' }], 'both dates': [{ date: '3/3/1950, rec. 4/9/1950' }],
     'day-first date': [{ date: '3rd day of March, 1950' }], 'date with A.D.': [{}, { executed: 'March 3rd, A.D. 1950' }],
@@ -998,6 +1007,11 @@ test('the opinion is compared with the documents it cites', async () => {
   };
   for (const [name, args] of Object.entries(quiet)) assert.deepEqual(check(...args), [], name);
   const conflicts = {
+    'release reported as a lease': [[{ type: 'Oil and Gas Lease' }, { type: 'Release of Oil and Gas Lease' }], 'document type'],
+    'zero interest': [[{ interest: '0% minerals conveyed' }], 'interest conveyed'],
+    'full fee': [[{ interest: 'All minerals in the tract (full fee)' }], 'interest conveyed'],
+    'recording date shown as execution': [[{ date: '4/9/1950' }, {}, text => text.replace('| Date |', '| Date Executed |')], 'date'],
+    'alternate heading': [[{ grantor: 'Aaron Brown' }, {}, text => text.replace('CHAIN OF TITLE', 'TITLE CHAIN')], 'grantor'],
     'one factor only': [[{ interest: '1/2' }], 'interest conveyed'],
     'whole interest': [[{ interest: '100%' }], 'interest conveyed'],
     'right factors, wrong result': [[{ interest: '1/2 x 1/8 = 1/8' }], 'interest conveyed'],
@@ -1037,32 +1051,56 @@ test('the opinion checks stay fast and never drop a name', async () => {
   assert.ok(performance.now() - start < 3000, `${Math.round(performance.now() - start)} ms`);
 });
 
-test('a job finished before document numbers changed keeps its opinion, and an unfinished one is redone', async () => {
-  const { planJobSynthesis, computePlanId } = await import('../api/_lib/synthesis.js');
+test('changing the numbering version never costs a saved opinion or a finished preview', async () => {
+  const { computePlanId } = await import('../api/_lib/synthesis.js');
+  const { enqueueSynthesisJob } = await import('../api/_lib/queue.js');
   const { createHash } = await import('node:crypto');
   const digest = (id, text) => createHash('sha256').update(`${id}|${text}`).digest('hex').slice(0, 16);
-  for (const finished of [true, false]) {
-    const { id } = await seedJob(goodDocs(2));
+  const earlier = async docs => {
+    const { id } = await seedJob(goodDocs(docs));
     const abstracts = await store.listDocumentAbstracts(id);
     const job = await store.getJob(id);
-    const oldPlan = computePlanId({ jobId: id, tract: job.subjectTract, contextNotes: job.contextNotes, documentIds: abstracts.map(a => a.documentId), abstractDigests: abstracts.map(a => digest(a.documentId, a.abstractText)), segmentFormat: '' });
-    await store.saveSynthesisPlan(id, { planId: oldPlan, segments: [{ segmentIndex: 0, startSequenceIndex: 0, endSequenceIndex: 1, documentIds: abstracts.map(a => a.documentId), filenames: [] }] });
-    if (finished) await store.saveJobResult(id, { planId: oldPlan, status: 'partial_failed', finalTitleOpinion: opinionCiting(1), warnings: [], failedDocuments: [] });
-    const { plan } = await planJobSynthesis(id, { store });
-    assert.equal(plan.planId === oldPlan, finished);
-    assert.equal(Boolean(await store.getJobResult(id)), finished);
+    const planId = computePlanId({ jobId: id, tract: job.subjectTract, contextNotes: job.contextNotes, documentIds: abstracts.map(a => a.documentId), abstractDigests: abstracts.map(a => digest(a.documentId, a.abstractText)), segmentFormat: '' });
+    await store.saveSynthesisPlan(id, { planId, segments: [{ segmentIndex: 0, startSequenceIndex: 0, endSequenceIndex: docs - 1, documentIds: abstracts.map(a => a.documentId), filenames: [] }] });
+    return { id, planId };
+  };
+
+  // Saved by the server, or by the page, which stores no plan ID.
+  for (const byServer of [true, false]) {
+    const { id, planId } = await earlier(2);
+    await store.saveJobResult(id, { planId: byServer ? planId : null, status: 'partial_failed', finalTitleOpinion: opinionCiting(1), warnings: [], failedDocuments: [] });
+    await enqueueSynthesisJob(id, { store });
+    assert.equal(await store.getCurrentSynthesisPlanId(id), planId);
+    assert.equal((await store.getJobResult(id))?.finalTitleOpinion, opinionCiting(1), `byServer=${byServer}`);
+    await enqueueSynthesisJob(id, { store, rebuild: true });
+    assert.notEqual(await store.getCurrentSynthesisPlanId(id), planId);
+  }
+
+  // An interrupted run is redone, unless its opinion was already written and cites everything.
+  for (const [text, reused] of [[null, false], [opinionCiting(1), false], [opinionCiting(1, 2), true]]) {
+    const { id, planId } = await earlier(2);
+    if (text) await db.query("UPDATE analysis_jobs SET synthesis_preview_text = $2, synthesis_preview_complete = true WHERE id = $1", [id, text]);
+    await enqueueSynthesisJob(id, { store });
+    assert.equal(await store.getCurrentSynthesisPlanId(id) === planId, reused, String(text).slice(-40));
   }
 });
 
-test('a registered document that was never read keeps the job from being complete', async () => {
-  const { id } = await seedJob(goodDocs(1));
-  await store.createDocument(id, { originalFilename: 'release.pdf', mediaType: 'application/pdf', sizeBytes: 10, chunkOrder: 1, splitFrom: null, fingerprint: 'release', checksumSha256: null, uploadStatus: 'pending' }).catch(async () => {
-    await db.query("INSERT INTO job_documents (id, job_id, original_filename, media_type, size_bytes) VALUES ($1, $2, 'release.pdf', 'application/pdf', 10)", [`doc_${id}_x`, id]);
-  });
-  await processSynthesisJob(id, { store, modelClient: async () => reply(opinionCiting(1)) });
-  const result = await store.getJobResult(id);
-  assert.equal(result.status, 'partial_failed');
-  assert.deepEqual(result.failedDocuments.map(d => d.filename), ['release.pdf']);
+test('a document nothing was read from keeps its job and any later job from being complete', async () => {
+  for (const blank of [false, true]) {
+    const { id } = await seedJob(blank ? [...goodDocs(1), { name: 'release.pdf', chunks: [{ text: 'DOC TYPE: Release' }] }] : goodDocs(1));
+    if (blank) await db.query("UPDATE document_abstracts SET abstract_text = E' \n\t' WHERE chunk_id IN (SELECT id FROM document_chunks WHERE job_id = $1 AND original_filename = 'release.pdf')", [id]);
+    else await db.query("INSERT INTO job_documents (id, job_id, original_filename, media_type, size_bytes) VALUES ($1, $2, 'release.pdf', 'application/pdf', 10)", [`doc_${id}_x`, id]);
+    await processSynthesisJob(id, { store, modelClient: async () => reply(opinionCiting(1)) });
+    const result = await store.getJobResult(id);
+    assert.equal(result.status, 'partial_failed', `blank=${blank}`);
+    assert.deepEqual(result.failedDocuments.map(d => d.filename), ['release.pdf']);
+
+    const next = await store.createJob({ title: 'next', subjectTract: 'Section 14', totalDocuments: 0 });
+    const first = await store.importContinuationAbstracts(next.id, id, { newDocuments: 0 });
+    assert.deepEqual([first.unreadDocuments, first.totalDocuments], [1, 2]);
+    assert.equal((await store.importContinuationAbstracts(next.id, id, { newDocuments: 0 })).totalDocuments, 2);
+    assert.deepEqual((await store.listUnreadDocuments(next.id)).map(d => d.filename), ['release.pdf']);
+  }
 });
 
 test('a refusal is not retried, and an unexplained stop still is', async () => {
@@ -1075,9 +1113,13 @@ test('a refusal is not retried, and an unexplained stop still is', async () => {
   try {
     for (const [finishReason, type] of [['RECITATION', 'model_refused'], ['SAFETY', 'model_refused'], ['OTHER', null]]) {
       globalThis.fetch = async () => Response.json({ candidates: [{ finishReason, content: { parts: [{ text: 'partial' }] } }] });
+
       const err = await invokeModel({ model: 'gemini-helium', maxTokens: 10, messages: [{ role: 'user', content: 'a' }] }).catch(e => e);
       assert.equal(classifyProviderError(err), type, finishReason);
     }
+    globalThis.fetch = async () => Response.json({ promptFeedback: { blockReason: 'PROHIBITED_CONTENT' } });
+    const blocked = await invokeModel({ model: 'gemini-helium', maxTokens: 10, messages: [{ role: 'user', content: 'a' }] }).catch(e => e);
+    assert.equal(classifyProviderError(blocked), 'model_refused', 'a blocked prompt');
   } finally {
     globalThis.fetch = realFetch;
     if (saved.gemini === undefined) delete process.env.GEMINI_API_KEY; else process.env.GEMINI_API_KEY = saved.gemini;
@@ -1139,6 +1181,15 @@ test('an opinion that contradicts a document is saved as complete with a warning
   const app = loadIndex({ fetchImpl: offline });
   app.ctx.SAVED = { warnings };
   assert.match(app.run('rdCompletenessNotices({}, SAVED).map(n => n.text).join(" ")'), /may contradict these documents.*a\.pdf/);
+});
+
+test('a file name containing "truncated" does not hide the warning about it', () => {
+  const app = loadIndex({ fetchImpl: offline });
+  const lead = 'The opinion never cites these documents, so check them by hand: truncated-release.pdf (Doc 2).';
+  app.ctx.SAVED = { warnings: [lead, 'Title opinion was truncated at the output limit'] };
+  const notices = JSON.parse(app.run('JSON.stringify(rdCompletenessNotices({}, SAVED))'));
+  assert.ok(notices.some(n => n.text === lead));
+  assert.ok(notices.some(n => n.kind === 'truncated_opinion'));
 });
 
 // --- run ---

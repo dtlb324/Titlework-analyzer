@@ -2851,6 +2851,11 @@ function rdCompletenessNotices(job, result) {
   for (const w of warnings) {
     const text = (typeof w === 'string' ? w : (w && typeof w.message === 'string' ? w.message : '')).trim();
     if (!text || text === 'synthesis_driver:browser') continue;
+    // These name documents, so a file name must not be read as the message.
+    if (/^(?:The opinion (?:never cites|may contradict|cites documents)|Parts of these summaries) /.test(text)) {
+      add('other', text);
+      continue;
+    }
     if (/opinion[^.]*truncat|truncat[^.]*(opinion|last section|output limit)/i.test(text)) {
       add('truncated_opinion', 'The opinion was cut off at the model’s length limit; its last section may be missing text.');
       continue;

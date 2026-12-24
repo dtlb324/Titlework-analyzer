@@ -1477,10 +1477,13 @@ export async function planJobSynthesis(jobId, options = {}) {
   };
   let planId = computePlanId(planInput);
   const existingPlanId = await store.getCurrentSynthesisPlanId(jobId);
-  if (existingPlanId !== planId && job.status === 'partial_failed' && !options.rebuild && !options.force) {
-    // Saving a new plan deletes the saved opinion, so a finished job keeps its older plan until it is rebuilt.
-    const earlierPlanId = computePlanId({ ...planInput, segmentFormat: '' });
-    if (existingPlanId === earlierPlanId && (await store.getJobResult?.(jobId))?.planId === earlierPlanId) planId = earlierPlanId;
+  if (existingPlanId && existingPlanId !== planId && !options.rebuild && !options.force
+    && existingPlanId === computePlanId({ ...planInput, segmentFormat: '' })) {
+    // Saving a new plan deletes the saved opinion and the finished preview. Keep the older plan while there is a saved
+    // opinion, or a preview that already cites every document.
+    const saved = job.status === 'partial_failed' && await store.getJobResult?.(jobId);
+    const preview = saved ? null : await tryRecoverMergePreview(store, jobId, {});
+    if (saved || (preview && !documentCoverageWarnings(orderedAbstracts, preview.text).length)) planId = existingPlanId;
   }
   let plan = null;
   if (existingPlanId === planId) {
