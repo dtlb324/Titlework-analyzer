@@ -5848,14 +5848,14 @@ function abstractReviewWarnings(abstracts) {
   });
 }
 
-// An opinion must cite every document and must not rest on a reading that conflicts with its source.
+// An opinion must cite every document. A reading that conflicts with its source is a warning to check, not a failure.
 function withOpinionChecks(result, abstracts) {
   const documents = groupAbstractsBySourceDocument(abstracts);
-  const problems = [...abstractReviewWarnings(documents), ...documentCoverageWarnings(documents, result.finalTitleOpinion)];
+  const uncited = documentCoverageWarnings(documents, result.finalTitleOpinion);
   return {
     ...result,
-    status: problems.length ? 'partial_failed' : result.status,
-    warnings: [...result.warnings, ...problems],
+    status: uncited.length ? 'partial_failed' : result.status,
+    warnings: [...result.warnings, ...abstractReviewWarnings(documents), ...uncited],
   };
 }
 

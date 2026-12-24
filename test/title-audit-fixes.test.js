@@ -838,7 +838,7 @@ for (const path of ['single', 'batch']) {
         assert.equal(result.status, 'complete');
       } else {
         assert.match(first.abstractText, /REVIEW REQUIRED: .*fraction_mismatch/);
-        assert.equal(result.status, 'partial_failed');
+        assert.equal(result.status, 'complete', 'a contradiction is a warning, not a failed job');
         assert.ok(result.warnings.some(w => w.startsWith('Check a.pdf against the source: fraction_mismatch')), JSON.stringify(result.warnings));
       }
     });
@@ -902,6 +902,10 @@ test('browser opinions get the same review and coverage checks', () => {
     'Check a.pdf against the source: fraction_mismatch.',
     'The opinion never cites these documents, so check them by hand: lien.pdf (Doc 2).',
   ]);
+  app.ctx.CITED = opinionCiting(1, 2);
+  const cited = JSON.parse(app.run("JSON.stringify(withOpinionChecks({ status: 'complete', finalTitleOpinion: CITED, warnings: [] }, DOCS))"));
+  assert.equal(cited.status, 'complete', 'a contradiction is a warning, not a failed job');
+  assert.deepEqual(cited.warnings, ['Check a.pdf against the source: fraction_mismatch.']);
 });
 
 test('a refused or cut-off reply is an error, not an answer', async () => {

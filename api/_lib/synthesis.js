@@ -1673,7 +1673,7 @@ export async function processSynthesisJob(jobId, options = {}) {
       const uncited = validation.ok ? documentCoverageWarnings(abstracts, onlySummary.summaryText) : [];
       opinionWarnings.push(...uncited);
       await appendResultWarnings(opinionWarnings);
-      const status = !validation.ok ? 'failed' : failedDocs.length || reviewWarnings.length || uncited.length ? 'partial_failed' : 'complete';
+      const status = !validation.ok ? 'failed' : failedDocs.length || uncited.length ? 'partial_failed' : 'complete';
       const resultPayload = {
         planId,
         status,
@@ -1730,7 +1730,7 @@ export async function processSynthesisJob(jobId, options = {}) {
         const uncited = validation.ok ? documentCoverageWarnings(abstracts, merged.text) : [];
         warningsAccum.push(...uncited);
         await appendResultWarnings(warningsAccum);
-        const status = !validation.ok ? 'failed' : failedDocs.length || reviewWarnings.length || uncited.length ? 'partial_failed' : 'complete';
+        const status = !validation.ok ? 'failed' : failedDocs.length || uncited.length ? 'partial_failed' : 'complete';
         const resultPayload = {
           planId,
           status,
