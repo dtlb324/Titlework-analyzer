@@ -506,10 +506,12 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
         WHERE job_id = ${jobId}
           AND (${chunkId}::text IS NULL OR id = ${chunkId}::text)
           AND abstraction_status IN ('failed', 'retry_wait')
+          AND COALESCE(blob_url, '') <> ''
           AND EXISTS (
             SELECT 1 FROM analysis_jobs j
             WHERE j.id = document_chunks.job_id
-              AND j.status NOT IN ('created', 'uploading', 'canceled', 'complete', 'synthesizing')
+              AND j.uploads_finalized_at IS NOT NULL
+              AND j.status NOT IN ('canceled', 'complete', 'synthesizing')
           )
         RETURNING *
       ), removed AS (
@@ -2389,7 +2391,7 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
       };
     },
 
-    async importContinuationAbstracts(targetJobId, sourceJobId, { replacements = [] } = {}) {
+    async importContinuationAbstracts(targetJobId, sourceJobId) {
       await ensureSchema();
       const [sourceJob, targetJob] = await Promise.all([
         this.getJob(sourceJobId, { includePreview: false }),
@@ -2414,17 +2416,7 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
       const sourceDocuments = new Map((await sql`
         SELECT id, original_filename, size_bytes FROM job_documents WHERE job_id = ${sourceJobId}
       `).map(row => [row.id, row]));
-      const fileKey = (filename, sizeBytes) => `${filename}|${sizeBytes}`;
-      const tally = keys => keys.reduce((counts, key) => counts.set(key, (counts.get(key) || 0) + 1), new Map());
-      const originals = tally([...sourceDocuments.values()].map(row => fileKey(row.original_filename, row.size_bytes)));
-      const uploads = tally(replacements.map(item => fileKey(item.filename, item.sizeBytes)));
-      // An upload stands in for an unread document only when it cannot be confused with another one.
-      const isReplaced = documentId => {
-        const row = sourceDocuments.get(documentId);
-        const key = row && fileKey(row.original_filename, row.size_bytes);
-        return Boolean(key) && (uploads.get(key) || 0) >= originals.get(key);
-      };
-      const allFailedRows = await sql`
+      const failedRows = await sql`
         SELECT dc.*,
           COALESCE(jd.original_filename, dc.original_filename) AS source_filename,
           jd.size_bytes AS source_size_bytes
@@ -2434,11 +2426,7 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
           AND dc.abstraction_status = 'failed'
         ORDER BY dc.chunk_order ASC
       `;
-      const replacedDocumentIds = new Set(allFailedRows.map(row => row.document_id).filter(isReplaced));
-      const failedRows = allFailedRows.filter(row => !replacedDocumentIds.has(row.document_id));
-      const completed = sourceRows.filter(row => (
-        String(row.abstractText || '').trim().length > 0 && !replacedDocumentIds.has(row.documentId)
-      ));
+      const completed = sourceRows.filter(row => String(row.abstractText || '').trim().length > 0);
       if (!completed.length && !failedRows.length) {
         return { imported: 0, carriedDocuments: 0, unreadDocuments: 0, sourceJobId, targetJobId };
       }

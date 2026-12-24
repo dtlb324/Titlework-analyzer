@@ -4140,7 +4140,8 @@ async function fetchServerAbstracts(jobId) {
   const data = await durableJsonFetch(`/api/jobs/${encodeURIComponent(jobId)}/abstracts`, {
     method: 'GET',
   });
-  return (data.abstracts || []).map(item => ({
+  if (!Array.isArray(data?.abstracts)) throw new Error('The server sent readings this page could not use.');
+  return data.abstracts.map(item => ({
     filename: item.sourceFilename || item.filename || item.originalFilename || item.chunkId,
     sourceFilename: item.sourceFilename,
     abstract: item.abstractText ?? item.abstract ?? '',
@@ -4481,14 +4482,10 @@ function failedDocumentsForJob(failedCount, completedCount, totalDocuments) {
   return Math.min(failed, Math.max(0, total - completed));
 }
 
-async function importContinuationAbstracts(jobId, sourceJobId, newFiles = []) {
+async function importContinuationAbstracts(jobId, sourceJobId) {
   const data = await durableJsonFetch(`/api/jobs/${encodeURIComponent(jobId)}/import-continuation`, {
     method: 'POST',
-    body: JSON.stringify({
-      sourceJobId,
-      replacements: [...new Map(newFiles.map(f => [f.sourceOriginalFile || f, f])).values()]
-        .map(f => ({ filename: f.splitFrom || f.name, sizeBytes: f.originalSizeBytes || f.size || 0 })),
-    }),
+    body: JSON.stringify({ sourceJobId }),
   });
   return data;
 }
@@ -5940,6 +5937,8 @@ function findHighDpiRereadCandidates(abstractList, fileList, { includeMissing = 
       const filesWithName = sourcePdfs.filter(other => sourceName(other) === fileName).length;
       if (sameName.length > 1 || (sameName.length && filesWithName > 1)) continue;
       idx = sameName.length && !usedIndices.has(sameName[0]) ? sameName[0] : -1;
+      // This file is known to be a different, unread document that only shares the name.
+      if (idx >= 0 && unreadDocumentIds.has(file.documentId) && abstracts[idx].documentId !== file.documentId) idx = -1;
     }
     if (idx >= 0) {
       usedIndices.add(idx);
@@ -7086,11 +7085,11 @@ async function analyzeAdditional(additionalOptions = {}) {
   let chunkOrderOffset = 0;
   if (copyEarlierJob) {
     try {
-      const imported = await importContinuationAbstracts(job.id, sourceJobId, newFiles);
+      const imported = await importContinuationAbstracts(job.id, sourceJobId);
       importedContinuation = (imported.imported || 0) > 0;
       if (importedContinuation) {
         totalAfter += imported.carriedDocuments || 0;
-        earlierUnread = imported.unreadDocuments || 0;
+        earlierUnread = Math.max(earlierUnread, imported.unreadDocuments || 0);
       }
       chunkOrderOffset = Number.isInteger(imported.nextChunkOrder)
         ? imported.nextChunkOrder
@@ -7200,13 +7199,16 @@ async function analyzeAdditional(additionalOptions = {}) {
     allAbstracts = groupAbstractsBySourceDocument([...priorAbstracts, ...newAbstracts]);
   }
   sessionAbstractsByJob.set(job.id, allAbstracts.slice());
-  if (usedServerAbstraction) earlierUnread = 0; // The server already counts them.
-  serverAbstractionFailedCount += earlierUnread;
+  // The server already counts unread and replaced documents itself.
+  if (usedServerAbstraction) earlierUnread = 0;
+  const expected = priorCount + new Set(newFiles.map(f => f.sourceOriginalFile || f)).size;
+  const merged = usedServerAbstraction ? 0 : Math.max(0, expected - allAbstracts.length);
+  serverAbstractionFailedCount += earlierUnread + merged;
 
   const addedAbstractCount = (usedServerAbstraction && importedContinuation)
     ? Math.max(0, allAbstracts.length - priorCount)
     : newAbstracts.length;
-  const completedTotalAfter = completedDocumentsForJob(allAbstracts.length, totalAfter - earlierUnread);
+  const completedTotalAfter = completedDocumentsForJob(allAbstracts.length, totalAfter - earlierUnread - merged);
   const failedTotalAfter = failedDocumentsForJob(serverAbstractionFailedCount, completedTotalAfter, totalAfter);
 
   if (activeProgressTimer) activeProgressTimer.phase = 'synthesis';
@@ -7264,12 +7266,11 @@ async function analyzeAdditional(additionalOptions = {}) {
         });
       }, run);
       if (isAnalysisCanceled(run)) return;
-      const unreadNow = serverAbstractionFailedCount - earlierUnread;
-      const expected = priorCount + new Set(newFiles.map(f => f.sourceOriginalFile || f)).size;
+      const unreadNow = serverAbstractionFailedCount - earlierUnread - merged;
       const omitted = [
         ...(unreadNow ? [`${unreadNow} abstraction chunk(s) failed and were omitted from browser synthesis.`] : []),
         ...(earlierUnread ? [`${earlierUnread} document(s) failed in the earlier run and were omitted from browser synthesis.`] : []),
-        ...(!unreadNow && allAbstracts.length < expected
+        ...(merged
           ? [`Only ${allAbstracts.length} of ${expected} documents could be matched to a reading. Files with the same name may have been combined.`]
           : []),
       ];

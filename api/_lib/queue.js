@@ -502,6 +502,11 @@ export async function synthesisSnapshot(jobId, options = {}) {
 export async function processSynthesisBatch(jobId, options = {}) {
   const store = options.store;
   if (!store) throw new Error('A job store is required to process synthesis.');
+  if (store.getJob && (await store.getJob(jobId))?.uploadsFinalizedAt === null) {
+    const error = new Error('Uploads must be finalized before processing synthesis.');
+    error.statusCode = 409;
+    throw error;
+  }
   const config = {
     batchLimit: resolveSynthesisBatchLimit(options),
     budgetMs: options.budgetMs ?? DEFAULT_BUDGET_MS,

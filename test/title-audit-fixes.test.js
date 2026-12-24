@@ -5,7 +5,7 @@ import { disposeAll, jsonResponse, loadIndex, makeJobServer } from './helpers/br
 import { createPostgresJobStore } from '../api/_lib/jobs.js';
 import { parseStorageUrl, resolveReadableObject } from '../api/_lib/storage.js';
 import { processSynthesisJob, PARTIAL_SYNTHESIS_PROMPT } from '../api/_lib/synthesis.js';
-import { enqueueAbstractionJob, processAbstractionBatch } from '../api/_lib/queue.js';
+import { enqueueAbstractionJob, processAbstractionBatch, processSynthesisBatch } from '../api/_lib/queue.js';
 import { validateCreateChunkInput, validateCreateJobInput, validateCreateDocumentInput, validatePatchJobInput } from '../api/_lib/validators.js';
 
 const tests = [];
@@ -261,13 +261,23 @@ test('adding documents keeps the earlier failures on the new job', async () => {
   assert.deepEqual(result.failedDocuments.map(d => d.filename), ['release.pdf']);
 });
 
+// Adds the given files to a job copied from `source`, finalizes it and returns what is still unread.
+async function addFiles(source, files, total = 1) {
+  const target = await store.createJob({ subjectTract: 'T', contextNotes: '', totalDocuments: total + files.length });
+  const imported = await store.importContinuationAbstracts(target.id, source.id);
+  await addDocuments(target.id, files, imported.nextChunkOrder);
+  const finalized = await store.finalizeUploads(target.id);
+  return { target, imported, job: finalized.job, unread: await store.listFailedChunks(target.id) };
+}
+const fresh = (name, key) => ({ name, key, chunks: [{ pending: true }] });
+
 test('uploading the same failed file again replaces the carried failure', async () => {
   const source = await seedJob([goodDocs(1)[0], { name: 'release.pdf', chunks: [{ fail: true }] }]);
   await processSynthesisJob(source.id, { store, modelClient: async () => reply(opinionCiting(1)) });
-  const target = await store.createJob({ subjectTract: 'T', contextNotes: '', totalDocuments: 2 });
-  const imported = await store.importContinuationAbstracts(target.id, source.id, { replacements: [{ filename: 'release.pdf', sizeBytes: 10 }] });
-  assert.equal(imported.carriedDocuments, 0);
-  assert.equal((await store.listFailedChunks(target.id)).length, 0);
+  const { imported, job, unread } = await addFiles(source, [fresh('release.pdf')]);
+  assert.equal(imported.carriedDocuments, 1, 'the failure stays until the new upload is finalized');
+  assert.equal(unread.length, 0);
+  assert.equal(job.totalDocuments, 2);
 });
 
 const lastOpinion = (sourceJobId, failedDocuments, synthesisDriver) => ({
@@ -448,13 +458,9 @@ async function finishedSource(docs) {
 const openTarget = total => store.createJob({ subjectTract: 'T', contextNotes: '', totalDocuments: total });
 
 test('one upload cannot clear two unread documents that share a name and size', async () => {
-  const twins = [goodDocs(1)[0], failing('scan.pdf', { key: 'one' }), failing('scan.pdf', { key: 'two' })];
-  const source = await finishedSource(twins);
-  const upload = { filename: 'scan.pdf', sizeBytes: 10 };
-  const one = await openTarget(2);
-  assert.equal((await store.importContinuationAbstracts(one.id, source.id, { replacements: [upload] })).carriedDocuments, 2);
-  const both = await openTarget(3);
-  assert.equal((await store.importContinuationAbstracts(both.id, source.id, { replacements: [upload, upload] })).carriedDocuments, 0);
+  const source = await finishedSource([goodDocs(1)[0], failing('scan.pdf', { key: 'one' }), failing('scan.pdf', { key: 'two' })]);
+  assert.equal((await addFiles(source, [fresh('scan.pdf', 'n1')])).unread.length, 2);
+  assert.equal((await addFiles(source, [fresh('scan.pdf', 'n1'), fresh('scan.pdf', 'n2')])).unread.length, 0);
 });
 
 test('a re-upload replaces the old partial reading, even two jobs later', async () => {
@@ -463,10 +469,10 @@ test('a re-upload replaces the old partial reading, even two jobs later', async 
   const first = await store.importContinuationAbstracts(middle.id, source.id);
   assert.deepEqual([first.carriedDocuments, first.unreadDocuments], [0, 1], 'a partly read document is unread, not extra');
   await store.updateJob(middle.id, { status: 'canceled' });
-  const last = await openTarget(2);
-  const second = await store.importContinuationAbstracts(last.id, middle.id, { replacements: [{ filename: 'long.pdf', sizeBytes: 10 }] });
-  assert.equal(second.unreadDocuments, 0);
-  assert.ok(!(await store.listDocumentAbstracts(last.id)).some(a => a.abstractText.includes('Old part')));
+  const { target, job, unread } = await addFiles(middle, [fresh('long.pdf')], 2);
+  assert.equal(unread.length, 0);
+  assert.equal(job.totalDocuments, 2);
+  assert.ok(!(await store.listDocumentAbstracts(target.id)).some(a => a.abstractText.includes('Old part')));
 });
 
 test('a source job with nothing read still passes on its failures', async () => {
@@ -519,14 +525,14 @@ test('documents lost with every segment are still named', async () => {
 });
 
 // Runs Add Documents in the browser against a fake server. `imported` is the import reply; null makes the import fail.
-async function addWithStorage({ driver = 'server', imported = null, abstractsStatus = 200, prior = true }) {
+async function addWithStorage({ driver = 'server', imported = null, abstractsStatus = 200, abstractsBody, prior = true, names = ['c.png'] }) {
   const calls = [];
   const server = makeJobServer();
   const app = loadIndex({ fetchImpl: async (url, options = {}) => {
     const path = String(url);
     calls.push(`${options.method || 'GET'} ${path}`);
     if (path === '/api/jobs/job_A') return jsonResponse(200, { job: { id: 'job_A', status: 'partial_failed', subjectTract: 'T', contextNotes: '', totalDocuments: 2, failedDocuments: 1 } });
-    if (path === '/api/jobs/job_A/abstracts') return jsonResponse(abstractsStatus, { abstracts: [], error: 'down' });
+    if (path === '/api/jobs/job_A/abstracts') return jsonResponse(abstractsStatus, abstractsBody || { abstracts: [], error: 'down' });
     if (path.endsWith('/import-continuation')) return imported ? jsonResponse(200, imported) : jsonResponse(500, { error: 'import failed' });
     return server.fetch(url, options);
   } });
@@ -535,7 +541,8 @@ async function addWithStorage({ driver = 'server', imported = null, abstractsSta
     exportContext: { job: { id: 'job_A', failedDocuments: 1 }, result: driver === 'browser' ? { synthesisDriver: 'browser' } : {} } };
   app.run(`conversationHistory = [{ role: 'user', content: 'x' }, OPINION];
     documentAbstracts = ${prior ? "[{ filename: 'a.pdf', abstract: 'DOC TYPE: Deed' }]" : '[]'};
-    additionalFiles = [{ name: 'c.png', size: 4, type: 'image/png', data: 'AAAA' }];`);
+    additionalFiles = ${JSON.stringify(names.map(name => ({ name, size: 4, type: 'image/png', data: 'AAAA' })))};`);
+  if (names.length > 1) app.ctx.runDocumentAbstraction = async list => list.map(f => ({ sourceFilename: f.name, abstract: 'DOC TYPE: Deed' }));
   app.ctx.hierarchicalSynthesis = async () => opinionCiting(1, 2);
   await app.run('analyzeAdditional()');
   const opinion = app.run('latestTitleOpinion()');
@@ -589,6 +596,56 @@ test('a job-page re-read starts from the newer browser readings', async () => {
     rdLatestJob = { ...rdLatestJob, jobId: 'job_1', result: { synthesisDriver: 'browser' } };`);
   await app.ctx.rereadJobPdfsAsHighDpi({ id: 'job_1', status: 'partial_failed', totalDocuments: 2 });
   assert.deepEqual([...used], ['NEWER', 'REREAD']);
+});
+
+test('an import reply without an unread count does not clear a known failure', async () => {
+  const { saved, job } = await addWithStorage({ imported: { imported: 1, nextChunkOrder: 1 } });
+  assert.equal(saved.status, 'partial_failed');
+  assert.equal(job.failedDocuments, 1);
+});
+
+test('adding documents stops when the reply with the earlier readings is not usable', async () => {
+  const { calls, saved } = await addWithStorage({ prior: false, abstractsBody: { unexpected: true } });
+  assert.equal(saved, undefined);
+  assert.ok(!calls.includes('POST /api/jobs'));
+});
+
+test('files merged because they share a name are counted, so the next job still knows', async () => {
+  const { saved, job } = await addWithStorage({ driver: 'browser', names: ['scan.png', 'scan.png'] });
+  assert.equal(saved.status, 'partial_failed');
+  assert.deepEqual([job.completedDocuments, job.failedDocuments, job.totalDocuments], [2, 2, 4]);
+});
+
+test('retry never deletes a browser opinion or resets a file that was never uploaded', async () => {
+  const source = await finishedSource([goodDocs(1)[0], failing('lost.pdf')]);
+  const target = await openTarget(2);
+  await store.importContinuationAbstracts(target.id, source.id);
+  await store.updateJob(target.id, { status: 'abstracting' });
+  await store.updateJob(target.id, { status: 'synthesizing' });
+  await store.saveJobResult(target.id, { status: 'partial_failed', finalTitleOpinion: opinionCiting(1), warnings: [], failedDocuments: [], modelUsed: 'browser' });
+  assert.equal(await store.retryFailedChunks(target.id), 0);
+  assert.ok(await store.getJobResult(target.id));
+  const { target: done, unread } = await addFiles(source, [fresh('new.pdf')]);
+  await db.query('UPDATE document_chunks SET blob_url = NULL WHERE id = $1', [unread[0].id]);
+  assert.equal(await store.retryFailedChunks(done.id), 0);
+});
+
+test('a high-DPI re-read never puts a new file in place of an older one with the same name', () => {
+  const app = loadIndex({ fetchImpl: offline });
+  app.ctx.OLD = [{ filename: 'scan.pdf', documentId: 'd_old', abstract: 'GRANTOR: A' }];
+  app.ctx.NEW = [{ name: 'scan.pdf', type: 'application/pdf', documentId: 'd_new', sourceFile: {} }];
+  const found = app.run("findHighDpiRereadCandidates(OLD, NEW, { includeMissing: true, unreadDocumentIds: new Set(['d_new']) })");
+  assert.deepEqual([...found].map(c => c.abstractIndex), [-1]);
+});
+
+test('the server never writes an opinion from copied readings while the new files are missing', async () => {
+  const source = await finishedSource(goodDocs(1));
+  const target = await openTarget(2);
+  await store.importContinuationAbstracts(target.id, source.id);
+  await store.updateJob(target.id, { status: 'abstracting' });
+  await store.updateJob(target.id, { status: 'synthesizing' });
+  await assert.rejects(processSynthesisBatch(target.id, { store, modelClient: async () => reply(opinionCiting(1)) }), { statusCode: 409 });
+  assert.equal(await store.getJobResult(target.id), null);
 });
 
 // --- run ---
