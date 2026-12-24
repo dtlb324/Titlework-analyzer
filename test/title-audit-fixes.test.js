@@ -1100,6 +1100,16 @@ test('a re-read also remembers the files this tab read itself after an upload st
   assert.deepEqual(await outcome(added), ['complete', 3, 0, 3, []]);
 });
 
+test('documents added twice in the browser can all be re-read', async () => {
+  const tab = await openInTab([goodDocs(1)[0], partlyRead, failing('release.pdf')]);
+  await addNewPdf(tab, { reading: 'GRANTOR: ILLEGIBLE - VERIFY MANUALLY' });
+  const added = await addNewPdf(tab);
+  assert.deepEqual(await outcome(added), ['partial_failed', 3, 2, 5, ['long.pdf', 'release.pdf']]);
+  await rereadOnJobPage(tab, added);
+  assert.deepEqual(tab.reads, ['long.pdf', 'release.pdf', 'new.pdf'], 'the files of the first addition are still at hand');
+  assert.deepEqual(await outcome(added), ['complete', 5, 0, 5, []]);
+});
+
 test('documents the server could not read are named when the browser writes the opinion', async () => {
   const tab = await openInTab([goodDocs(1)[0], partlyRead, failing('release.pdf')]);
   const added = await addNewPdf(tab, { onServer: true, serverWrites: false });
