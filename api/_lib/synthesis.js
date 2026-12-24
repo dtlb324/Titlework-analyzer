@@ -1801,7 +1801,7 @@ export async function processSynthesisJob(jobId, options = {}) {
             status: resultStatus,
             finalTitleOpinion: validation.ok ? merged.text : '',
             warnings: warningsAccum,
-            failedDocuments: [...failedDocs, ...documentsLostWithSegments(failedSegments)],
+            failedDocuments: withDocumentsLostWithSegments(failedDocs, failedSegments),
             modelUsed: merged.model,
             inputTokens: tokensAccum.inputTokens,
             outputTokens: tokensAccum.outputTokens,
@@ -1823,7 +1823,7 @@ export async function processSynthesisJob(jobId, options = {}) {
               status: 'failed',
               finalTitleOpinion: '',
               warnings: [...warningsAccum, `final_merge_failed: ${lastError.errorType}`],
-              failedDocuments: await failedDocumentsForMerge(),
+              failedDocuments: withDocumentsLostWithSegments(await failedDocumentsForMerge(), failedSegments),
               modelUsed: config.model,
               inputTokens: tokensAccum.inputTokens,
               outputTokens: tokensAccum.outputTokens,
@@ -1845,7 +1845,7 @@ export async function processSynthesisJob(jobId, options = {}) {
           status: 'failed',
           finalTitleOpinion: '',
           warnings: failureWarnings,
-          failedDocuments: await failedDocumentsForMerge(),
+          failedDocuments: withDocumentsLostWithSegments(await failedDocumentsForMerge(), failedSegments),
           modelUsed: config.model,
           inputTokens: 0,
           outputTokens: 0,
@@ -1929,13 +1929,15 @@ async function collectFailedDocuments(store, jobId) {
 
 const LOST_SEGMENT_ERROR = 'synthesis_segment_failed';
 
-function documentsLostWithSegments(failedSegments) {
-  return failedSegments.flatMap(segment => (segment.documentIds || []).map((id, i) => ({
+function withDocumentsLostWithSegments(failedDocs, failedSegments) {
+  const alreadyListed = new Set(failedDocs.map(doc => doc.documentId));
+  const lost = failedSegments.flatMap(segment => (segment.documentIds || []).map((id, i) => ({
     documentId: id,
     filename: segment.filenames?.[i] || id,
     errorType: LOST_SEGMENT_ERROR,
     errorMessage: `Read, but left out of the opinion because part ${segment.segmentIndex + 1} of the synthesis failed.`,
   })));
+  return [...failedDocs, ...lost.filter(doc => !alreadyListed.has(doc.documentId))];
 }
 
 function segmentResultWarnings(segment) {

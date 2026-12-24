@@ -409,6 +409,9 @@ export function validateCreateDocumentInput(input) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) {
     return { valid: false, reason: 'Invalid document request body.' };
   }
+  if (String(input.fingerprint || '').trim().startsWith('continuation:')) {
+    return { valid: false, reason: 'fingerprint uses a reserved prefix.' };
+  }
   if (hasRawPayloadFields(input)) {
     return { valid: false, reason: 'Durable document metadata must not include raw document contents, base64 payloads, CSV text, abstracts, or title opinions.' };
   }
@@ -451,6 +454,9 @@ export function validateCreateDocumentInput(input) {
 export function validateCreateChunkInput(input) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) {
     return { valid: false, reason: 'Invalid chunk request body.' };
+  }
+  if (String(input.fingerprint || '').trim().startsWith('continuation:')) {
+    return { valid: false, reason: 'fingerprint uses a reserved prefix.' };
   }
   if (hasRawPayloadFields(input)) {
     return { valid: false, reason: 'Durable chunk metadata must not include raw document contents, base64 payloads, CSV text, abstracts, or title opinions.' };

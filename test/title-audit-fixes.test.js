@@ -5,7 +5,8 @@ import { disposeAll, jsonResponse, loadIndex, makeJobServer } from './helpers/br
 import { createPostgresJobStore } from '../api/_lib/jobs.js';
 import { parseStorageUrl, resolveReadableObject } from '../api/_lib/storage.js';
 import { processSynthesisJob, PARTIAL_SYNTHESIS_PROMPT } from '../api/_lib/synthesis.js';
-import { validateCreateJobInput, validatePatchJobInput } from '../api/_lib/validators.js';
+import { enqueueAbstractionJob, processAbstractionBatch } from '../api/_lib/queue.js';
+import { validateCreateChunkInput, validateCreateJobInput, validateCreateDocumentInput, validatePatchJobInput } from '../api/_lib/validators.js';
 
 const tests = [];
 const test = (name, fn) => tests.push({ name, fn });
@@ -35,7 +36,7 @@ async function addDocuments(jobId, docs, firstOrder = 0) {
   for (const doc of docs) {
     const row = await store.createDocument(jobId, {
       originalFilename: doc.name, mediaType: 'application/pdf', sizeBytes: 10, pageStart: null, pageEnd: null,
-      splitFrom: null, fingerprint: doc.name, checksumSha256: null, uploadStatus: 'pending',
+      splitFrom: null, fingerprint: doc.key || doc.name, checksumSha256: null, uploadStatus: 'pending',
     });
     for (const [i, spec] of doc.chunks.entries()) {
       const chunk = await store.createChunk(jobId, row.id, {
@@ -434,6 +435,160 @@ test('a carried failure can be read again from where the earlier job stored it',
   assert.throws(() => resolveReadableObject({ ...chunk, fingerprint: 'abc' }, config), /inside the job prefix/);
   const outside = 'ops/rate-limits/x.json';
   assert.throws(() => resolveReadableObject({ ...chunk, blobKey: outside, blobUrl: `gs://${config.bucket}/${outside}` }, config), 'only files in a job folder can be read');
+});
+
+const failing = (name, extra = {}) => ({ name, chunks: [{ fail: true }], ...extra });
+async function finishedSource(docs) {
+  const source = await seedJob(docs);
+  if (docs.some(d => d.chunks.some(c => c.text))) {
+    await processSynthesisJob(source.id, { store, modelClient: async () => reply(opinionCiting(1)) });
+  }
+  return source;
+}
+const openTarget = total => store.createJob({ subjectTract: 'T', contextNotes: '', totalDocuments: total });
+
+test('one upload cannot clear two unread documents that share a name and size', async () => {
+  const twins = [goodDocs(1)[0], failing('scan.pdf', { key: 'one' }), failing('scan.pdf', { key: 'two' })];
+  const source = await finishedSource(twins);
+  const upload = { filename: 'scan.pdf', sizeBytes: 10 };
+  const one = await openTarget(2);
+  assert.equal((await store.importContinuationAbstracts(one.id, source.id, { replacements: [upload] })).carriedDocuments, 2);
+  const both = await openTarget(3);
+  assert.equal((await store.importContinuationAbstracts(both.id, source.id, { replacements: [upload, upload] })).carriedDocuments, 0);
+});
+
+test('a re-upload replaces the old partial reading, even two jobs later', async () => {
+  const source = await finishedSource([goodDocs(1)[0], { name: 'long.pdf', chunks: [{ text: 'DOC TYPE: Old part' }, { fail: true }] }]);
+  const middle = await openTarget(2);
+  const first = await store.importContinuationAbstracts(middle.id, source.id);
+  assert.deepEqual([first.carriedDocuments, first.unreadDocuments], [0, 1], 'a partly read document is unread, not extra');
+  await store.updateJob(middle.id, { status: 'canceled' });
+  const last = await openTarget(2);
+  const second = await store.importContinuationAbstracts(last.id, middle.id, { replacements: [{ filename: 'long.pdf', sizeBytes: 10 }] });
+  assert.equal(second.unreadDocuments, 0);
+  assert.ok(!(await store.listDocumentAbstracts(last.id)).some(a => a.abstractText.includes('Old part')));
+});
+
+test('a source job with nothing read still passes on its failures', async () => {
+  const source = await finishedSource([failing('lost.pdf')]);
+  const target = await openTarget(1);
+  const imported = await store.importContinuationAbstracts(target.id, source.id);
+  assert.deepEqual([imported.imported, imported.carriedDocuments], [1, 1]);
+  assert.equal((await store.getJob(target.id)).totalDocuments, 2);
+});
+
+test('the worker finishes the opinion when only carried failures remain', async () => {
+  const source = await finishedSource([goodDocs(1)[0], failing('lost.pdf')]);
+  const target = await openTarget(2);
+  const imported = await store.importContinuationAbstracts(target.id, source.id);
+  const made = await addDocuments(target.id, [{ name: 'new.pdf', chunks: [{ text: 'DOC TYPE: Deed' }] }], imported.nextChunkOrder);
+  await store.finalizeUploads(target.id);
+  await readChunks(target.id, made);
+  await store.refreshAbstractionRollup(target.id);
+  assert.equal((await store.getJob(target.id)).status, 'synthesizing');
+  assert.ok((await store.listRunnableSynthesisJobIds(100)).includes(target.id));
+});
+
+test('the server never works on a job whose uploads were not finalized, however it is asked', async () => {
+  const job = await store.createJob({ subjectTract: 'T', contextNotes: '', totalDocuments: 1 });
+  await addDocuments(job.id, [{ name: 'only.pdf', chunks: [{ pending: true }] }]);
+  await store.updateJob(job.id, { status: 'abstracting' });
+  await assert.rejects(enqueueAbstractionJob(job.id, { store }), { statusCode: 409 });
+  await assert.rejects(processAbstractionBatch(job.id, { store }), { statusCode: 409 });
+  await store.updateJob(job.id, { status: 'synthesizing' });
+  await db.query("UPDATE document_chunks SET abstraction_status = 'completed' WHERE job_id = $1", [job.id]);
+  assert.ok(!(await store.listRunnableSynthesisJobIds(100)).includes(job.id));
+});
+
+test('a client cannot label its own upload as carried over', () => {
+  const file = { originalFilename: 'a.pdf', mediaType: 'application/pdf', sizeBytes: 10, chunkOrder: 0, fingerprint: 'continuation:job_x:chk_y' };
+  for (const validate of [validateCreateDocumentInput, validateCreateChunkInput]) {
+    assert.equal(validate(file).valid, false);
+    assert.equal(validate({ ...file, fingerprint: 'abc' }).valid, true);
+  }
+});
+
+test('documents lost with every segment are still named', async () => {
+  const { id } = await seedJob(goodDocs(2));
+  await processSynthesisJob(id, { store, config: { chunkSize: 1, maxAttempts: 1 }, modelClient: async () => {
+    throw Object.assign(new Error('bad request'), { status: 400 });
+  } });
+  const result = await store.getJobResult(id);
+  assert.equal(result.status, 'failed');
+  assert.deepEqual(result.failedDocuments.map(d => d.filename), ['deed-1.pdf', 'deed-2.pdf']);
+});
+
+// Runs Add Documents in the browser against a fake server. `imported` is the import reply; null makes the import fail.
+async function addWithStorage({ driver = 'server', imported = null, abstractsStatus = 200, prior = true }) {
+  const calls = [];
+  const server = makeJobServer();
+  const app = loadIndex({ fetchImpl: async (url, options = {}) => {
+    const path = String(url);
+    calls.push(`${options.method || 'GET'} ${path}`);
+    if (path === '/api/jobs/job_A') return jsonResponse(200, { job: { id: 'job_A', status: 'partial_failed', subjectTract: 'T', contextNotes: '', totalDocuments: 2, failedDocuments: 1 } });
+    if (path === '/api/jobs/job_A/abstracts') return jsonResponse(abstractsStatus, { abstracts: [], error: 'down' });
+    if (path.endsWith('/import-continuation')) return imported ? jsonResponse(200, imported) : jsonResponse(500, { error: 'import failed' });
+    return server.fetch(url, options);
+  } });
+  app.ctx.registerJobUploads = async () => { calls.push('REGISTER'); throw new Error('bucket went away'); };
+  app.ctx.OPINION = { role: 'assistant', kind: 'title-opinion', content: 'o', sourceJobId: 'job_A',
+    exportContext: { job: { id: 'job_A', failedDocuments: 1 }, result: driver === 'browser' ? { synthesisDriver: 'browser' } : {} } };
+  app.run(`conversationHistory = [{ role: 'user', content: 'x' }, OPINION];
+    documentAbstracts = ${prior ? "[{ filename: 'a.pdf', abstract: 'DOC TYPE: Deed' }]" : '[]'};
+    additionalFiles = [{ name: 'c.png', size: 4, type: 'image/png', data: 'AAAA' }];`);
+  app.ctx.hierarchicalSynthesis = async () => opinionCiting(1, 2);
+  await app.run('analyzeAdditional()');
+  const opinion = app.run('latestTitleOpinion()');
+  return { app, calls, saved: server.state.resultSaves.at(-1), job: opinion?.exportContext?.job };
+}
+
+test('falling back to the browser after an import keeps the unread documents', async () => {
+  const { calls, saved, job } = await addWithStorage({ imported: { imported: 2, carriedDocuments: 1, unreadDocuments: 1, nextChunkOrder: 2 } });
+  assert.ok(calls.includes('REGISTER'));
+  assert.equal(saved.status, 'partial_failed');
+  assert.deepEqual([job.completedDocuments, job.failedDocuments, job.totalDocuments], [2, 1, 3]);
+});
+
+for (const [label, options] of [['the earlier opinion was written in the browser', { driver: 'browser' }], ['the import fails', {}]]) {
+  test(`new files are never sent to the server alone when ${label}`, async () => {
+    const { calls, saved, job } = await addWithStorage(options);
+    assert.ok(!calls.includes('REGISTER'));
+    assert.equal(saved.status, 'partial_failed');
+    assert.deepEqual([job.completedDocuments, job.failedDocuments, job.totalDocuments], [2, 1, 3]);
+  });
+}
+
+test('adding documents stops when the earlier readings cannot be loaded', async () => {
+  const { app, calls, saved } = await addWithStorage({ prior: false, abstractsStatus: 500 });
+  assert.equal(saved, undefined);
+  assert.ok(!calls.includes('POST /api/jobs'));
+  assert.equal(app.run('additionalFiles.length'), 1);
+});
+
+test('a high-DPI re-read does not guess between files with the same name', () => {
+  const app = loadIndex({ fetchImpl: offline });
+  app.ctx.ABSTRACTS = [{ filename: 'scan.pdf', documentId: 'd1', abstract: 'GRANTOR: ILLEGIBLE - VERIFY MANUALLY' }];
+  const pdf = documentId => ({ name: 'scan.pdf', type: 'application/pdf', documentId, sourceFile: {} });
+  app.ctx.TWO = [pdf('x1'), pdf('x2')];
+  app.ctx.ONE = [pdf('x1')];
+  assert.equal(app.run('findHighDpiRereadCandidates(ABSTRACTS, TWO, { includeMissing: true }).length'), 0);
+  assert.equal(app.run('findHighDpiRereadCandidates(ABSTRACTS, ONE).length'), 1);
+});
+
+test('a job-page re-read starts from the newer browser readings', async () => {
+  const server = makeJobServer({ hooks: {
+    'GET /api/jobs/job_1/abstraction/status': async () => jsonResponse(200, { status: { failedChunks: [] } }),
+    'GET /api/jobs/job_1/abstracts': async () => jsonResponse(200, { abstracts: [{ sourceFilename: 'a.pdf', abstract: 'STALE', chunkId: 'c', documentId: 'd1' }] }),
+  } });
+  const app = loadIndex({ fetchImpl: server.fetch });
+  let used = null;
+  app.ctx.abstractPdfAsHighDpiImages = async () => ({ abstract: 'REREAD' });
+  app.ctx.hierarchicalSynthesis = async docs => { used = docs.map(d => d.abstract); return opinionCiting(1); };
+  app.run(`sessionSourceFilesByJob.set('job_1', [{ name: 'b.pdf', type: 'application/pdf', documentId: 'd2', sourceFile: {} }]);
+    sessionAbstractsByJob.set('job_1', [{ filename: 'a.pdf', documentId: 'd1', abstract: 'NEWER' }, { filename: 'b.pdf', documentId: 'd2', abstract: 'GRANTOR: ILLEGIBLE - VERIFY MANUALLY' }]);
+    rdLatestJob = { ...rdLatestJob, jobId: 'job_1', result: { synthesisDriver: 'browser' } };`);
+  await app.ctx.rereadJobPdfsAsHighDpi({ id: 'job_1', status: 'partial_failed', totalDocuments: 2 });
+  assert.deepEqual([...used], ['NEWER', 'REREAD']);
 });
 
 // --- run ---

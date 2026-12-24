@@ -87,6 +87,11 @@ async function refreshAbstractionRollup(store, jobId) {
   return await store.getJob(jobId);
 }
 
+// A job the browser runs can reach a later status without its uploads ever being finalized.
+function uploadsStillOpen(job) {
+  return ['created', 'uploading'].includes(job.status) || job.uploadsFinalizedAt === null;
+}
+
 export async function enqueueAbstractionJob(jobId, options = {}) {
   const store = options.store;
   if (!store) throw new Error('A job store is required to enqueue abstraction.');
@@ -99,7 +104,7 @@ export async function enqueueAbstractionJob(jobId, options = {}) {
   if (store.resetStaleProcessingChunks) {
     await store.resetStaleProcessingChunks(jobId, options.staleLeaseMs || DEFAULT_STALE_LEASE_MS);
   }
-  if (['created', 'uploading'].includes(job.status)) {
+  if (uploadsStillOpen(job)) {
     const error = new Error('Uploads must be finalized before starting server-side abstraction.');
     error.statusCode = 409;
     throw error;
@@ -180,7 +185,7 @@ export async function processAbstractionBatch(jobId, options = {}) {
     error.statusCode = 409;
     throw error;
   }
-  if (['created', 'uploading'].includes(initialJob.status)) {
+  if (uploadsStillOpen(initialJob)) {
     const error = new Error('Uploads must be finalized before processing abstraction.');
     error.statusCode = 409;
     throw error;
@@ -416,7 +421,7 @@ export async function enqueueSynthesisJob(jobId, options = {}) {
     error.statusCode = 409;
     throw error;
   }
-  if (['created', 'uploading'].includes(job.status)) {
+  if (uploadsStillOpen(job)) {
     const error = new Error('Uploads must be finalized before starting server-side synthesis.');
     error.statusCode = 409;
     throw error;

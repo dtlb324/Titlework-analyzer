@@ -380,7 +380,7 @@ function planSegment(segmentIndex, overrides = {}) {
 
 async function createPlannedJob(store, planId, segmentCount) {
   const job = await store.createJob({ subjectTract: 'Section 12, Block C-8', contextNotes: '', totalDocuments: segmentCount });
-  await pg.db.query(`UPDATE analysis_jobs SET status = 'synthesizing' WHERE id = $1`, [job.id]);
+  await pg.db.query(`UPDATE analysis_jobs SET status = 'synthesizing', uploads_finalized_at = now() WHERE id = $1`, [job.id]);
   const plan = await store.saveSynthesisPlan(job.id, {
     planId,
     segments: Array.from({ length: segmentCount }, (_, i) => planSegment(i)),

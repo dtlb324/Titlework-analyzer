@@ -580,7 +580,7 @@ test('synthesis enqueue and abstraction retry propagate update failures in every
     const fn = vm.runInNewContext(`${source.slice(start, end).replace('export ', '')}; ${name}`, {
       getJobOrThrow: store => store.getJob(), isJobCanceled: job => job.status === 'canceled',
       planJobSynthesis: async () => ({ plan: { planId: 'plan_test' } }),
-      getAbstractionSnapshot: async () => ({}), publicSynthesisStatus: status => status,
+      uploadsStillOpen: () => false, getAbstractionSnapshot: async () => ({}), publicSynthesisStatus: status => status,
       isInvalidJobStatusTransition, DEFAULT_STALE_LEASE_MS: 1000, nowIso: () => 'test-time',
     });
     for (const status of statuses) {
