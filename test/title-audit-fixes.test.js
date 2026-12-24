@@ -1389,7 +1389,12 @@ test('the headline never rounds an open interest up to 100%', () => {
   const open = { owners: [], defects: [], sections: [], summary: '', stats: stats([{ value: 0.9996, name: 'A' }, { value: 0.0004, name: 'B', interest: '1/2500', unreconciled: true }]) };
   assert.equal(open.stats.reconciledPct, 99.9);
   app.ctx.PARSED = open;
-  assert.match(app.run('rdReconciledKpi(PARSED).sub.join(" ")'), /^0\.1% open B 1\/2500$/);
+  const sub = () => app.run('rdReconciledKpi(PARSED).sub.join(" ")');
+  assert.equal(sub(), 'Less than 0.1% open B 1/2500');
+  app.ctx.PARSED = { ...open, stats: stats([{ value: 0.3333 }, { value: 0.3333 }, { value: 0.3333 }]) };
+  assert.equal(sub(), 'Less than 0.1% open');
+  app.ctx.PARSED = { ...open, stats: stats([{ value: 0.998 }]) };
+  assert.equal(sub(), '0.2% open');
 });
 
 function pdfApp() {
@@ -1439,6 +1444,25 @@ test('a job without a name or tract still gets one clean PDF file name', () => {
   app.run("downloadPDF({ rootElement: document.getElementById('jobResults'), tractOverride: 'Job dddddddd' })");
   assert.match(saved[0], /^Title-Analysis-Job-dddddddd-\d{4}-\d\d-\d\d\.pdf$/);
   assert.ok(!text().includes('LEGAL DESCRIPTION'));
+
+  // The name happens to contain the ID, and the form holds another job's tract.
+  app.run("downloadPDF({ rootElement: document.getElementById('jobResults'), tractOverride: 'Tract dddddddd' })");
+  assert.match(saved[1], /^Title-Analysis-Tract-dddddddd-dddddddd-/);
+  app.getEl('tractDescription').value = 'DRAFT FOR ANOTHER JOB';
+  app.run(`conversationHistory = [{ role: 'assistant', kind: 'title-opinion', content: 'o', exportContext: homeRunExportContext('job_eeeeeeee-5', '', 1, 1, 0, { status: 'complete' }) }]`);
+  app.run('downloadPDF()');
+  assert.match(saved[2], /^Title-Analysis-eeeeeeee-/);
+});
+
+test('the tract heading is never left alone at the bottom of a page', () => {
+  for (let count = 20; count < 60; count++) {
+    const { app, pages } = pdfApp();
+    app.ctx.WARNINGS = Array.from({ length: count }, (_, i) => `warning ${i}`);
+    app.run("rdLatestJob = { jobId: 'job_f', job: { id: 'job_f', status: 'complete', subjectTract: 'SE/4 Section 14' }, result: { warnings: WARNINGS } }");
+    app.run("downloadPDF({ rootElement: document.getElementById('jobResults'), tractOverride: 'x' })");
+    const at = pages.findIndex(p => p.text === 'LEGAL DESCRIPTION');
+    assert.equal(pages[at + 1].text, 'SE/4 Section 14', `${count} warnings`);
+  }
 });
 
 test('a long tract is printed whole, and characters the PDF cannot show are reported', () => {

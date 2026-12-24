@@ -2329,6 +2329,7 @@ function rdOpinionStats(p) {
     summaryClaim,
     overReconciled: total > 1 + 1e-6 && !unreadable.length ? Math.round((total - unrec) * 1e8) / 1e8 : null,
     decimalTotal: Math.round(total * 1e8) / 1e8,
+    openShare: Math.max(0, 1 - (total - unrec)),
     sumState: !owners.length || unreadable.length ? 'unknown' : Math.abs(total - 1) <= 1e-6 ? 'whole' : total < 1 ? 'under' : 'over',
     unreconciledOwners: owners.filter(o => o.unreconciled && o.value > 0),
     ownerCount: owners.length,
@@ -2438,7 +2439,8 @@ function rdReconciledKpi(p) {
   const openDefects = st.defectCount ? rdPlural(st.defectCount, 'defect') + ' open' : prose ? 'defects listed as text' : st.defectsState === 'unknown' ? 'defects section is empty' : '';
   const openParts = pct => {
     const open = Math.max(0, Math.round((100 - pct) * 10) / 10);
-    if (open > 0) return [`${rdFmtPct(open)} open`, ...st.unreconciledOwners.slice(0, 2).map(o => `${esc(o.name)} ${esc(o.interest || o.decimal)}`)];
+    const sliver = pct === computed && st.openShare < 0.001;
+    if (open > 0) return [`${sliver ? 'Less than 0.1%' : rdFmtPct(open)} open`, ...st.unreconciledOwners.slice(0, 2).map(o => `${esc(o.name)} ${esc(o.interest || o.decimal)}`)];
     return [defects ? `All listed interest reconciled · ${esc(openDefects)}` : 'All listed interest reconciled'];
   };
   const tone = pct => (pct === 100 && defects ? '' : 'teal');
@@ -7940,6 +7942,7 @@ function downloadPDF(options = {}) {
   }
 
   if (tractText) {
+    if (y + 12 > pageH() - margin) startPage('portrait');
     addText('LEGAL DESCRIPTION', 8.5, true, [184, 99, 30], 0);
     addText(tractText, 8.5, false, [74, 60, 40], 0);
     y += 4;
@@ -8005,11 +8008,11 @@ function downloadPDF(options = {}) {
   const date = new Date().toISOString().slice(0, 10);
   const name = typeof options.tractOverride === 'string'
     ? options.tractOverride.trim()
-    : jobTract || document.getElementById('tractDescription')?.value?.trim() || '';
+    : exportCtx ? jobTract : document.getElementById('tractDescription')?.value?.trim() || '';
   const label = name.replace(/[^a-zA-Z0-9]/g, '-').slice(0, 30);
   // Jobs can share a name, so the job ID keeps their files apart.
   const jobId = shortJobId(exportCtx?.job?.id);
-  const filename = ['Title-Analysis', label, label.includes(jobId) ? '' : jobId, date].filter(Boolean).join('-') + '.pdf';
+  const filename = ['Title-Analysis', label, name === `Job ${jobId}` ? '' : jobId, date].filter(Boolean).join('-') + '.pdf';
 
   doc.save(filename);
   return true;
