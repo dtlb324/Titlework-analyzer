@@ -4473,12 +4473,35 @@ function failedDocumentsForJob(failedCount, completedCount, totalDocuments) {
   return Math.min(failed, Math.max(0, total - completed));
 }
 
-async function importContinuationAbstracts(jobId, sourceJobId) {
+async function importContinuationAbstracts(jobId, sourceJobId, newFiles = []) {
   const data = await durableJsonFetch(`/api/jobs/${encodeURIComponent(jobId)}/import-continuation`, {
     method: 'POST',
-    body: JSON.stringify({ sourceJobId }),
+    body: JSON.stringify({
+      sourceJobId,
+      replacements: newFiles.map(f => ({ filename: f.splitFrom || f.name, sizeBytes: f.originalSizeBytes || f.size || 0 })),
+    }),
   });
   return data;
+}
+
+function latestTitleOpinion() {
+  return conversationHistory.findLast(m => m.role === 'assistant' && m.kind === 'title-opinion') || null;
+}
+
+// The server copy of a browser-written opinion lacks the pages this tab read, so it cannot seed a new job.
+function canImportFromServer(opinion = latestTitleOpinion()) {
+  return !opinion || Boolean(opinion.sourceJobId && opinion.exportContext?.result?.synthesisDriver !== 'browser');
+}
+
+async function unreadFromEarlierRun(sourceJobId) {
+  const opinion = latestTitleOpinion();
+  let count = failedDocumentCount(opinion?.exportContext?.job?.failedDocuments);
+  if (!opinion && sourceJobId) {
+    const r = await fetchApiJson(`/api/jobs/${encodeURIComponent(sourceJobId)}`, { method: 'GET', headers: getJobHeaders() }, isJobPayloadFor(sourceJobId));
+    if (r.kind !== 'ok') return { count: 0, warnings: ['Could not check whether the earlier run left documents unread.'] };
+    count = failedDocumentCount(r.data.job.failedDocuments);
+  }
+  return { count, warnings: count ? [`${count} document(s) failed in the earlier run and were omitted from browser synthesis.`] : [] };
 }
 
 function getContinuationSourceJobId() {
@@ -6976,7 +6999,8 @@ async function analyzeAdditional(additionalOptions = {}) {
   const sourceJobId = getContinuationSourceJobId();
   const priorCount = priorAbstracts.length;
   const newFiles = additionalFiles.slice();
-  const totalAfter = priorCount + newFiles.length;
+  let totalAfter = priorCount + newFiles.length;
+  let earlierUnread = { count: 0, warnings: [] };
   const hasRenderedPages = newFiles.some(f => Array.isArray(f.renderedPages) && f.renderedPages.length);
   const skipDurableUpload = Boolean(additionalOptions.skipDurableUpload || hasRenderedPages);
 
@@ -7018,10 +7042,11 @@ async function analyzeAdditional(additionalOptions = {}) {
   updateProgress(0, skipDurableUpload ? 'Preparing high-DPI page images...' : 'Checking durable file storage...', null);
   let importedContinuation = false;
   let chunkOrderOffset = 0;
-  if (!skipDurableUpload && sourceJobId && sourceJobId !== job.id) {
+  if (!skipDurableUpload && sourceJobId && sourceJobId !== job.id && canImportFromServer()) {
     try {
-      const imported = await importContinuationAbstracts(job.id, sourceJobId);
+      const imported = await importContinuationAbstracts(job.id, sourceJobId, newFiles);
       importedContinuation = (imported.imported || 0) > 0;
+      totalAfter += imported.carriedDocuments || 0;
       chunkOrderOffset = Number.isInteger(imported.nextChunkOrder)
         ? imported.nextChunkOrder
         : (imported.imported || 0);
@@ -7029,6 +7054,7 @@ async function analyzeAdditional(additionalOptions = {}) {
       showError(`Could not import prior job abstracts (${importErr.message}); combining in-browser for synthesis.`);
     }
   }
+  if (!importedContinuation) earlierUnread = await unreadFromEarlierRun(sourceJobId);
   const uploadRegistration = skipDurableUpload
     ? { durable: false }
     : await registerJobUploads(job.id, newFiles, { chunkOrderOffset }).catch(err => ({
@@ -7127,6 +7153,7 @@ async function analyzeAdditional(additionalOptions = {}) {
     allAbstracts = groupAbstractsBySourceDocument([...priorAbstracts, ...newAbstracts]);
   }
   sessionAbstractsByJob.set(job.id, allAbstracts.slice());
+  serverAbstractionFailedCount += earlierUnread.count;
 
   const addedAbstractCount = (usedServerAbstraction && importedContinuation)
     ? Math.max(0, allAbstracts.length - priorCount)
@@ -7189,13 +7216,15 @@ async function analyzeAdditional(additionalOptions = {}) {
         });
       }, run);
       if (isAnalysisCanceled(run)) return;
-      const browserResultStatus = serverAbstractionFailedCount ? 'partial_failed' : 'complete';
+      const unreadNow = serverAbstractionFailedCount - earlierUnread.count;
+      const omitted = [
+        ...(unreadNow ? [`${unreadNow} abstraction chunk(s) failed and were omitted from browser synthesis.`] : []),
+        ...earlierUnread.warnings,
+      ];
       exportResult = {
-        status: browserResultStatus,
+        status: omitted.length ? 'partial_failed' : 'complete',
         finalTitleOpinion: synthesis,
-        warnings: serverAbstractionFailedCount
-          ? [`${serverAbstractionFailedCount} abstraction chunk(s) failed and were omitted from browser synthesis.`]
-          : [],
+        warnings: omitted,
         failedDocuments: [],
         modelUsed: SYNTHESIS_MODEL,
         synthesisDriver: 'browser',

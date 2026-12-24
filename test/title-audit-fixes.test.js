@@ -268,6 +268,38 @@ test('uploading the same failed file again replaces the carried failure', async 
   assert.equal((await store.listFailedChunks(target.id)).length, 0);
 });
 
+const lastOpinion = (sourceJobId, failedDocuments, synthesisDriver) => ({
+  role: 'assistant', kind: 'title-opinion', content: 'opinion', sourceJobId,
+  exportContext: { job: { failedDocuments }, result: { warnings: [], failedDocuments: [], ...(synthesisDriver ? { synthesisDriver } : {}) } },
+});
+
+async function addOneDocument(opinion) {
+  const server = makeJobServer();
+  const app = loadIndex({ fetchImpl: async (url, options) => (
+    String(url).includes('/api/blob/upload') ? jsonResponse(503, { error: 'no bucket' }) : server.fetch(url, options)
+  ) });
+  app.ctx.OPINION = opinion;
+  app.run(`conversationHistory = [{ role: 'user', content: 'x' }, OPINION];
+    documentAbstracts = [{ filename: 'a.pdf', abstract: 'DOC TYPE: Deed' }, { filename: 'b.pdf', abstract: 'DOC TYPE: Deed' }];
+    additionalFiles = [{ name: 'c.png', size: 4, type: 'image/png', data: 'AAAA' }];`);
+  app.ctx.hierarchicalSynthesis = async () => opinionCiting(1, 2, 3);
+  await app.run('analyzeAdditional()');
+  return server;
+}
+
+test('a browser-written addition remembers the earlier unread documents', async () => {
+  const server = await addOneDocument(lastOpinion(null, 1, 'browser'));
+  const saved = server.state.resultSaves.at(-1);
+  assert.equal(saved.status, 'partial_failed');
+  assert.match(saved.warnings.join(' '), /1 document\(s\) failed in the earlier run/);
+});
+
+test('an opinion written in the browser is never replaced by an older server copy', async () => {
+  const app = loadIndex({ fetchImpl: offline });
+  app.ctx.CASES = [lastOpinion('job_old', 0), lastOpinion(null, 0, 'browser'), lastOpinion('job_old', 0, 'browser')];
+  assert.deepEqual([...app.run('CASES.map(o => canImportFromServer(o))')], [true, false, false]);
+});
+
 // --- run ---
 for (const { name, fn } of tests) {
   try {

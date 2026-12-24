@@ -519,7 +519,7 @@ test('analyzeAdditional uses durable upload and server abstraction when storage 
   assert(script.includes('async function importContinuationAbstracts'), 'Missing continuation import helper');
   assert(script.includes('registerJobUploads(job.id, newFiles, { chunkOrderOffset })'), 'Additional analysis should offset new docs after imported priors');
   assert(script.includes('runServerDocumentAbstraction(job.id, newFiles'), 'Additional analysis should prefer server abstraction');
-  assert(script.includes('importContinuationAbstracts(job.id, sourceJobId)'), 'Additional analysis should import prior server abstracts');
+  assert(script.includes('importContinuationAbstracts(job.id, sourceJobId, newFiles)'), 'Additional analysis should import prior server abstracts');
   assert(script.includes('importedContinuation'), 'Additional analysis should track continuation import success');
 });
 
