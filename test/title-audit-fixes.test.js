@@ -300,6 +300,42 @@ test('an opinion written in the browser is never replaced by an older server cop
   assert.deepEqual([...app.run('CASES.map(o => canImportFromServer(o))')], [true, false, false]);
 });
 
+async function rereadWithFailedChunks({ readable }) {
+  const server = makeJobServer({ hooks: {
+    'GET /api/jobs/job_1/abstraction/status': async () => jsonResponse(200, { status: { total: 2, completed: 1, failed: 1, failedChunks: [
+      { id: 'c2', documentId: 'doc_1', originalFilename: 'deed.pdf', pageStart: 4, pageEnd: 6, errorMessage: 'unreadable' },
+    ] } }),
+    'GET /api/jobs/job_1/abstracts': async () => jsonResponse(200, { abstracts: [
+      { sourceFilename: 'deed.pdf', abstract: 'DOC TYPE: Deed', chunkId: 'c1', documentId: 'doc_1', chunkOrder: 0, pageStart: 1, pageEnd: 3 },
+      { sourceFilename: 'other.pdf', abstract: 'GRANTOR: ILLEGIBLE - VERIFY MANUALLY', chunkId: 'c3', documentId: 'doc_2', chunkOrder: 2 },
+    ] }),
+  } });
+  const app = loadIndex({ fetchImpl: server.fetch });
+  const read = [];
+  app.ctx.abstractPdfAsHighDpiImages = async file => { read.push(file.name); return { abstract: 'DOC TYPE: Deed\nGRANTOR: A' }; };
+  app.ctx.hierarchicalSynthesis = async () => opinionCiting(1, 2);
+  app.ctx.FILES = [
+    ...(readable ? [{ name: 'deed.pdf', type: 'application/pdf', documentId: 'doc_1', sourceFile: {} }] : []),
+    { name: 'other.pdf', type: 'application/pdf', documentId: 'doc_2', sourceFile: {} },
+  ];
+  app.run("sessionSourceFilesByJob.set('job_1', FILES)");
+  await app.ctx.rereadJobPdfsAsHighDpi({ id: 'job_1', status: 'partial_failed', totalDocuments: 2, failedDocuments: 1 });
+  return { read, saved: server.state.resultSaves.at(-1) };
+}
+
+test('a high-DPI re-read covers documents with some unread pages', async () => {
+  const { read, saved } = await rereadWithFailedChunks({ readable: true });
+  assert.deepEqual(read, ['deed.pdf', 'other.pdf']);
+  assert.equal(saved.status, 'complete');
+});
+
+test('a high-DPI re-read reports pages it could not reach', async () => {
+  const { read, saved } = await rereadWithFailedChunks({ readable: false });
+  assert.deepEqual(read, ['other.pdf']);
+  assert.equal(saved.status, 'partial_failed');
+  assert.deepEqual(saved.failedDocuments.map(d => d.originalFilename), ['deed.pdf']);
+});
+
 // --- run ---
 for (const { name, fn } of tests) {
   try {

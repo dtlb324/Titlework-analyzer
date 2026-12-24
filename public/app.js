@@ -5893,7 +5893,7 @@ async function abstractPdfAsHighDpiImages(file, globalStartIdx = 0) {
   };
 }
 
-function findHighDpiRereadCandidates(abstractList, fileList, { includeMissing = false } = {}) {
+function findHighDpiRereadCandidates(abstractList, fileList, { includeMissing = false, unreadDocumentIds = new Set() } = {}) {
   const sourcePdfs = [];
   const seenKeys = new Set();
   for (const file of fileList || []) {
@@ -5924,7 +5924,7 @@ function findHighDpiRereadCandidates(abstractList, fileList, { includeMissing = 
       usedIndices.add(idx);
       const item = abstracts[idx];
       const text = String(item.abstract || item.abstractText || '');
-      if (hasKeyIllegibleMarker(text)) {
+      if (hasKeyIllegibleMarker(text) || unreadDocumentIds.has(item.documentId)) {
         candidates.push({
           file,
           abstractIndex: idx,
@@ -6143,7 +6143,11 @@ async function rereadJobPdfsAsHighDpi(job) {
       rawAbstracts = sessionAbstractsByJob.get(job.id) || [];
     }
     const mergedAbstracts = groupAbstractsBySourceDocument(rawAbstracts);
-    const candidates = findHighDpiRereadCandidates(mergedAbstracts, sourceFiles, { includeMissing: true });
+    const failedChunks = await fetchServerAbstractionStatus(job.id)
+      .then(data => data?.status?.failedChunks || [])
+      .catch(() => null);
+    const unreadDocumentIds = new Set((failedChunks || []).map(chunk => chunk.documentId));
+    const candidates = findHighDpiRereadCandidates(mergedAbstracts, sourceFiles, { includeMissing: true, unreadDocumentIds });
     if (!candidates.length) {
       jobActionError = { jobId: job.id, text: 'No illegible or failed PDF documents were found to re-read.' };
       renderJobActionError(job.id);
@@ -6152,11 +6156,12 @@ async function rereadJobPdfsAsHighDpi(job) {
     for (const candidate of candidates) {
       const idx = candidate.abstractIndex >= 0 ? candidate.abstractIndex : mergedAbstracts.length;
       const reread = await abstractPdfAsHighDpiImages(candidate.file, idx);
+      if (!reread.abstract.trim()) continue;
       const updatedEntry = {
         filename: candidate.filename,
         sourceFilename: candidate.filename,
         sourceDocumentKey: candidate.file.sourceDocumentKey || null,
-        documentId: candidate.file.documentId || null,
+        documentId: candidate.file.documentId || mergedAbstracts[candidate.abstractIndex]?.documentId || null,
         abstract: reread.abstract,
       };
       if (candidate.abstractIndex >= 0) {
@@ -6164,7 +6169,12 @@ async function rereadJobPdfsAsHighDpi(job) {
       } else {
         mergedAbstracts.push(updatedEntry);
       }
+      const rereadDocumentId = candidate.abstractIndex >= 0
+        ? mergedAbstracts[candidate.abstractIndex].documentId
+        : candidate.file.documentId;
+      unreadDocumentIds.delete(rereadDocumentId);
     }
+    const unreadChunks = (failedChunks || []).filter(chunk => unreadDocumentIds.has(chunk.documentId));
     sessionAbstractsByJob.set(job.id, mergedAbstracts.slice());
     if (isHomeRunJob(job.id)) {
       documentAbstracts = mergedAbstracts.slice();
@@ -6173,7 +6183,8 @@ async function rereadJobPdfsAsHighDpi(job) {
     const ctx = job.contextNotes || '';
     const synthesis = await hierarchicalSynthesis(mergedAbstracts, tract, ctx, () => {});
     const totalDocs = job.totalDocuments || sourceFiles.length || mergedAbstracts.length;
-    const remainingFailed = Math.max(0, totalDocs - mergedAbstracts.length);
+    const remainingFailed = Math.max(0, totalDocs - mergedAbstracts.length, unreadDocumentIds.size);
+    const statusUnknown = failedChunks === null;
     const reopened = await reopenJobForBrowserResult(
       job.id,
       job.status,
@@ -6183,12 +6194,17 @@ async function rereadJobPdfsAsHighDpi(job) {
     );
     try {
       await saveBrowserJobResult(job.id, {
-        status: remainingFailed ? 'partial_failed' : 'complete',
+        status: remainingFailed || statusUnknown ? 'partial_failed' : 'complete',
         finalTitleOpinion: synthesis,
-        warnings: remainingFailed
-          ? [`${remainingFailed} document(s) failed and were omitted from browser synthesis.`]
-          : [],
-        failedDocuments: [],
+        warnings: [
+          ...(remainingFailed ? [`${remainingFailed} document(s) failed and were omitted from browser synthesis.`] : []),
+          ...(statusUnknown ? ['Could not check whether every page was read.'] : []),
+        ],
+        failedDocuments: unreadChunks.map(chunk => ({
+          documentId: chunk.documentId,
+          originalFilename: chunk.originalFilename,
+          errorMessage: chunk.errorMessage,
+        })),
         modelUsed: SYNTHESIS_MODEL,
         synthesisDriver: 'browser',
       });
