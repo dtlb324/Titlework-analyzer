@@ -503,7 +503,7 @@ async function pgliteJobWithPendingChunk(pg, store, status) {
   const fingerprint = `fp_${status}_${job.id}`;
   const doc = await store.createDocument(job.id, { originalFilename: 'deed.pdf', mediaType: 'application/pdf', sizeBytes: 10, uploadStatus: 'uploaded', fingerprint });
   await store.createChunk(job.id, doc.id, { chunkOrder: 0, originalFilename: 'deed.pdf', mediaType: 'application/pdf', sizeBytes: 10, uploadStatus: 'uploaded', fingerprint });
-  await pg.db.query('UPDATE analysis_jobs SET status = $2 WHERE id = $1', [job.id, status]);
+  await pg.db.query("UPDATE analysis_jobs SET status = $2, uploads_finalized_at = CASE WHEN $2 IN ('created', 'uploading') THEN NULL ELSE now() END WHERE id = $1", [job.id, status]);
   return job.id;
 }
 

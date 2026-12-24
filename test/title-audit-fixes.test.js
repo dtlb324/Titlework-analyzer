@@ -354,6 +354,15 @@ test('documents lost with a failed segment are named and not counted as analyzed
   assert.match(app.run('JSON.stringify(rdCompletenessNotices(JOB, RESULT))'), /Not reflected in this opinion: deed-1\.pdf, deed-2\.pdf\./);
 });
 
+test('the worker never picks up a job whose uploads were not finalized', async () => {
+  const job = await store.createJob({ subjectTract: 'T', contextNotes: '', totalDocuments: 2 });
+  await addDocuments(job.id, [{ name: 'only.pdf', chunks: [{ pending: true }] }]);
+  await store.updateJob(job.id, { status: 'abstracting' });
+  assert.ok(!(await store.listRunnableAbstractionJobIds(100)).includes(job.id));
+  const ready = await seedJob([{ name: 'a.pdf', chunks: [{ pending: true }] }]);
+  assert.ok((await store.listRunnableAbstractionJobIds(100)).includes(ready.id));
+});
+
 // --- run ---
 for (const { name, fn } of tests) {
   try {

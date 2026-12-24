@@ -1085,6 +1085,7 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
         FROM document_chunks dc
         INNER JOIN analysis_jobs j ON j.id = dc.job_id
         WHERE j.status = ANY(${ABSTRACTION_RUNNABLE_STATUSES}::text[])
+          AND j.uploads_finalized_at IS NOT NULL
           AND dc.upload_status = 'uploaded'
           AND (
             dc.abstraction_status = 'pending'
