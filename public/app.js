@@ -3043,7 +3043,7 @@ async function submitJobFollowup(job, result, questionOverride) {
     } else if (r.kind === 'server' && r.status === 503) {
       showError(`Server follow-up unavailable (${apiErrorText(r, `HTTP ${r.status}`)}); using browser fallback.`);
       const priorPairs = jobFollowupHistoryByJob.get(job.id) || [];
-      answer = await callBackend(buildFollowupMessages(q, result.finalTitleOpinion, priorPairs), SYNTHESIS_PROMPT, {
+      answer = await callBackend(buildFollowupMessages(q, result.finalTitleOpinion, priorPairs, result), SYNTHESIS_PROMPT, {
         model: SYNTHESIS_MODEL,
         max_tokens: SYNTHESIS_MAX_TOKENS,
         phase: 'followup',
@@ -6788,7 +6788,19 @@ async function runStagedAnalysis(files, runOptions = {}) {
   }
 }
 
-function buildFollowupMessages(question, titleOpinionOverride = null, priorPairs = null) {
+function followupLimitations(result) {
+  const names = [...new Set((result?.failedDocuments || []).map(d => d?.filename || d?.originalFilename || d?.name).filter(Boolean))];
+  const lines = [
+    ...(names.length ? [`Documents not reflected in this opinion: ${names.join(', ')}.`] : []),
+    ...(result?.warnings || []).map(String).filter(w => !w.startsWith('synthesis_driver:')),
+  ];
+  return lines.length
+    ? `## Known Limits Of This Opinion\n\n${lines.map(line => `- ${line}`).join('\n')}\n\nSay so when one of these limits affects the answer.\n\n`
+    : '';
+}
+
+function buildFollowupMessages(question, titleOpinionOverride = null, priorPairs = null, resultOverride = null) {
+  const limitations = followupLimitations(resultOverride || latestTitleOpinion()?.exportContext?.result);
   const titleOpinion = titleOpinionOverride || conversationHistory
     .slice()
     .reverse()
@@ -6804,7 +6816,7 @@ function buildFollowupMessages(question, titleOpinionOverride = null, priorPairs
   for (let turns = FOLLOWUP_HISTORY_TURNS; turns >= 0; turns--) {
     const recent = turns === 0 ? [] : followupOnly.slice(-turns * 2);
     const recentText = recent.map(m => `${m.role === 'user' ? 'User' : 'Assistant'}: ${m.content}`).join('\n\n');
-    const content = `Use the completed title opinion below to answer the landman's follow-up question. Do not rely on the original raw document abstracts unless they are quoted in the title opinion. If the answer requires checking source documents, say so clearly.\n\n## Completed Title Opinion\n\n${titleOpinion}\n\n${recentText ? `## Recent Follow-up Context\n\n${recentText}\n\n` : ''}## Follow-up Question\n\n${question}`;
+    const content = `Use the completed title opinion below to answer the landman's follow-up question. Do not rely on the original raw document abstracts unless they are quoted in the title opinion. If the answer requires checking source documents, say so clearly.\n\n## Completed Title Opinion\n\n${titleOpinion}\n\n${recentText ? `## Recent Follow-up Context\n\n${recentText}\n\n` : ''}${limitations}## Follow-up Question\n\n${question}`;
     const messages = [{ role: 'user', content }];
     if (estimateRequestBytes(SYNTHESIS_MODEL, SYNTHESIS_MAX_TOKENS, SYNTHESIS_PROMPT, messages) <= REQUEST_ENVELOPE_SAFE_BYTES) {
       return messages;
@@ -6815,7 +6827,7 @@ function buildFollowupMessages(question, titleOpinionOverride = null, priorPairs
     const trimmedOpinion = titleOpinion.slice(0, keepChars);
     const messages = [{
       role: 'user',
-      content: `Use this truncated title opinion to answer the follow-up. If the truncation removes facts needed to answer safely, ask the user to rerun or narrow the question.\n\n## Title Opinion\n\n${trimmedOpinion}\n\n## Follow-up Question\n\n${question}`,
+      content: `Use this truncated title opinion to answer the follow-up. If the truncation removes facts needed to answer safely, ask the user to rerun or narrow the question.\n\n## Title Opinion\n\n${trimmedOpinion}\n\n${limitations}## Follow-up Question\n\n${question}`,
     }];
     if (estimateRequestBytes(SYNTHESIS_MODEL, SYNTHESIS_MAX_TOKENS, SYNTHESIS_PROMPT, messages) <= REQUEST_ENVELOPE_SAFE_BYTES) {
       return messages;
@@ -6824,7 +6836,7 @@ function buildFollowupMessages(question, titleOpinionOverride = null, priorPairs
   }
   return [{
     role: 'user',
-    content: `The prior title opinion is too large to include safely in this follow-up request. Ask the user to narrow the question or rerun a smaller analysis.\n\n## Follow-up Question\n\n${question}`,
+    content: `The prior title opinion is too large to include safely in this follow-up request. Ask the user to narrow the question or rerun a smaller analysis.\n\n${limitations}## Follow-up Question\n\n${question}`,
   }];
 }
 

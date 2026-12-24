@@ -2035,13 +2035,26 @@ function truncateForBudget(text, maxBytes) {
   return text.slice(0, lo);
 }
 
+function followupLimitations(result) {
+  const names = [...new Set((result?.failedDocuments || []).map(d => d?.filename || d?.originalFilename || d?.name).filter(Boolean))];
+  const lines = [
+    ...(names.length ? [`Documents not reflected in this opinion: ${names.join(', ')}.`] : []),
+    ...(result?.warnings || []).map(String).filter(w => !w.startsWith('synthesis_driver:')),
+  ];
+  return lines.length
+    ? `## Known Limits Of This Opinion\n\n${lines.map(line => `- ${line}`).join('\n')}\n\nSay so when one of these limits affects the answer.\n\n`
+    : '';
+}
+
 export function buildFollowupMessages({
   question,
   finalTitleOpinion,
   recentTurns = [],
   retrievedAbstracts = [],
+  result = null,
   configOverrides = {},
 }) {
+  const limitations = followupLimitations(result);
   const config = getSynthesisConfig(configOverrides);
   const safeOpinion = String(finalTitleOpinion || '');
   let truncationWarning = null;
@@ -2055,7 +2068,7 @@ export function buildFollowupMessages({
       `## Completed Title Opinion\n\n${opinion}\n\n` +
       (recentText ? `## Recent Follow-up Context\n\n${recentText}\n\n` : '') +
       (abstractBlock ? `## Source Excerpts (verification only)\n\n${abstractBlock}\n\n` : '') +
-      `## Follow-up Question\n\n${question}`;
+      `${limitations}## Follow-up Question\n\n${question}`;
     return [{ role: 'user', content }];
   }
 
@@ -2089,7 +2102,7 @@ export function buildFollowupMessages({
   return {
     messages: [{
       role: 'user',
-      content: `${truncationWarning}\n\n## Follow-up Question\n\n${question}`,
+      content: `${truncationWarning}\n\n${limitations}## Follow-up Question\n\n${question}`,
     }],
     truncationWarning,
   };
@@ -2122,6 +2135,7 @@ export async function answerFollowupQuestion(jobId, question, options = {}) {
       ? priorMessages.slice(-config.followupHistoryTurns).map(m => ({ question: m.question, answer: m.answer }))
       : [],
     retrievedAbstracts: [],
+    result,
     configOverrides: options.config || {},
   });
   const payloadBytes = estimateRequestBytes(config.model, config.maxTokens, FOLLOWUP_PROMPT, messages);

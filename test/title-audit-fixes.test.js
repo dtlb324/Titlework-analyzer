@@ -926,6 +926,21 @@ test('a refused or cut-off reply is an error, not an answer', async () => {
   await assert.rejects(app.run("callBackend([{ role: 'user', content: 'x' }], 'system', {})"), /Output truncated/);
 });
 
+test('follow-up questions tell the model what the opinion left out', async () => {
+  const { buildFollowupMessages } = await import('../api/_lib/synthesis.js');
+  const result = { warnings: ['synthesis_driver:browser', 'Check a.pdf against the source: fraction_mismatch.'], failedDocuments: [{ filename: 'release.pdf' }] };
+  const server = buildFollowupMessages({ question: 'Is the lien released?', finalTitleOpinion: 'opinion', result }).messages[0].content;
+  const app = loadIndex({ fetchImpl: offline });
+  app.ctx.RESULT = result;
+  const browser = app.run("buildFollowupMessages('Is the lien released?', 'opinion', [], RESULT)[0].content");
+  for (const content of [server, browser]) {
+    assert.ok(content.includes('Documents not reflected in this opinion: release.pdf.'));
+    assert.ok(content.includes('Check a.pdf against the source: fraction_mismatch.'));
+    assert.ok(!content.includes('synthesis_driver'));
+    assert.ok(content.endsWith('## Follow-up Question\n\nIs the lien released?'));
+  }
+});
+
 // --- run ---
 for (const { name, fn } of tests) {
   try {
