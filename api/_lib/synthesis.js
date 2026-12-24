@@ -226,6 +226,7 @@ READABILITY RULES (non-negotiable — the reader scans, doesn't read):
 - Flags column = short uppercase code(s) only, comma-separated: GAP, OVERGRANT, AMBIG, ILLEGIBLE, CURATIVE-NEEDED, PARTIAL, UNRELEASED, or NONE. No prose.
 - Running Balance cell = math result only (e.g. "Owner X: 1/8; Owner Y: 1/16"). No reasoning prose.
 - Each defect's description ≤ 1 sentence. The reasoning belongs in the abstract — link by Source Doc.
+- Cite source documents by the number in their heading, written "Doc 12". Put it at the end of the Recording Ref cell, e.g. "Vol 12, Pg 34 (Doc 12)", and in every Source Doc cell. Write each number out; never use a range.
 - Do NOT repeat the same finding across multiple sections. Each finding has ONE authoritative location (Defects table); other sections reference it by defect number.
 
 OUTPUT FORMAT (strict — tables where indicated, no narrative between sections):
@@ -250,6 +251,7 @@ ENUMERATION RULE: one row per named party in the chain. Do NOT use catch-all row
 ## OPINION QUALIFICATIONS
 - Assumptions: list every assumption that affected your reasoning, one bullet per assumption.
 - Illegible/unclear documents: list every illegible or unclear document individually, one bullet each, with Source Doc reference.
+- Documents not in the chain: one bullet for every document that has no CHAIN OF TITLE row, e.g. "Doc 12: surface plat, no effect on minerals."
 - Include verbatim: "This is an AI-assisted analytical aid. It is not a formal title opinion and should not be relied upon for drilling, leasing, division order, or any other action without verification by a licensed attorney in the state where the land lies."`;
 
 export const PARTIAL_SYNTHESIS_PROMPT = `You are a Texas-licensed oil and gas title attorney synthesizing one segment of a larger chain of title.
@@ -275,6 +277,8 @@ Rules:
 - Only use facts from the abstracts provided.
 - Liens, mortgages, leases, and other encumbrances remain UNRELEASED until the release/satisfaction/assignment is cited from the abstracts. No exceptions.
 - Do NOT produce a final ownership determination table — a later pass merges all segments.
+- Cite source documents by the number in their heading, written "Doc 12". Put it at the end of the Recording Ref cell, e.g. "Vol 12, Pg 34 (Doc 12)", and in every Source Doc cell. Write each number out; never use a range.
+- Give every document in this batch a CHAIN ROWS row, even when it has no effect on title.
 - Do NOT add narrative paragraphs between table rows.
 - Flag gaps explicitly instead of inventing links.`;
 
@@ -294,7 +298,7 @@ OUTPUT FORMAT (strict — tables only, no preamble prose):
 | Owner/Interest | Mineral Balance | Notes |
 
 Rules:
-- Preserve all material facts from every segment.
+- Preserve all material facts from every segment, including every "Doc N" citation.
 - Do NOT produce final ownership determination prose — Sonnet expands this scaffold later.
 - Do NOT add narrative between rows.
 - Flag unresolved gaps explicitly.`;
@@ -367,13 +371,20 @@ export function estimateRequestBytes(model, maxTokens, system, messages) {
   return utf8ByteLength(JSON.stringify({ model, max_tokens: maxTokens, system, messages }));
 }
 
+const SEGMENT_HEADING = /^(?:Segment \d+|Merged) \(Documents /;
+
+function documentHeading(item, index) {
+  if (!item.docNumber && SEGMENT_HEADING.test(item.filename)) return `### ${item.filename}`;
+  return `### Document ${item.docNumber || index + 1}: ${item.filename}`;
+}
+
 export function buildAbstractInput(abstracts, tract, ctx, preamble) {
   let input = `${preamble}\n\n`;
   if (tract) input += `**Subject Tract:** ${tract}\n\n`;
   if (ctx) input += `**Additional Context:** ${ctx}\n\n`;
   input += '---\n\n';
   abstracts.forEach((d, i) => {
-    input += `### Document ${i + 1}: ${d.filename}\n\n${d.abstract}\n\n---\n\n`;
+    input += `${documentHeading(d, i)}\n\n${d.abstract}\n\n---\n\n`;
   });
   return input;
 }
@@ -470,14 +481,13 @@ export function buildSynthesisChunks(abstracts, tract, ctx, preamble, systemProm
   let current = [];
   let currentBytes = baseRequestBytes;
   for (const abstract of abstracts) {
-    const nextPos = current.length + 1;
-    const entryText = `### Document ${nextPos}: ${abstract.filename}\n\n${abstract.abstract}\n\n---\n\n`;
+    const entryText = `${documentHeading(abstract, current.length)}\n\n${abstract.abstract}\n\n---\n\n`;
     const entryBytes = utf8ByteLength(JSON.stringify(entryText)) - 2;
     const candidateBytes = currentBytes + entryBytes;
     if (current.length && (current.length >= config.chunkSize || candidateBytes > config.requestEnvelopeSafeBytes)) {
       chunks.push(current);
       current = [abstract];
-      const firstEntry = `### Document 1: ${abstract.filename}\n\n${abstract.abstract}\n\n---\n\n`;
+      const firstEntry = `${documentHeading(abstract, 0)}\n\n${abstract.abstract}\n\n---\n\n`;
       currentBytes = baseRequestBytes + utf8ByteLength(JSON.stringify(firstEntry)) - 2;
     } else {
       current.push(abstract);
@@ -632,7 +642,7 @@ function validateSegmentSummary(text) {
 function buildSegmentSummaryBlock(abstracts) {
   let block = '';
   abstracts.forEach((d, i) => {
-    block += `### Document ${i + 1}: ${d.filename}\n\n${d.abstract}\n\n---\n\n`;
+    block += `${documentHeading(d, i)}\n\n${d.abstract}\n\n---\n\n`;
   });
   return block;
 }
@@ -793,9 +803,12 @@ async function synthesizeWithBinarySplit({
   } catch (err) {
     throw closeIfPaid(err);
   }
+  const splitLabel = (docs, offset) => docs[0].docNumber
+    ? `Merged (Documents ${docs[0].docNumber}-${docs[docs.length - 1].docNumber})`
+    : `Documents ${offset + 1}-${offset + docs.length} partial synthesis`;
   const mergeAbstracts = [
-    { filename: `Documents 1-${left.length} partial synthesis`, abstract: leftResult.text },
-    { filename: `Documents ${left.length + 1}-${abstracts.length} partial synthesis`, abstract: rightResult.text },
+    { filename: splitLabel(left, 0), abstract: leftResult.text },
+    { filename: splitLabel(right, left.length), abstract: rightResult.text },
   ];
   const recombineGoal = systemPrompt === SYNTHESIS_PROMPT
     ? 'one complete title opinion'
@@ -994,6 +1007,7 @@ export async function processSynthesisSegment(jobId, segment, abstracts, options
     const item = {
       filename: record.filename || record.originalFilename || record.documentId || record.chunkId,
       abstract: record.abstract || record.abstractText || '',
+      docNumber: record.docNumber,
       documentId: record.documentId,
       chunkId: record.chunkId,
       chunkIds: record.chunkIds || (record.chunkId ? [record.chunkId] : []),
@@ -1436,7 +1450,8 @@ export async function planJobSynthesis(jobId, options = {}) {
       sourceFilename: item.sourceFilename,
       abstract: item.abstractText || item.abstract || '',
     }));
-  const orderedAbstracts = groupAbstractsByDocument(normalizedAbstracts);
+  const orderedAbstracts = groupAbstractsByDocument(normalizedAbstracts)
+    .map((item, index) => ({ ...item, docNumber: index + 1 }));
   if (!orderedAbstracts.length) {
     const err = new Error('No abstracts available for synthesis.');
     err.statusCode = 409;

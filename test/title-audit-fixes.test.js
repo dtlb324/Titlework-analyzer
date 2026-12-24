@@ -845,6 +845,20 @@ for (const path of ['single', 'batch']) {
   }
 }
 
+test('document numbers continue across segments', async () => {
+  const { id } = await seedJob(goodDocs(5));
+  const headings = [];
+  await processSynthesisJob(id, { store, config: { chunkSize: 2, maxAttempts: 1, concurrency: 1 }, modelClient: async request => {
+    const text = JSON.stringify(request.messages);
+    headings.push(...[...text.matchAll(/### (Document \d+: deed-\d+\.pdf|Segment \d+|Document \d+: Segment)/g)].map(m => m[1]));
+    return reply(request.system === PARTIAL_SYNTHESIS_PROMPT ? SEGMENT : opinionCiting(1, 2, 3, 4, 5));
+  } });
+  assert.deepEqual(headings, [
+    ...[1, 2, 3, 4, 5].map(n => `Document ${n}: deed-${n}.pdf`),
+    'Segment 1', 'Segment 2', 'Segment 3',
+  ]);
+});
+
 // --- run ---
 for (const { name, fn } of tests) {
   try {
