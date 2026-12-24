@@ -859,6 +859,20 @@ test('document numbers continue across segments', async () => {
   ]);
 });
 
+test('browser synthesis numbers documents across segments too', async () => {
+  const app = loadIndex({ fetchImpl: offline });
+  const inputs = [];
+  app.ctx.callBackend = async messages => { inputs.push(messages[0].content); return SEGMENT; };
+  app.ctx.DOCS = Array.from({ length: 260 }, (_, i) => ({ filename: `deed-${i + 1}.pdf`, abstract: 'DOC TYPE: Deed' }));
+  await app.run("hierarchicalSynthesis(DOCS, '', '', () => {})");
+  assert.ok(inputs.length > 2, 'this many documents must use more than one segment');
+  const numbers = inputs.join('\n').matchAll(/### Document (\d+): deed-(\d+)\.pdf/g);
+  const pairs = [...numbers].map(m => [m[1], m[2]]);
+  assert.equal(pairs.length, 260);
+  assert.ok(pairs.every(([number, file]) => number === file));
+  assert.match(inputs.at(-1), /### Segment 1 \(Documents 1-/);
+});
+
 // --- run ---
 for (const { name, fn } of tests) {
   try {
