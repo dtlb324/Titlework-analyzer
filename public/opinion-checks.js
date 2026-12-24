@@ -8,8 +8,9 @@ globalThis.TitleOpinionChecks = (() => {
   const CITATION = new RegExp(String.raw`\b(doc(?:ument)?)(s?)\.?\s*#?\s*${NUMBER}`, 'gi');
   const NEXT = new RegExp(String.raw`^\s*(?:,\s*(?:and|&)?|and|&)\s*#?\s*${NUMBER}${UNIT}`, 'i');
 
-  // "Docs 2 – 3" and "Docs 2 through 9" name no document. "Docs 2, 3 – 1950 deeds" does.
-  const RANGE = /^\s*(?:[–—-]|to|thru|through)\s*(?:docs?\.?\s*)?#?\d{1,3}(?![\d/.,-]\d|\d)/i;
+  // "Docs 2 – 3" and "Docs 2 through 1000" name no document. In "Docs 1 and 2 — 80 acres" the dash starts a new thought.
+  const LABEL = String.raw`(?:doc(?:ument)?s?\.?\s*)?#?\s*`;
+  const RANGE = new RegExp(String.raw`^\s*(?:(?:to|thru|through)\s*${LABEL}\d{1,4}|[–—-]\s*${LABEL}\d{1,3})(?![\d/]|[.,-]\d)${UNIT}`, 'i');
 
   const unstyled = text => String(text || '').replace(/[*_`]/g, '');
 
@@ -227,6 +228,12 @@ globalThis.TitleOpinionChecks = (() => {
   // "All of grantor's minerals" is whatever share the grantor held.
   const OWNED_SHARE = /\bgrantors?\b|\b(?:his|her|their|its)\b|\bown(?:s|ed)\b|\bright,? title\b/i;
 
+  // The estate a number is about: "0% mineral interest; surface only" is about minerals.
+  function estateOf(text) {
+    const near = text.match(/\d\s*%?[^\d;]*?\b(surface|minerals?|royalty)\b/i) || text.match(/\b(surface|minerals?|royalty)\b/i);
+    return near && /surface/i.test(near[1]) ? 'surface' : 'minerals';
+  }
+
   const ROYALTY = /royalt|\bn?pri\b|\borri\b|\bri\b/i;
 
   function interestConflict(cell, fields) {
@@ -236,7 +243,7 @@ globalThis.TitleOpinionChecks = (() => {
     if (row && !row.consistent) return true;
     if (/\broyalty deed\b/i.test(fields.type) && /\bminerals?\b|\bmi\b/i.test(cell) && !ROYALTY.test(cell)) return true;
     if (!source || !source.consistent || !row) return false;
-    if (row.value === 0 && (instrumentKind(fields.type) !== 'deed' || /\bsurface\b/i.test(`${cell} ${fields.fraction}`))) return false;
+    if (row.value === 0 && (instrumentKind(fields.type) !== 'deed' || estateOf(cell) !== estateOf(fields.fraction))) return false;
     if (Math.abs(row.value - source.value) < 5e-4 * Math.max(source.value, 0.02)) return false;
     // "All, less a reserved 1/4" may be shown as 3/4.
     const reserved = UNREADABLE.test(fields.reservations) ? null : statedInterest(fields.reservations);

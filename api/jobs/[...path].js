@@ -340,6 +340,7 @@ function publicStatus(snapshot) {
     failed: snapshot.failed || 0,
     retry_wait: snapshot.retry_wait || 0,
     failedChunks: (snapshot.failedChunks || []).map(publicFailedChunk),
+    unreadDocuments: snapshot.unreadDocuments || [],
     hasMore: snapshot.hasMore ?? ((snapshot.pending || 0) + (snapshot.processing || 0) + (snapshot.retry_wait || 0) > 0),
   };
 }

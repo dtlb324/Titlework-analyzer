@@ -138,6 +138,7 @@ async function getAbstractionSnapshot(store, jobId) {
     failed: status.failed ?? 0,
     retry_wait: status.retry_wait ?? 0,
     failedChunks: status.failedChunks || [],
+    unreadDocuments: status.unreadDocuments || [],
     job: status.job || (await store.getJob(jobId)),
   };
 }

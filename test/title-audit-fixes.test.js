@@ -523,7 +523,7 @@ test('documents lost with every segment are still named', async () => {
 });
 
 // Runs Add Documents in the browser against a fake server. `imported` is the import reply; null makes the import fail.
-async function addWithStorage({ driver = 'server', imported = null, abstractsStatus = 200, abstractsBody, prior = true, names = ['c.png'], earlierTotal = 2, serverRun = null, earlierJob = {}, priorTotal = 1 }) {
+async function addWithStorage({ driver = 'server', imported = null, abstractsStatus = 200, abstractsBody, prior = true, names = ['c.png'], earlierTotal = 2, serverRun = null, earlierJob = {}, priorTotal = 1, finalTotal }) {
   const calls = [];
   let created = null;
   const server = makeJobServer();
@@ -538,7 +538,7 @@ async function addWithStorage({ driver = 'server', imported = null, abstractsSta
   } });
   app.ctx.registerJobUploads = async () => {
     calls.push('REGISTER');
-    if (serverRun) return { durable: true, job: { id: 'job_1' } };
+    if (serverRun) return { durable: true, job: { id: 'job_1', totalDocuments: finalTotal } };
     throw new Error('bucket went away');
   };
   if (serverRun) {
@@ -891,6 +891,12 @@ test('citations are read one number at a time, never as a range or a fraction', 
   assert.deepEqual([...citedDocumentNumbers('Docs 1-120')], []);
   assert.deepEqual([...citedDocumentNumbers('Docs 1, 2; 3 wells are producing. Docs 4, 5, 6 wells. County filing Doc 7-54321. Docs 8, 9; 10 of them were recorded late.')], [1, 2, 4, 5, 8, 9]);
   assert.deepEqual([...citedDocumentNumbers('Docs 2 – 3; Docs 4 through 6; Docs 7 to Doc 9; Docs 1, 5 - 8')], [9, 1]);
+  for (const text of ['Docs 1 and 2 — 80 acres affected', 'Docs 1, 2 — 25% interest', 'Docs 1 and 2 — 3 wells covered', 'Docs 1, 2 - 12.5 net acres', 'Docs 1 and 2 – 1/8 royalty', 'Docs 1. The release (Doc 2) — 80 acres']) {
+    assert.deepEqual([...citedDocumentNumbers(text)], [1, 2], text);
+  }
+  for (const text of ['Docs 2 through 1000', 'Documents 2 through Documents 3', 'Docs 2 – 3.', 'Docs 2 to 3 are unrelated', 'Documents 2—3']) {
+    assert.ok(!citedDocumentNumbers(text).has(2), text);
+  }
   assert.deepEqual([...citedDocumentNumbers('Doc 1 - 1950 deed; Docs 2, 3 – 3/3/1950; Docs 4 and 5 - 1951 leases; Doc 6 to Jones')], [1, 2, 3, 4, 5, 6]);
   assert.deepEqual([...citedDocumentNumbers('Deed (Document 1); Release (Doc **2**); __Doc__ 3; `Doc 4`; Docs **5**, **6**')], [1, 2, 3, 4, 5, 6]);
   assert.deepEqual([...citedDocumentNumbers('Doc 1, 2 acres conveyed; Doc 3 and 4 tracts; Docs 5, 6 acres; Doc 7.5; Doc 8b; Doc 9, 2 wells')], [1, 3, 5, 9]);
@@ -990,6 +996,7 @@ test('the opinion is compared with the documents it cites', async () => {
     'release that conveys nothing': [{ type: 'Release', interest: '0%' }, { type: 'Release of Oil and Gas Lease', fraction: '1/8' }],
     'all of the grantor’s minerals': [{ interest: 'All of grantor’s minerals in the tract' }],
     'surface only': [{ type: 'WD', interest: '0% mineral interest; surface only' }, { type: 'Warranty Deed', fraction: '100% of surface estate', reservations: 'all minerals' }],
+    'zero minerals under a surface deed': [{ type: 'WD', interest: '0% of the minerals' }, { type: 'Warranty Deed', fraction: '100% of the surface' }],
     'effective date column': [{ date: '3/1/1950' }, {}, text => text.replace('| Date |', '| Effective Date |')],
     'lease with a surrender clause': [{ type: 'Oil and Gas Lease (with right of surrender)' }, { type: 'Oil and Gas Lease' }],
     'all of what the grantor owned': [{ interest: 'All of his interest' }],
@@ -1016,6 +1023,7 @@ test('the opinion is compared with the documents it cites', async () => {
   const conflicts = {
     'release reported as a lease': [[{ type: 'Oil and Gas Lease' }, { type: 'Release of Oil and Gas Lease' }], 'document type'],
     'zero interest': [[{ interest: '0% minerals conveyed' }], 'interest conveyed'],
+    'zero surface under a surface deed': [[{ type: 'WD', interest: '0% of the surface' }, { type: 'Warranty Deed', fraction: '100% of the surface estate' }], 'interest conveyed'],
     'full fee': [[{ interest: 'All minerals in the tract (full fee)' }], 'interest conveyed'],
     'recording date shown as execution': [[{ date: '4/9/1950' }, {}, text => text.replace('| Date |', '| Date Executed |')], 'date'],
     'alternate heading': [[{ grantor: 'Aaron Brown' }, {}, text => text.replace('CHAIN OF TITLE', 'TITLE CHAIN')], 'grantor'],
@@ -1110,39 +1118,83 @@ test('a document nothing was read from keeps its job and any later job from bein
   }
 });
 
-test('uploading the same file again clears a carried document that was never read, and a different file does not', async () => {
-  const [same, other] = ['a'.repeat(64), 'b'.repeat(64)];
-  const upload = checksumSha256 => ({ originalFilename: 'release.pdf', mediaType: 'application/pdf', sizeBytes: 10, chunkOrder: 1, splitFrom: null, fingerprint: `release.pdf:10:${checksumSha256 || 5}`, checksumSha256, uploadStatus: 'pending' });
-  for (const [sourceChecksum, checksum, uploadFirst, cleared] of [[same, same, false, true], [same, same, true, true], [same, other, false, false], [same, null, false, false], [null, null, false, false]]) {
-    const label = JSON.stringify([sourceChecksum?.[0], checksum?.[0], uploadFirst]);
+test('uploading the same file again clears a carried document that was never read, whatever the order', async () => {
+  const [same, other, short] = ['a'.repeat(64), 'b'.repeat(64), 'c'.repeat(32)];
+  // [checksums of the unread originals, checksum uploaded, order of steps, total after finalizing, documents still unread]
+  const cases = [
+    [[same], same, ['import', 'register', 'import'], 2, []],
+    [[same], same, ['register', 'import', 'import'], 2, []],
+    [[same, same], same, ['import', 'register'], 2, []],
+    [[same, same], same, ['register', 'import'], 2, []],
+    [[same], other, ['import', 'register'], 3, ['release-0.pdf']],
+    [[same], null, ['import', 'register'], 3, ['release-0.pdf']],
+    [[null], null, ['import', 'register'], 3, ['release-0.pdf']],
+    [[short], short, ['import', 'register'], 3, ['release-0.pdf']],
+  ];
+  for (const [originals, checksumSha256, steps, total, unread] of cases) {
+    const label = JSON.stringify([originals.map(c => c?.length), checksumSha256?.length, steps]);
     const { id } = await seedJob(goodDocs(1));
-    await db.query("INSERT INTO job_documents (id, job_id, original_filename, media_type, size_bytes, checksum_sha256) VALUES ($1, $2, 'release.pdf', 'application/pdf', 10, $3)", [`doc_${id}_x`, id, sourceChecksum]);
+    for (const [i, checksum] of originals.entries()) {
+      await db.query("INSERT INTO job_documents (id, job_id, original_filename, media_type, size_bytes, checksum_sha256) VALUES ($1, $2, $3, 'application/pdf', 10, $4)", [`doc_${id}_${i}`, id, `release-${i}.pdf`, checksum]);
+    }
     await processSynthesisJob(id, { store, modelClient: async () => reply(opinionCiting(1)) });
     const next = await store.createJob({ title: 'next', subjectTract: 'Section 14', totalDocuments: 1 });
-    if (!uploadFirst) await store.importContinuationAbstracts(next.id, id, { newDocuments: 1 });
-    const document = await store.createDocument(next.id, upload(checksum));
-    assert.equal((await store.findDocumentByFingerprint(next.id, upload(checksum).fingerprint)).id, document.id, label);
-    for (let i = 0; i < 2; i++) {
-      const { totalDocuments } = await store.importContinuationAbstracts(next.id, id, { newDocuments: 1 });
-      assert.equal(totalDocuments, cleared ? 2 : 3, label);
-      assert.equal((await store.getJob(next.id)).totalDocuments, cleared ? 2 : 3, label);
+    let document;
+    for (const step of steps) {
+      if (step === 'import') await store.importContinuationAbstracts(next.id, id, { newDocuments: 1 });
+      else document = await store.createDocument(next.id, { originalFilename: 'release-0.pdf', mediaType: 'application/pdf', sizeBytes: 10, fingerprint: 'upload', checksumSha256, uploadStatus: 'pending' });
     }
-    const names = (await store.listUnreadDocuments(next.id)).map(d => d.id);
-    assert.equal(names.length, cleared ? 1 : 2, label); // the upload itself has not been read yet
-    assert.ok(names.includes(document.id), label);
+    const chunk = await store.createChunk(next.id, document.id, { originalFilename: 'release-0.pdf', fingerprint: 'upload', mediaType: 'application/pdf', sizeBytes: 10, chunkOrder: 5, uploadStatus: 'pending' });
+    await store.updateChunk(next.id, chunk.id, { uploadStatus: 'uploaded', blobKey: chunk.blobKey, blobUrl: `gs://fixture/${chunk.blobKey}` });
+    const finalized = await store.finalizeUploads(next.id);
+    assert.equal(finalized.ready, true, label);
+    assert.equal(finalized.job.totalDocuments, total, label);
+    assert.equal((await store.getAbstractionStatus(next.id)).unreadDocuments.length, 0, 'nothing is reported unread while work is pending');
+    assert.ok(await store.claimChunkForAbstraction(next.id, chunk.id, { workerId: 'w', leaseMs: 60_000 }));
+    await store.saveDocumentAbstract({ jobId: next.id, chunkId: chunk.id, documentId: document.id, workerId: 'w', abstractText: 'DOC TYPE: Release', modelUsed: 'fake', payloadBytes: 1, latencyMs: 1, status: 'completed', attemptCount: 1 });
+    assert.deepEqual((await store.getAbstractionStatus(next.id)).unreadDocuments.map(d => d.originalFilename), unread, label);
+    await processSynthesisJob(next.id, { store, modelClient: async () => reply(opinionCiting(1, 2)) });
+    assert.equal((await store.getJobResult(next.id)).status, unread.length ? 'partial_failed' : 'complete', label);
   }
 });
 
-test('registering the re-upload corrects the total by itself', async () => {
-  const checksumSha256 = 'c'.repeat(64);
-  const { id } = await seedJob(goodDocs(1));
-  await db.query("INSERT INTO job_documents (id, job_id, original_filename, media_type, size_bytes, checksum_sha256) VALUES ($1, $2, 'release.pdf', 'application/pdf', 10, $3)", [`doc_${id}_x`, id, checksumSha256]);
-  await processSynthesisJob(id, { store, modelClient: async () => reply(opinionCiting(1)) });
-  const next = await store.createJob({ title: 'next', subjectTract: 'Section 14', totalDocuments: 1 });
-  assert.equal((await store.importContinuationAbstracts(next.id, id, { newDocuments: 1 })).totalDocuments, 3);
-  await store.createDocument(next.id, { originalFilename: 'renamed.pdf', mediaType: 'application/pdf', sizeBytes: 10, fingerprint: 'renamed', checksumSha256, uploadStatus: 'pending' });
-  assert.equal((await store.getJob(next.id)).totalDocuments, 2);
-  assert.deepEqual((await store.listUnreadDocuments(next.id)).map(d => d.filename), ['renamed.pdf']);
+test('a browser-written opinion names documents the server holds but never read', async () => {
+  const status = { total: 2, completed: 2, failed: 0, pending: 0, processing: 0, retry_wait: 0, failedChunks: [], unreadDocuments: [{ documentId: 'd9', originalFilename: 'release.pdf' }] };
+  const server = makeJobServer();
+  const app = loadIndex({ fetchImpl: server.fetch });
+  app.ctx.registerJobUploads = async () => ({ durable: true, job: { id: 'job_1' } });
+  app.ctx.startServerAbstraction = async () => ({ status });
+  app.ctx.fetchServerAbstracts = async () => [{ sourceFilename: 'a.png', documentId: 'd1', abstract: 'DOC TYPE: Deed' }];
+  app.ctx.runServerSynthesis = async () => { throw Object.assign(new Error('unavailable'), { browserFallback: true }); };
+  app.ctx.hierarchicalSynthesis = async () => opinionCiting(1);
+  app.run("files = [{ name: 'a.png', size: 4, type: 'image/png', data: 'AAAA' }, { name: 'release.pdf', size: 4, type: 'image/png', data: 'BBBB' }];");
+  await app.run('analyze()');
+  const saved = server.state.resultSaves.at(-1);
+  assert.equal(saved.status, 'partial_failed');
+  assert.ok(saved.warnings.includes('These documents were not fully read, so check them by hand: release.pdf.'), JSON.stringify(saved.warnings));
+});
+
+test('a file the browser reads back blank is named and keeps the job from being complete', async () => {
+  const server = makeJobServer();
+  const app = loadIndex({ fetchImpl: server.fetch });
+  app.ctx.registerJobUploads = async () => { throw new Error('no storage'); };
+  app.ctx.runDocumentAbstraction = async list => list.map(f => ({ sourceFilename: f.name, abstract: f.name === 'blank.png' ? ' ' : 'DOC TYPE: Deed' }));
+  app.ctx.hierarchicalSynthesis = async () => opinionCiting(1);
+  app.run("files = [{ name: 'a.png', size: 4, type: 'image/png', data: 'AAAA' }, { name: 'blank.png', size: 4, type: 'image/png', data: 'BBBB' }];");
+  await app.run('analyze()');
+  const first = server.state.resultSaves.at(-1);
+  assert.equal(first.status, 'partial_failed');
+  assert.ok(first.warnings.includes('These documents were not fully read, so check them by hand: blank.png.'), JSON.stringify(first.warnings));
+  const { saved } = await addWithStorage({ names: ['b.png', 'blank.png'] });
+  assert.ok(saved.warnings.includes('These documents were not fully read, so check them by hand: blank.png.'), JSON.stringify(saved.warnings));
+});
+
+test('adding documents uses the total the server settled on', async () => {
+  const { job } = await addWithStorage({
+    imported: { imported: 1, carriedDocuments: 1, unreadDocuments: 1, totalDocuments: 3, nextChunkOrder: 1 }, finalTotal: 2,
+    serverRun: { status: { total: 2, completed: 2, failed: 0, pending: 0, processing: 0, retry_wait: 0, failedChunks: [] }, abstracts: [{ sourceFilename: 'a.pdf', documentId: 'd1', abstract: 'DOC TYPE: Deed' }, { sourceFilename: 'b.png', documentId: 'd2', abstract: 'DOC TYPE: Release' }] },
+  });
+  assert.deepEqual([job.completedDocuments, job.failedDocuments, job.totalDocuments], [2, 0, 2]);
 });
 
 test('a refusal is not retried, and an unexplained stop still is', async () => {

@@ -4466,6 +4466,26 @@ async function runServerSynthesis(jobId, totalDocs, items, onProgress, run) {
   return { result, status: settled.status };
 }
 
+// Failed pages, and documents the server holds but nothing was read from.
+function unreadParts(status) {
+  return [
+    ...(status?.failedChunks || []),
+    ...(status?.unreadDocuments || []).map(doc => ({ ...doc, errorMessage: 'No page of this document was read.' })),
+  ];
+}
+
+// Each original file with no usable reading. Readings are in file order, and a split PDF is several files.
+function blankSourceNames(fileList, readings) {
+  const read = new Map();
+  fileList.forEach((file, i) => {
+    const original = file.sourceOriginalFile || file;
+    const entry = read.get(original) || { name: file.splitFrom || file.name, ok: false };
+    if (String(readings[i]?.abstract || '').trim()) entry.ok = true;
+    read.set(original, entry);
+  });
+  return [...read.values()].filter(entry => !entry.ok).map(entry => entry.name);
+}
+
 async function runServerDocumentAbstraction(jobId, fileList, items, run) {
   showKeepOpenNotice();
   updateProgress(8, 'Starting server-side abstraction from durable chunks...', items);
@@ -4485,15 +4505,18 @@ async function runServerDocumentAbstraction(jobId, fileList, items, run) {
   }
   activeJobCompletedDocuments = Math.max(activeJobCompletedDocuments, abstracts.length);
   updateProgress(85, `Loaded ${abstracts.length} saved server abstract${abstracts.length === 1 ? '' : 's'}...`, items);
-  const identified = (status.failedChunks || []).filter(chunk => chunk.documentId);
+  const parts = unreadParts(status);
+  const neverReadCount = (status.unreadDocuments || []).length;
+  const identified = parts.filter(part => part.documentId);
   const unreadDocumentIds = [...new Set(identified.map(chunk => chunk.documentId))];
   return {
     abstracts,
     failedChunkCount: status.failed || 0,
+    neverReadCount,
     unreadDocumentIds,
-    unreadNames: [...new Set((status.failedChunks || []).map(chunk => chunk.originalFilename).filter(Boolean))],
+    unreadNames: [...new Set(parts.map(part => part.originalFilename).filter(Boolean))],
     // A failed chunk that does not say which document it belongs to counts as one of its own.
-    unreadCount: unreadDocumentIds.length + Math.max(0, (status.failed || 0) - identified.length),
+    unreadCount: unreadDocumentIds.length + Math.max(0, (status.failed || 0) + neverReadCount - identified.length),
   };
 }
 
@@ -6225,7 +6248,7 @@ async function rereadJobPdfsAsHighDpi(job) {
       : await fetchServerAbstracts(job.id).catch(() => cached);
     const mergedAbstracts = groupAbstractsBySourceDocument(rawAbstracts);
     const failedChunks = await fetchServerAbstractionStatus(job.id)
-      .then(data => data?.status?.failedChunks || [])
+      .then(data => unreadParts(data?.status))
       .catch(() => null);
     const unreadDocumentIds = new Set((failedChunks || []).map(chunk => chunk.documentId));
     const candidates = findHighDpiRereadCandidates(mergedAbstracts, sourceFiles, { includeMissing: true, unreadDocumentIds });
@@ -6601,7 +6624,7 @@ async function runStagedAnalysis(files, runOptions = {}) {
   updateProgress(0, `Starting analysis of ${files.length} document${files.length === 1 ? '' : 's'}...`, items);
   let usedServerAbstraction = false;
   let serverAbstractionFailedCount = 0;
-  let serverUnreadNames = [];
+  let unreadNames = [];
 
   if (uploadRegistration.durable) {
     try {
@@ -6610,8 +6633,8 @@ async function runStagedAnalysis(files, runOptions = {}) {
       documentAbstracts = groupAbstractsBySourceDocument(serverAbstraction.abstracts);
       sessionAbstractsByJob.set(job.id, documentAbstracts.slice());
       usedServerAbstraction = true;
-      serverAbstractionFailedCount = serverAbstraction.failedChunkCount;
-      serverUnreadNames = serverAbstraction.unreadNames;
+      serverAbstractionFailedCount = serverAbstraction.failedChunkCount + serverAbstraction.neverReadCount;
+      unreadNames = serverAbstraction.unreadNames;
     } catch (serverErr) {
       if (isAnalysisCanceled(run)) return;
       if (!serverErr.browserFallback) return showServerRunUnconfirmed(job.id, serverErr);
@@ -6629,8 +6652,11 @@ async function runStagedAnalysis(files, runOptions = {}) {
     });
 
     try {
-      const browserAbstracts = groupAbstractsBySourceDocument(await runDocumentAbstraction(files, 0, items, showAllProgress, 'initial', job.id, run));
+      const readings = await runDocumentAbstraction(files, 0, items, showAllProgress, 'initial', job.id, run);
       if (isAnalysisCanceled(run)) return;
+      const browserAbstracts = groupAbstractsBySourceDocument(readings);
+      unreadNames = blankSourceNames(files, readings);
+      serverAbstractionFailedCount = unreadNames.length;
       documentAbstracts = browserAbstracts;
       sessionAbstractsByJob.set(job.id, documentAbstracts.slice());
     } catch (e) {
@@ -6733,7 +6759,7 @@ async function runStagedAnalysis(files, runOptions = {}) {
         status: browserResultStatus,
         finalTitleOpinion: synthesis,
         warnings: serverAbstractionFailedCount
-          ? [`${serverAbstractionFailedCount} abstraction chunk(s) failed and were omitted from browser synthesis.`, ...unreadNameWarnings(serverUnreadNames)]
+          ? [`${serverAbstractionFailedCount} abstraction chunk(s) failed and were omitted from browser synthesis.`, ...unreadNameWarnings(unreadNames)]
           : [],
         failedDocuments: [],
         modelUsed: SYNTHESIS_MODEL,
@@ -7220,6 +7246,8 @@ async function analyzeAdditional(additionalOptions = {}) {
     }
   }
 
+  // Finalizing can drop a carried document that was uploaded again, so its total replaces the earlier one.
+  if (Number.isInteger(uploadRegistration.job?.totalDocuments)) totalAfter = uploadRegistration.job.totalDocuments;
   activeProgressTimer = createProgressTimer(newFiles, totalAfter);
   setProgressEta(formatInitialEstimate(activeProgressTimer));
   updateProgress(0, `Starting analysis of ${newFiles.length} additional document${newFiles.length === 1 ? '' : 's'}...`, items);
@@ -7227,7 +7255,7 @@ async function analyzeAdditional(additionalOptions = {}) {
   let newAbstracts = [];
   let usedServerAbstraction = false;
   let serverAbstractionFailedCount = 0;
-  let serverUnreadNames = [];
+  let unreadNames = [];
   let unreadAdded = 0;
   let serverUnreadIds = [];
 
@@ -7238,7 +7266,7 @@ async function analyzeAdditional(additionalOptions = {}) {
       usedServerAbstraction = true;
       serverUnreadIds = serverAbstraction.unreadDocumentIds;
       serverAbstractionFailedCount = serverAbstraction.unreadCount;
-      serverUnreadNames = serverAbstraction.unreadNames;
+      unreadNames = serverAbstraction.unreadNames;
     } catch (serverErr) {
       if (isAnalysisCanceled(run)) return;
       if (!serverErr.browserFallback) return showServerRunUnconfirmed(job.id, serverErr);
@@ -7267,6 +7295,7 @@ async function analyzeAdditional(additionalOptions = {}) {
       }
       newAbstracts = groupAbstractsBySourceDocument(readings.map((reading, i) => ({ ...reading, documentId: newFiles[i]?.documentId })));
       unreadAdded = new Set(ids.values()).size - newAbstracts.length;
+      unreadNames = blankSourceNames(newFiles, readings);
     } catch (e) {
       if (isAnalysisCanceled(run)) return;
       const completedTotal = completedDocumentsForJob(Math.max(priorCount, activeJobCompletedDocuments), totalAfter);
@@ -7388,7 +7417,7 @@ async function analyzeAdditional(additionalOptions = {}) {
       exportResult = {
         status: omitted.length ? 'partial_failed' : 'complete',
         finalTitleOpinion: synthesis,
-        warnings: [...omitted, ...unreadNameWarnings(serverUnreadNames)],
+        warnings: [...omitted, ...unreadNameWarnings(unreadNames)],
         failedDocuments: [],
         modelUsed: SYNTHESIS_MODEL,
         synthesisDriver: 'browser',

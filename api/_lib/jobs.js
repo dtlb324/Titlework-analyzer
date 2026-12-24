@@ -654,38 +654,6 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
 
     async createDocument(jobId, input) {
       await ensureSchema();
-      if (input.checksumSha256) {
-        // The same bytes as a carried document that was never read: take its place, so it is listed and counted once.
-        // A name and size are not enough, because two different deeds can share both.
-        const adopted = await sql`
-          WITH carried AS (
-            UPDATE job_documents
-            SET original_filename = ${input.originalFilename}, media_type = ${input.mediaType}, size_bytes = ${input.sizeBytes},
-                page_start = ${input.pageStart ?? null}, page_end = ${input.pageEnd ?? null}, split_from = ${input.splitFrom ?? null},
-                fingerprint = ${input.fingerprint ?? null}, upload_status = ${input.uploadStatus}, updated_at = now()
-            WHERE id = (
-              SELECT d.id FROM job_documents d
-              JOIN analysis_jobs j ON j.id = d.job_id
-              WHERE d.job_id = ${jobId}
-                AND j.status IN ('created', 'uploading')
-                AND d.checksum_sha256 = ${input.checksumSha256}
-                AND starts_with(COALESCE(d.fingerprint, ''), 'continuation:')
-                AND NOT EXISTS (SELECT 1 FROM document_chunks c WHERE c.document_id = d.id)
-              ORDER BY d.created_at, d.id
-              LIMIT 1
-              FOR UPDATE OF d
-            )
-            RETURNING *
-          ),
-          counted AS (
-            UPDATE analysis_jobs
-            SET total_documents = GREATEST(total_documents - 1, completed_documents + failed_documents), updated_at = now()
-            WHERE id = ${jobId} AND EXISTS (SELECT 1 FROM carried)
-          )
-          SELECT * FROM carried
-        `;
-        if (adopted[0]) return rowToDocument(adopted[0]);
-      }
       const id = `doc_${randomUUID()}`;
       const rows = await sql`
         WITH job_guard AS (
@@ -1645,8 +1613,14 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
         return acc;
       }, {});
       const total = Object.values(counts).reduce((sum, n) => sum + n, 0);
+      // While work is pending, a document without a reading is not unread yet.
+      const settled = !(counts.pending || counts.processing || counts.retry_wait);
+      const unreadDocuments = settled
+        ? (await this.listUnreadDocuments(jobId)).map(row => ({ documentId: row.id, originalFilename: row.filename }))
+        : [];
       return {
         total,
+        unreadDocuments,
         pending: counts.pending || 0,
         processing: counts.processing || 0,
         completed: counts.completed || 0,
@@ -2639,7 +2613,7 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
           AND NOT EXISTS (
             SELECT 1 FROM job_documents jd
             WHERE jd.job_id = ${targetJobId}
-              AND (jd.fingerprint = d.fingerprint OR jd.checksum_sha256 = d.checksum_sha256)
+              AND jd.fingerprint = d.fingerprint
           )
         `,
         q`
@@ -2803,6 +2777,27 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
       if (existing.status !== 'ready') {
         assertValidStatusTransition(existing.status, 'ready');
       }
+      // Every file is known now, so a carried document that was never read gives way to an upload of the same bytes.
+      // A name and size are not enough, because two different deeds can share both.
+      await sql`
+        WITH replaced AS (
+          DELETE FROM job_documents d
+          WHERE d.job_id = ${jobId}
+            AND length(d.checksum_sha256) = 64
+            AND NOT EXISTS (SELECT 1 FROM document_chunks c WHERE c.document_id = d.id)
+            AND EXISTS (
+              SELECT 1 FROM job_documents o
+              JOIN document_chunks c ON c.document_id = o.id
+              WHERE o.job_id = d.job_id AND o.checksum_sha256 = d.checksum_sha256
+            )
+            AND EXISTS (SELECT 1 FROM analysis_jobs j WHERE j.id = d.job_id AND j.status IN ('created', 'uploading'))
+          RETURNING d.fingerprint
+        )
+        UPDATE analysis_jobs
+        SET total_documents = GREATEST(total_documents - counted.n, completed_documents + failed_documents), updated_at = now()
+        FROM (SELECT COUNT(*)::integer AS n FROM replaced WHERE starts_with(COALESCE(fingerprint, ''), 'continuation:')) counted
+        WHERE id = ${jobId} AND counted.n > 0
+      `;
       const rows = await sql`SELECT * FROM finalize_analysis_uploads(${jobId}, ${existing.status})`;
       if (!rows[0]) {
         const latest = await this.getJob(jobId);
