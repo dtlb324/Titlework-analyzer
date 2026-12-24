@@ -1377,6 +1377,81 @@ test('a file name containing "truncated" does not hide the warning about it', ()
   assert.ok(notices.some(n => n.kind === 'truncated_opinion'));
 });
 
+test('the headline never rounds an open interest up to 100%', () => {
+  const app = loadIndex({ fetchImpl: offline });
+  const stats = owners => { app.ctx.OWNERS = owners; return app.run('rdOpinionStats({ owners: OWNERS })'); };
+  const pct = (...values) => stats(values.map(value => ({ value }))).reconciledPct;
+  assert.equal(pct(0.99961), 99.9);
+  assert.equal(pct(0.99999), 99.9);
+  assert.equal(pct(0.5, 0.5), 100);
+  assert.equal(pct(0.33333333, 0.33333333, 0.33333333), 100);
+  assert.equal(pct(0.875), 87.5);
+  const open = { owners: [], defects: [], sections: [], summary: '', stats: stats([{ value: 0.9996, name: 'A' }, { value: 0.0004, name: 'B', interest: '1/2500', unreconciled: true }]) };
+  assert.equal(open.stats.reconciledPct, 99.9);
+  app.ctx.PARSED = open;
+  assert.match(app.run('rdReconciledKpi(PARSED).sub.join(" ")'), /^0\.1% open B 1\/2500$/);
+});
+
+function pdfApp() {
+  const app = loadIndex({ fetchImpl: offline });
+  const saved = [];
+  const pages = [];
+  app.ctx.jspdf = { jsPDF: class {
+    constructor() { this.internal = { pageSize: { getWidth: () => 216, getHeight: () => 279 }, getNumberOfPages: () => 1 }; }
+    splitTextToSize(text) { return String(text).split('\n'); }
+    text(text, x, y) { pages.push({ text: String(text), y }); }
+    save(name) { saved.push(name); }
+    setFillColor() {} setDrawColor() {} setTextColor() {} setFontSize() {} setFont() {} rect() {} line() {} addPage() { pages.push({ text: '<page>' }); } setPage() {}
+  } };
+  const card = { querySelector: () => ({ childNodes: [{ tagName: 'P', innerHTML: 'OPINION BODY', textContent: 'OPINION BODY' }] }), closest: () => null };
+  for (const id of ['results', 'jobResults']) app.getEl(id).querySelectorAll = selector => (selector === '.analysis-card' ? [card] : []);
+  return { app, saved, pages, text: () => pages.map(p => p.text).join('\n') };
+}
+
+test('PDFs of two jobs with the same name get different file names and show their own tract', () => {
+  const names = [];
+  for (const [id, tract] of [['job_aaaaaaaa-1111', 'SE/4 Section 14\nReeves County'], ['job_bbbbbbbb-2222', 'NW/4 Section 20']]) {
+    const { app, saved, text } = pdfApp();
+    app.ctx.JOB = { id, jobName: 'Smith Ranch', subjectTract: tract, status: 'complete' };
+    app.run('rdLatestJob = { jobId: JOB.id, job: JOB, result: { warnings: [] } }');
+    assert.equal(app.run("downloadPDF({ rootElement: document.getElementById('jobResults'), tractOverride: 'Smith Ranch' })"), true);
+    names.push(...saved);
+    for (const line of tract.split('\n')) assert.ok(text().includes(line), line);
+    assert.ok(text().indexOf(tract.split('\n')[0]) < text().indexOf('OPINION BODY'), 'the tract comes before the opinion');
+  }
+  const date = new Date().toISOString().slice(0, 10);
+  assert.deepEqual(names, [`Title-Analysis-Smith-Ranch-aaaaaaaa-${date}.pdf`, `Title-Analysis-Smith-Ranch-bbbbbbbb-${date}.pdf`]);
+});
+
+test('a home-page PDF uses the tract its opinion was written for, not the form', () => {
+  const { app, saved, text } = pdfApp();
+  app.getEl('tractDescription').value = 'TRACT TYPED LATER';
+  app.run(`conversationHistory = [{ role: 'assistant', kind: 'title-opinion', content: 'o', exportContext: homeRunExportContext('job_cccccccc-3', 'SW/4 Section 9', 1, 1, 0, { status: 'complete' }) }]`);
+  app.run('downloadPDF()');
+  assert.match(saved[0], /^Title-Analysis-SW-4-Section-9-cccccccc-/);
+  assert.ok(text().includes('SW/4 Section 9'));
+  assert.ok(!text().includes('TRACT TYPED LATER'));
+});
+
+test('a job without a name or tract still gets one clean PDF file name', () => {
+  const { app, saved, text } = pdfApp();
+  app.run("rdLatestJob = { jobId: 'job_dddddddd-4', job: { id: 'job_dddddddd-4', status: 'complete' }, result: {} }");
+  app.run("downloadPDF({ rootElement: document.getElementById('jobResults'), tractOverride: 'Job dddddddd' })");
+  assert.match(saved[0], /^Title-Analysis-Job-dddddddd-\d{4}-\d\d-\d\d\.pdf$/);
+  assert.ok(!text().includes('LEGAL DESCRIPTION'));
+});
+
+test('a long tract is printed whole, and characters the PDF cannot show are reported', () => {
+  const { app, pages, text } = pdfApp();
+  const lines = Array.from({ length: 200 }, (_, i) => `CALL ${i + 1}: thence north`);
+  app.ctx.TRACT = [...lines, 'Bearing \u2220 45'].join('\n');
+  app.run("rdLatestJob = { jobId: 'job_e', job: { id: 'job_e', status: 'complete', subjectTract: TRACT }, result: {} }");
+  app.run("downloadPDF({ rootElement: document.getElementById('jobResults'), tractOverride: 'x' })");
+  for (const line of lines) assert.ok(pages.some(p => p.text === line), line);
+  assert.ok(pages.filter(p => p.y).every(p => p.y <= 279), 'nothing runs off the page');
+  assert.match(text(), /1 character in this opinion could not be shown in this PDF/);
+});
+
 // --- run ---
 for (const { name, fn } of tests) {
   try {

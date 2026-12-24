@@ -2312,7 +2312,11 @@ function rdOpinionStats(p) {
   else if (unreadable.length) reconciledWhy = `${unreadable.length} decimal${unreadable.length === 1 ? '' : 's'} not numeric`;
   else if (total <= 0) reconciledWhy = 'No mineral decimals';
   else if (total > 1 + 1e-6) reconciledWhy = `Shares total ${rdTrimNum(total)}, more than the whole`;
-  else reconciledPct = Math.round((total - unrec) * 1000) / 10;
+  else {
+    const reconciled = total - unrec;
+    reconciledPct = Math.round(reconciled * 1000) / 10;
+    if (reconciledPct === 100 && reconciled < 1 - 1e-6) reconciledPct = 99.9;
+  }
   const summaryClaim = rdSummaryClaim(p.summary);
   const summaryPct = summaryClaim.state === 'stated' ? summaryClaim.pct : null;
   const years = (p.chain || []).map(r => rdYear(r.date)).filter(Boolean);
@@ -6194,7 +6198,7 @@ async function rereadFlaggedPdfsAsHighDpi() {
       content: synthesis,
       kind: 'title-opinion',
       sourceJobId: savedResultOk ? jobId : null,
-      exportContext: homeRunExportContext(jobId, totalDocs, completedDocs, missingDocsCount, { ...exportResult, status: savedResultOk ? exportResult.status : null }),
+      exportContext: homeRunExportContext(jobId, tract, totalDocs, completedDocs, missingDocsCount, { ...exportResult, status: savedResultOk ? exportResult.status : null }),
     };
     if (opinionIdx >= 0) conversationHistory[opinionIdx] = nextOpinionMsg;
     else conversationHistory.push(nextOpinionMsg);
@@ -6783,7 +6787,7 @@ async function runStagedAnalysis(files, runOptions = {}) {
       { role: 'user', content: synthesisInput, displayText: `Analyzed ${files.length} document(s)`, kind: 'analysis-input' },
       {
         role: 'assistant', content: synthesis, kind: 'title-opinion', sourceJobId: usedServerSynthesis ? job.id : null,
-        exportContext: homeRunExportContext(job.id, files.length, completedDocumentsForJob(documentAbstracts.length, files.length), serverAbstractionFailedCount, exportResult),
+        exportContext: homeRunExportContext(job.id, tract, files.length, completedDocumentsForJob(documentAbstracts.length, files.length), serverAbstractionFailedCount, exportResult),
       },
     ];
     setTimeout(() => {
@@ -7453,7 +7457,7 @@ async function analyzeAdditional(additionalOptions = {}) {
       content: synthesis,
       kind: 'title-opinion',
       sourceJobId: usedServerSynthesis ? job.id : null,
-      exportContext: homeRunExportContext(job.id, totalAfter, completedTotalAfter, serverAbstractionFailedCount, exportResult, Math.max(0, serverAbstractionFailedCount - partlyRead)),
+      exportContext: homeRunExportContext(job.id, tract, totalAfter, completedTotalAfter, serverAbstractionFailedCount, exportResult, Math.max(0, serverAbstractionFailedCount - partlyRead)),
     });
 
     setTimeout(() => {
@@ -7600,9 +7604,9 @@ function homeExportContext() {
   return null;
 }
 
-function homeRunExportContext(jobId, totalDocuments, completedDocuments, failedDocuments, result, whollyUnread) {
+function homeRunExportContext(jobId, subjectTract, totalDocuments, completedDocuments, failedDocuments, result, whollyUnread) {
   return {
-    job: { id: jobId, status: result?.status, totalDocuments, completedDocuments, failedDocuments, whollyUnread },
+    job: { id: jobId, subjectTract, status: result?.status, totalDocuments, completedDocuments, failedDocuments, whollyUnread },
     result: {
       warnings: Array.isArray(result?.warnings) ? result.warnings.slice() : [],
       failedDocuments: Array.isArray(result?.failedDocuments) ? result.failedDocuments.slice() : [],
@@ -7677,6 +7681,8 @@ function downloadPDF(options = {}) {
   const notices = (exportCtx ? rdCompletenessNotices(exportCtx.job, exportCtx.result) : [])
     .map(n => ({ ...n, text: pdfSafeText(n.text, unshown) }));
   const docsLine = exportCtx ? rdDocumentsAnalyzedLine(exportCtx.job, exportCtx.result) : '';
+  const jobTract = String(exportCtx?.job?.subjectTract || exportCtx?.job?.tractDescription || '').trim();
+  const tractText = pdfSafeText(jobTract, unshown);
 
   const closedRawOpinions = Array.from(rootElement.querySelectorAll('details.rd-raw:not([open])'));
   closedRawOpinions.forEach(d => { d.open = true; });
@@ -7933,6 +7939,12 @@ function downloadPDF(options = {}) {
     y += 3;
   }
 
+  if (tractText) {
+    addText('LEGAL DESCRIPTION', 8.5, true, [184, 99, 30], 0);
+    addText(tractText, 8.5, false, [74, 60, 40], 0);
+    y += 4;
+  }
+
   cards.forEach((blocks, cardIdx) => {
     if (!blocks) return;
     if (cardIdx > 0) {
@@ -7991,12 +8003,13 @@ function downloadPDF(options = {}) {
   }
 
   const date = new Date().toISOString().slice(0, 10);
-  const tract = typeof options.tractOverride === 'string'
+  const name = typeof options.tractOverride === 'string'
     ? options.tractOverride.trim()
-    : document.getElementById('tractDescription')?.value?.trim();
-  const filename = tract
-    ? 'Title-Analysis-' + tract.replace(/[^a-zA-Z0-9]/g, '-').slice(0, 30) + '-' + date + '.pdf'
-    : 'Title-Analysis-' + date + '.pdf';
+    : jobTract || document.getElementById('tractDescription')?.value?.trim() || '';
+  const label = name.replace(/[^a-zA-Z0-9]/g, '-').slice(0, 30);
+  // Jobs can share a name, so the job ID keeps their files apart.
+  const jobId = shortJobId(exportCtx?.job?.id);
+  const filename = ['Title-Analysis', label, label.includes(jobId) ? '' : jobId, date].filter(Boolean).join('-') + '.pdf';
 
   doc.save(filename);
   return true;
