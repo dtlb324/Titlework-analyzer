@@ -120,6 +120,7 @@ const KEY_ILLEGIBLE_FIELDS = new Set([
   'FRACTION CONVEYED',
   'RESERVATIONS',
 ]);
+const OTHER_TEMPLATE_FIELDS = new Set(['SURFACE', 'TERM', 'AFTER-ACQUIRED TITLE', 'WARRANTY', 'ACKNOWLEDGMENT', 'ISSUES', 'CONFIDENCE']);
 const UNRECORDED_VALUE = /^(?:unrecorded|not recorded)(?:\s*(?:\([^)]*\)|[-—:].*))?$/i;
 const DATE_MONTHS = {
   jan: 1, january: 1,
@@ -722,10 +723,11 @@ export function hasKeyIllegibleMarker(text) {
       .replace(/^(?:[-*•]\s+)/, '')
       .replace(/^\*\*([^*:]+?)\*\*:/, '$1:')
       .replace(/^\*\*([^*:]+?:)\*\*\s*/, '$1 ');
-    const match = candidate.match(/^([A-Z][A-Z /-]*[A-Z]):\s*(.*)$/);
-    if (match) {
+    const match = candidate.match(/^([A-Z][A-Z /-]*[A-Z]):\s*(.*)$/i);
+    const name = match ? match[1].toUpperCase() : '';
+    if (match && (match[1] === name || KEY_ILLEGIBLE_FIELDS.has(name) || OTHER_TEMPLATE_FIELDS.has(name))) {
       sawTemplateField = true;
-      currentField = match[1].trim();
+      currentField = name;
       if (KEY_ILLEGIBLE_FIELDS.has(currentField) && ILLEGIBLE_MARKER_RE.test(match[2])) {
         return true;
       }

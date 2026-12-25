@@ -2144,6 +2144,10 @@ test('unreadable key details are found the same way everywhere', async () => {
     [`**GRANTEE:** [ILLEGIBLE — VERIFY MANUALLY]\r\nDATE EXECUTED: 1950`, ['grantee']],
     [`[deed.pdf (pp 1-50)]\nGRANTOR: A\n[deed.pdf (pp 51-60)]\nGRANTOR: ${MARK}`, ['grantor']],
     [`GRANTOR:\n[${MARK}]\nGRANTEE: B`, ['grantor']],
+    [`DOC TYPE: Deed\nGrantor: ${MARK}`, ['grantor']],
+    [`ISSUES: none\n**Recording Ref:** ${MARK}`, ['recording reference']],
+    [`GRANTOR: A\nIssues: notary seal ${MARK}`, []],
+    [`GRANTOR: A\nTogether with: ${MARK}`, ['grantor']],
     [`GRANTOR: A\nISSUES: notary seal ${MARK}`, []],
     [`GRANTOR: A\n[deed.pdf (pp 51-60)]\n${MARK}`, []],
     [`Instrument: Deed\nDate: ${MARK}`, ['details']],
@@ -2170,6 +2174,48 @@ test('the home page shows the warnings of the opinion on screen', async () => {
   assert.equal(homeHtml(tab).split('This result may be incomplete').length, 2, 'only the newest opinion carries warnings');
   tab.app.run("Object.assign(latestTitleOpinion().exportContext, { job: { status: 'complete', totalDocuments: 3, completedDocuments: 3, failedDocuments: 0 }, result: { warnings: [], failedDocuments: [] } })");
   assert.doesNotMatch(homeHtml(tab), /This result may be incomplete/);
+});
+
+for (const chunkSize of [10, 1]) {
+  test(`a partly read document is not called missing from a server opinion (segments of ${chunkSize})`, async () => {
+    const { id } = await seedJob([goodDocs(1)[0], { name: 'long.pdf', chunks: [{ text: 'DOC TYPE: Deed\nGRANTOR: B' }, { fail: true }, { fail: true }] }, failing('gone.pdf')]);
+    await processSynthesisJob(id, { store, config: { chunkSize, maxAttempts: 1, concurrency: 1 },
+      modelClient: async request => reply(request.system === PARTIAL_SYNTHESIS_PROMPT ? SEGMENT : opinionCiting(1, 2)) });
+    const result = await store.getJobResult(id);
+    assert.equal(result.status, 'partial_failed');
+    assert.deepEqual(result.failedDocuments.map(d => [d.filename, d.partlyRead === true]), [['long.pdf', true], ['long.pdf', true], ['gone.pdf', false]]);
+    const app = loadIndex({ fetchImpl: offline });
+    app.ctx.RESULT = result;
+    const texts = JSON.parse(app.run('JSON.stringify(rdCompletenessNotices({}, RESULT).map(n => n.text))'));
+    assert.deepEqual(texts, [
+      'Excluded 1 failed document. It could not be read and is not reflected in this opinion.',
+      'Not reflected in this opinion: gone.pdf.',
+      'Some pages were not read: long.pdf.',
+      '1 document was not fully read. Its unread pages are not reflected in this opinion.',
+    ]);
+    const { buildFollowupMessages } = await import('../api/_lib/synthesis.js');
+    for (const content of [
+      buildFollowupMessages({ question: 'q', finalTitleOpinion: 'opinion', result }).messages[0].content,
+      app.run("buildFollowupMessages('q', 'opinion', [], RESULT)[0].content"),
+    ]) {
+      assert.ok(content.includes('Documents not reflected in this opinion: gone.pdf.'));
+      assert.ok(content.includes('Documents with some pages not read: long.pdf.'));
+    }
+  });
+}
+
+test('a partly read document lost with a failed segment is still called missing', async () => {
+  const { id } = await seedJob([goodDocs(1)[0], partlyRead]);
+  await processSynthesisJob(id, { store, config: { chunkSize: 1, maxAttempts: 1, concurrency: 1 },
+    modelClient: async request => {
+      if (request.system !== PARTIAL_SYNTHESIS_PROMPT) return reply(opinionCiting(1));
+      if (JSON.stringify(request.messages).includes('OLD READING')) throw Object.assign(new Error('bad request'), { status: 400 });
+      return reply(SEGMENT);
+    } });
+  const result = await store.getJobResult(id);
+  assert.equal(result.status, 'partial_failed');
+  assert.deepEqual(result.failedDocuments.map(d => [d.filename, d.partlyRead === true]), [['long.pdf', false]]);
+  assert.ok(!result.warnings.some(w => /not be fully read/.test(w)));
 });
 
 test('a warning above an opinion does not replace its label in the PDF', () => {

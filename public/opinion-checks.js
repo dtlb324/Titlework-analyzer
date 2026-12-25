@@ -85,6 +85,9 @@ globalThis.TitleOpinionChecks = (() => {
     'FRACTION CONVEYED': 'fraction conveyed', RESERVATIONS: 'reservations',
   };
 
+  // Other labels of the abstract template. Known labels count in any case; other lines only in capitals, so prose is not a label.
+  const OTHER_FIELDS = new Set(['SURFACE', 'TERM', 'AFTER-ACQUIRED TITLE', 'WARRANTY', 'ACKNOWLEDGMENT', 'ISSUES', 'CONFIDENCE']);
+
   // The key fields an abstract marks as unreadable. An abstract that does not use the field layout reports "details".
   function unreadableFields(text) {
     const value = String(text || '');
@@ -100,12 +103,14 @@ globalThis.TitleOpinionChecks = (() => {
         continue;
       }
       const match = line.replace(/^(?:[-*•]\s+)/, '').replace(/^\*\*([^*:]+?)\*\*:/, '$1:').replace(/^\*\*([^*:]+?:)\*\*\s*/, '$1 ')
-        .match(/^([A-Z][A-Z /-]*[A-Z]):\s*(.*)$/);
-      if (match) {
+        .match(/^([A-Z][A-Z /-]*[A-Z]):\s*(.*)$/i);
+      const name = match ? match[1].toUpperCase() : '';
+      const isLabel = Boolean(match) && (match[1] === name || Object.hasOwn(KEY_FIELDS, name) || OTHER_FIELDS.has(name));
+      if (isLabel) {
         sawField = true;
-        field = match[1].trim();
+        field = name;
       }
-      if (Object.hasOwn(KEY_FIELDS, field) && UNREADABLE_MARK.test(match ? match[2] : line)) found.add(KEY_FIELDS[field]);
+      if (Object.hasOwn(KEY_FIELDS, field) && UNREADABLE_MARK.test(isLabel ? match[2] : line)) found.add(KEY_FIELDS[field]);
     }
     return sawField ? [...found] : ['details'];
   }

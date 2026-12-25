@@ -2849,7 +2849,8 @@ function rdCompletenessNotices(job, result) {
   const warnings = Array.isArray(result?.warnings) ? result.warnings : [];
   const failedDocuments = failedDocumentList(result?.failedDocuments);
   const namesOf = list => [...new Set(list.map(d => d?.filename || d?.originalFilename || d?.name).filter(Boolean))];
-  const excluded = failedDocuments.filter(d => !d?.partlyRead).length;
+  // One document can have several failed parts.
+  const excluded = new Set(failedDocuments.filter(d => !d?.partlyRead).map((d, i) => (d && unreadKey(d)) || i)).size;
   const driver = result?.synthesisDriver
     || (warnings.some(w => String(w) === 'synthesis_driver:browser') ? 'browser' : 'server');
   if (driver === 'browser') {
@@ -2879,7 +2880,7 @@ function rdCompletenessNotices(job, result) {
       unread += Number(unreadPages[1]);
       continue;
     }
-    const omitted = text.match(/^(\d+)\s+(?:abstraction\s+|added\s+)?(chunk|document|file)[^.]*\b(failed|omitted|no usable reading)\b/i);
+    const omitted = text.match(/^(\d+)\s+(?:abstraction\s+|added\s+)?(chunk|document|file)[^.]*\b(failed|omitted|excluded|no usable reading)\b/i);
     if (omitted) {
       const n = Number(omitted[1]);
       const noun = /chunk/i.test(omitted[2]) ? 'failed document part' : 'failed document';
@@ -6871,9 +6872,12 @@ async function runStagedAnalysis(files, runOptions = {}) {
 }
 
 function followupLimitations(result) {
-  const names = [...new Set((result?.failedDocuments || []).map(d => d?.filename || d?.originalFilename || d?.name).filter(Boolean))];
+  const namesOf = partly => [...new Set((result?.failedDocuments || []).filter(d => Boolean(d?.partlyRead) === partly).map(d => d?.filename || d?.originalFilename || d?.name).filter(Boolean))];
+  const missing = namesOf(false);
+  const partlyRead = namesOf(true);
   const lines = [
-    ...(names.length ? [`Documents not reflected in this opinion: ${names.join(', ')}.`] : []),
+    ...(missing.length ? [`Documents not reflected in this opinion: ${missing.join(', ')}.`] : []),
+    ...(partlyRead.length ? [`Documents with some pages not read: ${partlyRead.join(', ')}.`] : []),
     ...(result?.warnings || []).map(String).filter(w => !w.startsWith('synthesis_driver:')),
   ];
   // Long lists must not crowd the opinion out of the request.
