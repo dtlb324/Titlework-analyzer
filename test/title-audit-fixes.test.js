@@ -6,9 +6,10 @@ import jobsHandler from '../api/jobs.js';
 import jobRoutesHandler from '../api/jobs/[...path].js';
 import { createPostgresJobStore } from '../api/_lib/jobs.js';
 import { ORIGINAL_FILE_EXPIRED_MESSAGE, parseStorageUrl, resolveReadableObject } from '../api/_lib/storage.js';
-import { processSynthesisJob, PARTIAL_SYNTHESIS_PROMPT } from '../api/_lib/synthesis.js';
+import { buildFollowupMessages as buildServerFollowupMessages, processSynthesisJob, PARTIAL_SYNTHESIS_PROMPT } from '../api/_lib/synthesis.js';
 import { enqueueAbstractionJob, enqueueSynthesisJob, processAbstractionBatch, processSynthesisBatch, retryFailedAbstractionChunks } from '../api/_lib/queue.js';
 import { runModelAbstraction } from '../api/_lib/abstraction.js';
+import { hasKeyIllegibleMarker } from '../public/ocr-accuracy.js';
 import { validateCreateChunkInput, validateCreateJobInput, validateCreateDocumentInput, validateImportContinuationInput, validatePatchJobInput } from '../api/_lib/validators.js';
 
 const tests = [];
@@ -2543,6 +2544,82 @@ test('KPI agreement compares unclamped percentages near 100% without hiding open
   assert.equal(thirds.state, 'stated');
   assert.equal(thirds.warn, '');
   assert.equal(thirds.center, 100);
+});
+
+test('rdCompletenessNotices counts legacy failed chunks without documentId individually', () => {
+  const app = loadIndex({ fetchImpl: offline });
+  app.ctx.RESULT = {
+    failedDocuments: [
+      { chunkId: 'chk_1', filename: 'deed.pdf' },
+      { chunkId: 'chk_2', filename: 'deed.pdf' },
+    ],
+    warnings: [],
+  };
+  const notices = JSON.parse(app.run('JSON.stringify(rdCompletenessNotices({}, RESULT))'));
+  assert.ok(notices.some(n => n.kind === 'omitted_documents' && /Excluded 2 failed documents/.test(n.text)), JSON.stringify(notices));
+
+  // Multiple failed chunks sharing one documentId still count once.
+  app.ctx.RESULT = {
+    failedDocuments: [
+      { documentId: 'doc_1', chunkId: 'chk_1', filename: 'long.pdf' },
+      { documentId: 'doc_1', chunkId: 'chk_2', filename: 'long.pdf' },
+    ],
+    warnings: [],
+  };
+  const grouped = JSON.parse(app.run('JSON.stringify(rdCompletenessNotices({}, RESULT))'));
+  assert.ok(grouped.some(n => n.kind === 'omitted_documents' && /Excluded 1 failed document\./.test(n.text)), JSON.stringify(grouped));
+});
+
+test('followupLimitations disambiguates same-named deeds with mixed read outcomes on server and browser', () => {
+  const result = {
+    failedDocuments: [
+      { documentId: 'doc_a', filename: 'deed.pdf', partlyRead: true, docNumber: 1 },
+      { documentId: 'doc_b', filename: 'deed.pdf' },
+      { documentId: 'doc_c', filename: 'unique.pdf' },
+    ],
+    warnings: [],
+  };
+  const serverPrompt = buildServerFollowupMessages({
+    question: 'What was omitted?',
+    finalTitleOpinion: 'Opinion text',
+    result,
+  }).messages[0].content;
+  const app = loadIndex({ fetchImpl: offline });
+  app.ctx.RESULT = result;
+  const browserPrompt = app.run("buildFollowupMessages('What was omitted?', 'Opinion text', [], RESULT)[0].content");
+  for (const prompt of [serverPrompt, browserPrompt]) {
+    assert.match(prompt, /Documents not reflected in this opinion: deed\.pdf \(omitted upload doc_b\), unique\.pdf\./);
+    assert.match(prompt, /Documents with some pages not read: deed\.pdf \(Doc 1\)\./);
+  }
+});
+
+test('hasKeyIllegibleMarker stays aligned with TitleOpinionChecks.unreadableFields', () => {
+  const { unreadableFields } = globalThis.TitleOpinionChecks;
+  const samples = [
+    ['uppercase key field', 'DOC TYPE: Deed\nGRANTOR: ILLEGIBLE - VERIFY MANUALLY\nGRANTEE: Mary Jones'],
+    ['mixed-case key field', 'DOC TYPE: Deed\nGrantor: ILLEGIBLE - VERIFY MANUALLY\nGrantee: Mary Jones'],
+    ['bold bulleted key field', '- **Recording Ref**: ILLEGIBLE - VERIFY MANUALLY'],
+    ['continuation under key field', 'LEGAL DESC: SE/4 Section 14\nILLEGIBLE - VERIFY MANUALLY'],
+    ['bracketed note under key field', 'GRANTEE: John Smith\n[signature ILLEGIBLE - VERIFY MANUALLY]'],
+    ['non-key template field SURFACE', 'DOC TYPE: Deed\nSURFACE: ILLEGIBLE - VERIFY MANUALLY'],
+    ['non-key template field TERM', 'DOC TYPE: Lease\nTERM: ILLEGIBLE - VERIFY MANUALLY'],
+    ['non-key template field WARRANTY', 'DOC TYPE: Deed\nWARRANTY: ILLEGIBLE - VERIFY MANUALLY'],
+    ['non-key template field ACKNOWLEDGMENT', 'DOC TYPE: Deed\nACKNOWLEDGMENT: ILLEGIBLE - VERIFY MANUALLY'],
+    ['non-key template field AFTER-ACQUIRED TITLE', 'DOC TYPE: Deed\nAFTER-ACQUIRED TITLE: ILLEGIBLE - VERIFY MANUALLY'],
+    ['non-key template field ISSUES', 'DOC TYPE: Deed\nISSUES: ILLEGIBLE - VERIFY MANUALLY'],
+    ['non-key template field CONFIDENCE', 'DOC TYPE: Deed\nCONFIDENCE: ILLEGIBLE - VERIFY MANUALLY'],
+    ['reset by DOCUMENT header', 'GRANTOR: John Smith\nDOCUMENT #2 (extra):\nILLEGIBLE - VERIFY MANUALLY'],
+    ['reset by bracketed header', 'GRANTOR: John Smith\n[NOTES]\nILLEGIBLE - VERIFY MANUALLY'],
+    ['free-form non-template text', 'This deed has text that is ILLEGIBLE - VERIFY MANUALLY near the seal.'],
+    ['clean abstract', 'DOC TYPE: Deed\nGRANTOR: John Smith\nGRANTEE: Mary Jones\nCONFIDENCE: high'],
+  ];
+  for (const [label, text] of samples) {
+    assert.equal(
+      hasKeyIllegibleMarker(text),
+      unreadableFields(text).length > 0,
+      `parity mismatch for ${label}`,
+    );
+  }
 });
 
 // --- run ---

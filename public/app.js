@@ -2857,8 +2857,8 @@ function rdCompletenessNotices(job, result) {
   const warnings = Array.isArray(result?.warnings) ? result.warnings : [];
   const failedDocuments = failedDocumentList(result?.failedDocuments);
   const namesOf = list => [...new Set(list.map(d => d?.filename || d?.originalFilename || d?.name).filter(Boolean))];
-  // One document can have several failed parts.
-  const excluded = new Set(failedDocuments.filter(d => !d?.partlyRead).map((d, i) => (d && unreadKey(d)) || i)).size;
+  // One document can have several failed parts; legacy records without documentId count per chunk.
+  const excluded = new Set(failedDocuments.filter(d => !d?.partlyRead).map((d, i) => d?.documentId || d?.chunkId || d?.id || i)).size;
   const driver = result?.synthesisDriver
     || (warnings.some(w => String(w) === 'synthesis_driver:browser') ? 'browser' : 'server');
   if (driver === 'browser') {
@@ -4359,7 +4359,7 @@ async function fetchServerJobResult(jobId) {
 }
 
 // Older records can lack a document ID. Those parts are still unread, so each stays listed on its own.
-const unreadKey = part => part.documentId || part.id || part.originalFilename || part.filename || '';
+const unreadKey = part => part.documentId || part.chunkId || part.id || part.originalFilename || part.filename || '';
 
 // One entry per document, however many of its parts failed.
 function unreadDocumentsFrom(parts) {
@@ -4378,8 +4378,15 @@ function unreadDocumentsFrom(parts) {
 }
 
 function markPartlyRead(unreadDocuments, readings) {
-  const readIds = new Set(readings.map(item => item.documentId).filter(Boolean));
-  return unreadDocuments.map(doc => (readIds.has(doc.documentId) ? { ...doc, partlyRead: true } : doc));
+  const docNumbers = new Map();
+  readings.forEach((item, index) => {
+    if (item.documentId) docNumbers.set(item.documentId, item.docNumber || index + 1);
+  });
+  return unreadDocuments.map(doc => (
+    docNumbers.has(doc.documentId)
+      ? { ...doc, partlyRead: true, docNumber: docNumbers.get(doc.documentId) }
+      : doc
+  ));
 }
 
 // What the last opinion could not use, without documents this tab has read since. A lost synthesis segment was read, so it is not included.
@@ -6880,9 +6887,32 @@ async function runStagedAnalysis(files, runOptions = {}) {
 }
 
 function followupLimitations(result) {
-  const namesOf = partly => [...new Set((result?.failedDocuments || []).filter(d => Boolean(d?.partlyRead) === partly).map(d => d?.filename || d?.originalFilename || d?.name).filter(Boolean))];
-  const missing = namesOf(false);
-  const partlyRead = namesOf(true);
+  const byId = new Map();
+  (result?.failedDocuments || []).forEach((d, i) => {
+    const name = d?.filename || d?.originalFilename || d?.name;
+    if (!name) return;
+    const id = d?.documentId || d?.chunkId || d?.id || `idx:${i}`;
+    const prev = byId.get(id);
+    byId.set(id, {
+      name,
+      documentId: d?.documentId || d?.id || d?.chunkId || null,
+      partlyRead: Boolean(prev?.partlyRead || d?.partlyRead),
+      docNumber: prev?.docNumber || (Number.isInteger(d?.docNumber) && d.docNumber > 0 ? d.docNumber : null),
+    });
+  });
+  const entries = [...byId.values()];
+  const missingNames = new Set(entries.filter(e => !e.partlyRead).map(e => e.name));
+  const partlyNames = new Set(entries.filter(e => e.partlyRead).map(e => e.name));
+  const colliding = new Set([...missingNames].filter(name => partlyNames.has(name)));
+  const format = entry => {
+    if (!colliding.has(entry.name)) return entry.name;
+    if (entry.partlyRead) {
+      return entry.docNumber ? `${entry.name} (Doc ${entry.docNumber})` : `${entry.name} (${entry.documentId || 'partly read upload'})`;
+    }
+    return `${entry.name} (${entry.documentId ? `omitted upload ${entry.documentId}` : 'omitted upload'})`;
+  };
+  const missing = [...new Set(entries.filter(e => !e.partlyRead).map(format))];
+  const partlyRead = [...new Set(entries.filter(e => e.partlyRead).map(format))];
   const lines = [
     ...(missing.length ? [`Documents not reflected in this opinion: ${missing.join(', ')}.`] : []),
     ...(partlyRead.length ? [`Documents with some pages not read: ${partlyRead.join(', ')}.`] : []),

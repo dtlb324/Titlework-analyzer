@@ -1957,6 +1957,11 @@ export async function processSynthesisJob(jobId, options = {}) {
 
 async function collectFailedDocuments(store, jobId, abstracts) {
   const readIds = new Set(abstracts.map(item => item.documentId || item.id).filter(Boolean));
+  const docNumbersById = new Map();
+  abstracts.forEach((item, index) => {
+    const id = item.documentId || item.id;
+    if (id) docNumbersById.set(id, item.docNumber || index + 1);
+  });
   const chunks = store.listFailedChunks
     ? await store.listFailedChunks(jobId)
     : (store.listChunks ? (await store.listChunks(jobId)).filter(chunk => chunk.abstractionStatus === 'failed') : []);
@@ -1969,7 +1974,12 @@ async function collectFailedDocuments(store, jobId, abstracts) {
   })), ...chunks.map(chunk => ({
     chunkId: chunk.id,
     documentId: chunk.documentId,
-    ...(readIds.has(chunk.documentId) ? { partlyRead: true } : {}),
+    ...(readIds.has(chunk.documentId)
+      ? {
+          partlyRead: true,
+          ...(docNumbersById.has(chunk.documentId) ? { docNumber: docNumbersById.get(chunk.documentId) } : {}),
+        }
+      : {}),
     chunkOrder: chunk.chunkOrder,
     filename: chunk.originalFilename,
     pageStart: chunk.pageStart,
@@ -2053,9 +2063,32 @@ function truncateForBudget(text, maxBytes) {
 }
 
 function followupLimitations(result, envelopeBytes) {
-  const namesOf = partly => [...new Set((result?.failedDocuments || []).filter(d => Boolean(d?.partlyRead) === partly).map(d => d?.filename || d?.originalFilename || d?.name).filter(Boolean))];
-  const missing = namesOf(false);
-  const partlyRead = namesOf(true);
+  const byId = new Map();
+  (result?.failedDocuments || []).forEach((d, i) => {
+    const name = d?.filename || d?.originalFilename || d?.name;
+    if (!name) return;
+    const id = d?.documentId || d?.chunkId || d?.id || `idx:${i}`;
+    const prev = byId.get(id);
+    byId.set(id, {
+      name,
+      documentId: d?.documentId || d?.id || d?.chunkId || null,
+      partlyRead: Boolean(prev?.partlyRead || d?.partlyRead),
+      docNumber: prev?.docNumber || (Number.isInteger(d?.docNumber) && d.docNumber > 0 ? d.docNumber : null),
+    });
+  });
+  const entries = [...byId.values()];
+  const missingNames = new Set(entries.filter(e => !e.partlyRead).map(e => e.name));
+  const partlyNames = new Set(entries.filter(e => e.partlyRead).map(e => e.name));
+  const colliding = new Set([...missingNames].filter(name => partlyNames.has(name)));
+  const format = entry => {
+    if (!colliding.has(entry.name)) return entry.name;
+    if (entry.partlyRead) {
+      return entry.docNumber ? `${entry.name} (Doc ${entry.docNumber})` : `${entry.name} (${entry.documentId || 'partly read upload'})`;
+    }
+    return `${entry.name} (${entry.documentId ? `omitted upload ${entry.documentId}` : 'omitted upload'})`;
+  };
+  const missing = [...new Set(entries.filter(e => !e.partlyRead).map(format))];
+  const partlyRead = [...new Set(entries.filter(e => e.partlyRead).map(format))];
   const lines = [
     ...(missing.length ? [`Documents not reflected in this opinion: ${missing.join(', ')}.`] : []),
     ...(partlyRead.length ? [`Documents with some pages not read: ${partlyRead.join(', ')}.`] : []),

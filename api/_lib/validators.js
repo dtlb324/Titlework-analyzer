@@ -340,6 +340,7 @@ function sanitizeResultFailedDocument(value) {
     originalFilename: truncateText(value.originalFilename || value.filename || value.name, MAX_FILENAME_LENGTH),
     errorMessage: truncateText(value.errorMessage || value.lastError || value.error, 1000),
     ...(value.partlyRead === true ? { partlyRead: true } : {}),
+    ...(Number.isInteger(value.docNumber) && value.docNumber > 0 ? { docNumber: value.docNumber } : {}),
   };
 }
 
