@@ -78,6 +78,51 @@ globalThis.TitleOpinionChecks = (() => {
     return listWarnings('Parts of these summaries could not be confirmed in the document text, so check them by hand: ', items);
   }
 
+  const UNREADABLE_MARK = /ILLEGIBLE\s*[-—]\s*VERIFY MANUALLY/i;
+  const KEY_FIELDS = {
+    'DOC TYPE': 'document type', GRANTOR: 'grantor', GRANTEE: 'grantee', 'DATE EXECUTED': 'date executed', 'DATE RECORDED': 'date recorded',
+    'RECORDING REF': 'recording reference', 'LEGAL DESC': 'legal description', MINERALS: 'minerals', 'ROYALTY/NPRI': 'royalty',
+    'FRACTION CONVEYED': 'fraction conveyed', RESERVATIONS: 'reservations',
+  };
+
+  // Other labels of the abstract template. Known labels count in any case; other lines only in capitals, so prose is not a label.
+  const OTHER_FIELDS = new Set(['SURFACE', 'TERM', 'AFTER-ACQUIRED TITLE', 'WARRANTY', 'ACKNOWLEDGMENT', 'ISSUES', 'CONFIDENCE']);
+
+  // The key fields an abstract marks as unreadable. An abstract that does not use the field layout reports "details".
+  function unreadableFields(text) {
+    const value = String(text || '');
+    if (!UNREADABLE_MARK.test(value)) return [];
+    const found = new Set();
+    let sawField = false;
+    let field = null;
+    for (const rawLine of value.replace(/\r\n?/g, '\n').split('\n')) {
+      const line = rawLine.trim();
+      if (!line || /^```/.test(line)) continue;
+      if (/^DOCUMENT\s*#\d+(?:\s*\([^)]*\))?\s*:?/i.test(line) || (/^\[[^\]]+\]$/.test(line) && !UNREADABLE_MARK.test(line))) {
+        field = null;
+        continue;
+      }
+      const match = line.replace(/^(?:[-*•]\s+)/, '').replace(/^\*\*([^*:]+?)\*\*:/, '$1:').replace(/^\*\*([^*:]+?:)\*\*\s*/, '$1 ')
+        .match(/^([A-Z][A-Z /-]*[A-Z]):\s*(.*)$/i);
+      const name = match ? match[1].toUpperCase() : '';
+      const isLabel = Boolean(match) && (match[1] === name || Object.hasOwn(KEY_FIELDS, name) || OTHER_FIELDS.has(name));
+      if (isLabel) {
+        sawField = true;
+        field = name;
+      }
+      if (Object.hasOwn(KEY_FIELDS, field) && UNREADABLE_MARK.test(isLabel ? match[2] : line)) found.add(KEY_FIELDS[field]);
+    }
+    return sawField ? [...found] : ['details'];
+  }
+
+  function unreadableDetailWarnings(abstracts) {
+    const items = numbered(abstracts).flatMap(item => {
+      const names = unreadableFields(item.abstract);
+      return names.length ? [`${label(item)}: ${names.join(' and ')}`] : [];
+    });
+    return listWarnings('Key details could not be read in these documents, so check them by hand: ', items);
+  }
+
   // --- Chain rows against the abstract they cite. A value that is missing, unreadable or ambiguous is never a conflict.
 
   const UNREADABLE = /illegible|unclear|not (?:stated|visible|applicable|legible)|unrecorded|unknown|verify manually|\[\s*\?|\?\?|^\s*(?:n\/?a|none|-+|—|–)?\s*$/i;
@@ -337,5 +382,5 @@ globalThis.TitleOpinionChecks = (() => {
     ];
   }
 
-  return { citedDocumentNumbers, listWarnings, documentCoverageWarnings, abstractReviewWarnings, opinionConflictWarnings };
+  return { citedDocumentNumbers, listWarnings, documentCoverageWarnings, abstractReviewWarnings, unreadableFields, unreadableDetailWarnings, opinionConflictWarnings };
 })();

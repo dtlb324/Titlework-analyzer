@@ -8,7 +8,7 @@ import { buildMergeUserMessageContent } from './anthropic-request.js';
 import { runWithConcurrency } from './concurrency.js';
 import '../../public/opinion-checks.js';
 
-const { documentCoverageWarnings, abstractReviewWarnings, opinionConflictWarnings } = globalThis.TitleOpinionChecks;
+const { documentCoverageWarnings, abstractReviewWarnings, unreadableDetailWarnings, opinionConflictWarnings } = globalThis.TitleOpinionChecks;
 
 const DEFAULT_FINAL_SYNTHESIS_MODEL = 'claude-sonnet-5-6';
 
@@ -1621,10 +1621,10 @@ export async function processSynthesisJob(jobId, options = {}) {
   const contextNotes = job.contextNotes || options.contextNotes || '';
 
   let result = existingResult || null;
-  const reviewWarnings = abstractReviewWarnings(abstracts);
+  const reviewWarnings = [...abstractReviewWarnings(abstracts), ...unreadableDetailWarnings(abstracts)];
   let failedDocumentRefs = null;
   async function failedDocumentsForMerge() {
-    if (!failedDocumentRefs) failedDocumentRefs = await collectFailedDocuments(store, jobId);
+    if (!failedDocumentRefs) failedDocumentRefs = await collectFailedDocuments(store, jobId, abstracts);
     return failedDocumentRefs;
   }
   let splitDegradationWarningRefs = null;
@@ -1688,7 +1688,7 @@ export async function processSynthesisJob(jobId, options = {}) {
       const opinionWarnings = segmentResultWarnings(onlySummary);
       if (!validation.ok) opinionWarnings.push(`final_validation_failed: ${validation.reason}`);
       const failedDocs = await failedDocumentsForMerge();
-      if (failedDocs.length) opinionWarnings.push(`${failedDocs.length} document abstract(s) excluded due to abstraction failure.`);
+      opinionWarnings.push(...unreadDocumentWarnings(failedDocs));
       const uncited = validation.ok ? documentCoverageWarnings(abstracts, onlySummary.summaryText) : [];
       opinionWarnings.push(...uncited);
       if (validation.ok) opinionWarnings.push(...opinionConflictWarnings(abstracts, onlySummary.summaryText));
@@ -1746,7 +1746,7 @@ export async function processSynthesisJob(jobId, options = {}) {
         recoverablePreview = validation.ok && Boolean(merged.previewSaved || merged.recovered);
         lastMergeStreamMeta = { streamed: merged.streamed, timeToFirstDeltaMs: merged.timeToFirstDeltaMs };
         const failedDocs = await failedDocumentsForMerge();
-        if (failedDocs.length) warningsAccum.push(`${failedDocs.length} document abstract(s) excluded due to abstraction failure.`);
+        warningsAccum.push(...unreadDocumentWarnings(failedDocs));
         const uncited = validation.ok ? documentCoverageWarnings(abstracts, merged.text) : [];
         warningsAccum.push(...uncited);
         if (validation.ok) warningsAccum.push(...opinionConflictWarnings(abstracts, merged.text));
@@ -1833,8 +1833,8 @@ export async function processSynthesisJob(jobId, options = {}) {
           }
           recoverablePreview = validation.ok && Boolean(merged.previewSaved || merged.recovered);
           lastMergeStreamMeta = { streamed: merged.streamed, timeToFirstDeltaMs: merged.timeToFirstDeltaMs };
-          const failedDocs = await failedDocumentsForMerge();
-          if (failedDocs.length) warningsAccum.push(`${failedDocs.length} document abstract(s) excluded due to abstraction failure.`);
+          const failedDocs = withDocumentsLostWithSegments(await failedDocumentsForMerge(), failedSegments);
+          warningsAccum.push(...unreadDocumentWarnings(failedDocs));
           const lostIds = new Set(failedSegments.flatMap(segment => segment.documentIds || []));
           const mergedDocs = abstracts.filter(item => !lostIds.has(item.documentId || item.id));
           if (validation.ok) warningsAccum.push(...documentCoverageWarnings(mergedDocs, merged.text), ...opinionConflictWarnings(abstracts, merged.text));
@@ -1845,7 +1845,7 @@ export async function processSynthesisJob(jobId, options = {}) {
             status: resultStatus,
             finalTitleOpinion: validation.ok ? merged.text : '',
             warnings: warningsAccum,
-            failedDocuments: withDocumentsLostWithSegments(failedDocs, failedSegments),
+            failedDocuments: failedDocs,
             modelUsed: merged.model,
             inputTokens: tokensAccum.inputTokens,
             outputTokens: tokensAccum.outputTokens,
@@ -1955,7 +1955,13 @@ export async function processSynthesisJob(jobId, options = {}) {
   };
 }
 
-async function collectFailedDocuments(store, jobId) {
+async function collectFailedDocuments(store, jobId, abstracts) {
+  const readIds = new Set(abstracts.map(item => item.documentId || item.id).filter(Boolean));
+  const docNumbersById = new Map();
+  abstracts.forEach((item, index) => {
+    const id = item.documentId || item.id;
+    if (id) docNumbersById.set(id, item.docNumber || index + 1);
+  });
   const chunks = store.listFailedChunks
     ? await store.listFailedChunks(jobId)
     : (store.listChunks ? (await store.listChunks(jobId)).filter(chunk => chunk.abstractionStatus === 'failed') : []);
@@ -1968,6 +1974,12 @@ async function collectFailedDocuments(store, jobId) {
   })), ...chunks.map(chunk => ({
     chunkId: chunk.id,
     documentId: chunk.documentId,
+    ...(readIds.has(chunk.documentId)
+      ? {
+          partlyRead: true,
+          ...(docNumbersById.has(chunk.documentId) ? { docNumber: docNumbersById.get(chunk.documentId) } : {}),
+        }
+      : {}),
     chunkOrder: chunk.chunkOrder,
     filename: chunk.originalFilename,
     pageStart: chunk.pageStart,
@@ -1987,7 +1999,21 @@ function withDocumentsLostWithSegments(failedDocs, failedSegments) {
     errorType: LOST_SEGMENT_ERROR,
     errorMessage: `Read, but left out of the opinion because part ${segment.segmentIndex + 1} of the synthesis failed.`,
   })));
-  return [...failedDocs, ...lost.filter(doc => !alreadyListed.has(doc.documentId))];
+  // The pages that were read went with the segment.
+  const lostIds = new Set(lost.map(doc => doc.documentId));
+  const listed = failedDocs.map(({ partlyRead, ...doc }) => (partlyRead && !lostIds.has(doc.documentId) ? { ...doc, partlyRead } : doc));
+  return [...listed, ...lost.filter(doc => !alreadyListed.has(doc.documentId))];
+}
+
+function unreadDocumentWarnings(failedDocs) {
+  const count = docs => new Set(docs.map(doc => doc.documentId || doc.chunkId)).size;
+  const unread = failedDocs.filter(doc => doc.errorType !== LOST_SEGMENT_ERROR);
+  const missing = count(unread.filter(doc => !doc.partlyRead));
+  const partly = count(unread.filter(doc => doc.partlyRead));
+  return [
+    ...(missing ? [`${missing} document abstract(s) excluded due to abstraction failure.`] : []),
+    ...(partly ? [`${partly} document(s) could not be fully read; the unread pages were omitted from synthesis.`] : []),
+  ];
 }
 
 function segmentResultWarnings(segment) {
@@ -2037,9 +2063,35 @@ function truncateForBudget(text, maxBytes) {
 }
 
 function followupLimitations(result, envelopeBytes) {
-  const names = [...new Set((result?.failedDocuments || []).map(d => d?.filename || d?.originalFilename || d?.name).filter(Boolean))];
+  const byId = new Map();
+  (result?.failedDocuments || []).forEach((d, i) => {
+    const name = d?.filename || d?.originalFilename || d?.name;
+    if (!name) return;
+    const id = d?.documentId || d?.chunkId || d?.id || `idx:${i}`;
+    const prev = byId.get(id);
+    byId.set(id, {
+      name,
+      documentId: d?.documentId || d?.id || d?.chunkId || null,
+      partlyRead: Boolean(prev?.partlyRead || d?.partlyRead),
+      docNumber: prev?.docNumber || (Number.isInteger(d?.docNumber) && d.docNumber > 0 ? d.docNumber : null),
+    });
+  });
+  const entries = [...byId.values()];
+  const missingNames = new Set(entries.filter(e => !e.partlyRead).map(e => e.name));
+  const partlyNames = new Set(entries.filter(e => e.partlyRead).map(e => e.name));
+  const colliding = new Set([...missingNames].filter(name => partlyNames.has(name)));
+  const format = entry => {
+    if (!colliding.has(entry.name)) return entry.name;
+    if (entry.partlyRead) {
+      return entry.docNumber ? `${entry.name} (Doc ${entry.docNumber})` : `${entry.name} (${entry.documentId || 'partly read upload'})`;
+    }
+    return `${entry.name} (${entry.documentId ? `omitted upload ${entry.documentId}` : 'omitted upload'})`;
+  };
+  const missing = [...new Set(entries.filter(e => !e.partlyRead).map(format))];
+  const partlyRead = [...new Set(entries.filter(e => e.partlyRead).map(format))];
   const lines = [
-    ...(names.length ? [`Documents not reflected in this opinion: ${names.join(', ')}.`] : []),
+    ...(missing.length ? [`Documents not reflected in this opinion: ${missing.join(', ')}.`] : []),
+    ...(partlyRead.length ? [`Documents with some pages not read: ${partlyRead.join(', ')}.`] : []),
     ...(result?.warnings || []).map(String).filter(w => !w.startsWith('synthesis_driver:')),
   ];
   // Long lists must not crowd the opinion out of the request.
