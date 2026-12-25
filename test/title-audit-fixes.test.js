@@ -1042,6 +1042,7 @@ test('documents added after a job-page re-read keep what it found', async () => 
   const home = tab.app.run('latestTitleOpinion()');
   assert.notEqual(home.content, 'FIRST OPINION', 'the home page shows the newer opinion');
   assert.deepEqual([home.exportContext.job.status, home.exportContext.job.failedDocuments], ['complete', 0]);
+  assert.deepEqual([home.exportContext.job.subjectTract, home.exportContext.job.totalDocuments], ['SE/4 Section 14', 2]);
   const added = await addNewPdf(tab, { onServer: true });
   assert.ok(!tab.calls.some(call => call.endsWith('/import-continuation')), 'the older server readings are not used');
   assert.match(tab.synthesized.at(-1), /REREAD long\.pdf/);
@@ -1941,6 +1942,105 @@ test('a file name containing "truncated" does not hide the warning about it', ()
   assert.ok(notices.some(n => n.kind === 'truncated_opinion'));
 });
 
+test('the headline never rounds an open interest up to 100%', () => {
+  const app = loadIndex({ fetchImpl: offline });
+  const stats = owners => { app.ctx.OWNERS = owners; return app.run('rdOpinionStats({ owners: OWNERS })'); };
+  const pct = (...values) => stats(values.map(value => ({ value }))).reconciledPct;
+  assert.equal(pct(0.99961), 99.9);
+  assert.equal(pct(0.99999), 99.9);
+  assert.equal(pct(0.5, 0.5), 100);
+  assert.equal(pct(0.33333333, 0.33333333, 0.33333333), 100);
+  assert.equal(pct(0.875), 87.5);
+  const open = { owners: [], defects: [], sections: [], summary: '', stats: stats([{ value: 0.9996, name: 'A' }, { value: 0.0004, name: 'B', interest: '1/2500', unreconciled: true }]) };
+  assert.equal(open.stats.reconciledPct, 99.9);
+  app.ctx.PARSED = open;
+  const sub = () => app.run('rdReconciledKpi(PARSED).sub.join(" ")');
+  assert.equal(sub(), 'Less than 0.1% open B 1/2500');
+  app.ctx.PARSED = { ...open, stats: stats([{ value: 0.3333 }, { value: 0.3333 }, { value: 0.3333 }]) };
+  assert.equal(sub(), 'Less than 0.1% open');
+  app.ctx.PARSED = { ...open, stats: stats([{ value: 0.998 }]) };
+  assert.equal(sub(), '0.2% open');
+});
+
+function pdfApp() {
+  const app = loadIndex({ fetchImpl: offline });
+  const saved = [];
+  const pages = [];
+  app.ctx.jspdf = { jsPDF: class {
+    constructor() { this.internal = { pageSize: { getWidth: () => 216, getHeight: () => 279 }, getNumberOfPages: () => 1 }; }
+    splitTextToSize(text) { return String(text).split('\n'); }
+    text(text, x, y) { pages.push({ text: String(text), y }); }
+    save(name) { saved.push(name); }
+    setFillColor() {} setDrawColor() {} setTextColor() {} setFontSize() {} setFont() {} rect() {} line() {} addPage() { pages.push({ text: '<page>' }); } setPage() {}
+  } };
+  const card = { querySelector: () => ({ childNodes: [{ tagName: 'P', innerHTML: 'OPINION BODY', textContent: 'OPINION BODY' }] }), closest: () => null };
+  for (const id of ['results', 'jobResults']) app.getEl(id).querySelectorAll = selector => (selector === '.analysis-card' ? [card] : []);
+  return { app, saved, pages, text: () => pages.map(p => p.text).join('\n') };
+}
+
+test('PDFs of two jobs with the same name get different file names and show their own tract', () => {
+  const names = [];
+  for (const [id, tract] of [['job_aaaaaaaa-1111', 'SE/4 Section 14\nReeves County'], ['job_bbbbbbbb-2222', 'NW/4 Section 20']]) {
+    const { app, saved, text } = pdfApp();
+    app.ctx.JOB = { id, jobName: 'Smith Ranch', subjectTract: tract, status: 'complete' };
+    app.run('rdLatestJob = { jobId: JOB.id, job: JOB, result: { warnings: [] } }');
+    assert.equal(app.run("downloadPDF({ rootElement: document.getElementById('jobResults'), tractOverride: 'Smith Ranch' })"), true);
+    names.push(...saved);
+    for (const line of tract.split('\n')) assert.ok(text().includes(line), line);
+    assert.ok(text().indexOf(tract.split('\n')[0]) < text().indexOf('OPINION BODY'), 'the tract comes before the opinion');
+  }
+  const date = new Date().toISOString().slice(0, 10);
+  assert.deepEqual(names, [`Title-Analysis-Smith-Ranch-aaaaaaaa-${date}.pdf`, `Title-Analysis-Smith-Ranch-bbbbbbbb-${date}.pdf`]);
+});
+
+test('a home-page PDF uses the tract its opinion was written for, not the form', () => {
+  const { app, saved, text } = pdfApp();
+  app.getEl('tractDescription').value = 'TRACT TYPED LATER';
+  app.run(`conversationHistory = [{ role: 'assistant', kind: 'title-opinion', content: 'o', exportContext: homeRunExportContext('job_cccccccc-3', 'SW/4 Section 9', 1, 1, 0, { status: 'complete' }) }]`);
+  app.run('downloadPDF()');
+  assert.match(saved[0], /^Title-Analysis-SW-4-Section-9-cccccccc-/);
+  assert.ok(text().includes('SW/4 Section 9'));
+  assert.ok(!text().includes('TRACT TYPED LATER'));
+});
+
+test('a job without a name or tract still gets one clean PDF file name', () => {
+  const { app, saved, text } = pdfApp();
+  app.run("rdLatestJob = { jobId: 'job_dddddddd-4', job: { id: 'job_dddddddd-4', status: 'complete' }, result: {} }");
+  app.run("downloadPDF({ rootElement: document.getElementById('jobResults'), tractOverride: 'Job dddddddd' })");
+  assert.match(saved[0], /^Title-Analysis-Job-dddddddd-\d{4}-\d\d-\d\d\.pdf$/);
+  assert.ok(!text().includes('LEGAL DESCRIPTION'));
+
+  // The name happens to contain the ID, and the form holds another job's tract.
+  app.run("downloadPDF({ rootElement: document.getElementById('jobResults'), tractOverride: 'Tract dddddddd' })");
+  assert.match(saved[1], /^Title-Analysis-Tract-dddddddd-dddddddd-/);
+  app.getEl('tractDescription').value = 'DRAFT FOR ANOTHER JOB';
+  app.run(`conversationHistory = [{ role: 'assistant', kind: 'title-opinion', content: 'o', exportContext: homeRunExportContext('job_eeeeeeee-5', '', 1, 1, 0, { status: 'complete' }) }]`);
+  app.run('downloadPDF()');
+  assert.match(saved[2], /^Title-Analysis-eeeeeeee-/);
+});
+
+test('the tract heading is never left alone at the bottom of a page', () => {
+  for (let count = 20; count < 60; count++) {
+    const { app, pages } = pdfApp();
+    app.ctx.WARNINGS = Array.from({ length: count }, (_, i) => `warning ${i}`);
+    app.run("rdLatestJob = { jobId: 'job_f', job: { id: 'job_f', status: 'complete', subjectTract: 'SE/4 Section 14' }, result: { warnings: WARNINGS } }");
+    app.run("downloadPDF({ rootElement: document.getElementById('jobResults'), tractOverride: 'x' })");
+    const at = pages.findIndex(p => p.text === 'LEGAL DESCRIPTION');
+    assert.equal(pages[at + 1].text, 'SE/4 Section 14', `${count} warnings`);
+  }
+});
+
+test('a long tract is printed whole, and characters the PDF cannot show are reported', () => {
+  const { app, pages, text } = pdfApp();
+  const lines = Array.from({ length: 200 }, (_, i) => `CALL ${i + 1}: thence north`);
+  app.ctx.TRACT = [...lines, 'Bearing \u2220 45'].join('\n');
+  app.run("rdLatestJob = { jobId: 'job_e', job: { id: 'job_e', status: 'complete', subjectTract: TRACT }, result: {} }");
+  app.run("downloadPDF({ rootElement: document.getElementById('jobResults'), tractOverride: 'x' })");
+  for (const line of lines) assert.ok(pages.some(p => p.text === line), line);
+  assert.ok(pages.filter(p => p.y).every(p => p.y <= 279), 'nothing runs off the page');
+  assert.match(text(), /1 character in this opinion could not be shown in this PDF/);
+});
+
 const twoPartsFailed = { name: 'long.pdf', chunks: [{ text: 'DOC TYPE: Deed\nGRANTOR: OLD READING' }, { fail: true }, { fail: true }] };
 const homeCounts = tab => {
   const { job } = tab.app.run('latestTitleOpinion()').exportContext;
@@ -2178,6 +2278,41 @@ test('runModelAbstraction treats model_context_window_exceeded as output_truncat
     }),
     err => err.code === 'output_truncated' && /model_context_window_exceeded/.test(err.message),
   );
+});
+
+test('KPI agreement compares unclamped percentages near 100% without hiding open shares', () => {
+  const app = loadIndex({ fetchImpl: offline });
+  const kpi = (owners, summary) => {
+    app.ctx.OWNERS = owners;
+    app.ctx.SUMMARY = [summary];
+    return JSON.parse(app.run('JSON.stringify(rdReconciledKpi({ owners: OWNERS, defects: [], sections: [], summary: SUMMARY, stats: rdOpinionStats({ owners: OWNERS, defects: [], sections: [], summary: SUMMARY }) }))'));
+  };
+
+  // Exact 99.96% reconciled agrees with 2499/2500 + 1/2500 open.
+  const exact = kpi([{ value: 0.9996, name: 'A' }, { value: 0.0004, name: 'B', interest: '1/2500', unreconciled: true }], '99.96% reconciled');
+  assert.equal(exact.state, 'stated');
+  assert.equal(exact.warn, '');
+  assert.equal(exact.center, 99.96);
+  assert.ok(exact.sub.join(' ').includes('Less than 0.1% open'));
+
+  // Exact 0.04% unreconciled complements 99.96% without warning.
+  const openOnly = kpi([{ value: 0.9996, name: 'A' }, { value: 0.0004, name: 'B', interest: '1/2500', unreconciled: true }], '0.04% unreconciled');
+  assert.equal(openOnly.state, 'computed');
+  assert.equal(openOnly.warn, '');
+  assert.equal(openOnly.value, 99.9);
+  assert.equal(openOnly.center, 99.9);
+  assert.ok(openOnly.sub.join(' ').includes('Less than 0.1% open'));
+
+  // Claiming 100% reconciled while 0.01% remains open still warns.
+  const falseFull = kpi([{ value: 0.9999, name: 'A' }], '100% reconciled');
+  assert.equal(falseFull.state, 'mismatch');
+  assert.ok(falseFull.warn);
+
+  // Rounded thirds still match 100%.
+  const thirds = kpi([{ value: 0.33333333 }, { value: 0.33333333 }, { value: 0.33333333 }], '100% reconciled');
+  assert.equal(thirds.state, 'stated');
+  assert.equal(thirds.warn, '');
+  assert.equal(thirds.center, 100);
 });
 
 // --- run ---

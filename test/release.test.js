@@ -365,6 +365,11 @@ test('release workflows and image context encode immutable Cloud Run deployment 
     assert(workerDeploySection.includes(sharedEnvVar), `Expected worker deploy to set ${sharedEnvVar}`);
     assert(apiDeploySection.includes(sharedEnvVar), `Expected API deploy to set ${sharedEnvVar}`);
   }
+  for (const section of [workerDeploySection, apiDeploySection]) {
+    assert(section.includes('--tag candidate') && section.includes('--no-traffic'), 'Expected new revisions to deploy without traffic');
+  }
+  assert(releaseWorkflow.indexOf('verify-release.mjs \\') < releaseWorkflow.indexOf('update-traffic'), 'Expected verification before traffic moves');
+  assert(!releaseWorkflow.includes("format='value(status.url)'"), 'Expected verification not to call the revision users are on');
   assert(releaseWorkflow.includes('gh release'), 'Expected workflow to create or update GitHub Release');
   assert(releaseWorkflow.includes('GH_REPO: ${{ github.repository }}'), 'Expected github-release job to set GH_REPO without a checkout');
   assert(releaseWorkflow.includes('--json tagName,isLatest'), 'Expected workflow to enforce that the GitHub Release is marked Latest');
@@ -506,6 +511,114 @@ exit 0
   rmSync(dir, { recursive: true, force: true });
 });
 
+function workflowStepScript(workflow, step) {
+  const lines = workflow.split('\n');
+  const stepAt = lines.indexOf(`      - name: ${step}`);
+  assert(stepAt >= 0, `Expected step ${step}`);
+  const runAt = lines.indexOf('        run: |', stepAt);
+  const end = lines.findIndex((line, i) => i > runAt && line.trim() && !line.startsWith('          '));
+  return lines.slice(runAt + 1, end === -1 ? undefined : end).map(line => line.slice(10)).join('\n');
+}
+
+test('a release takes traffic only after verification, and a new service can still be created', () => {
+  const workflow = readFileSync(join(root, '.github/workflows/release.yml'), 'utf8');
+  const dir = mkdtempSync(join(tmpdir(), 'cloud-run-release-'));
+  const stub = join(dir, 'gcloud');
+  writeFileSync(stub, `#!/bin/bash
+printf '%s\n' "$*" >> "$STUB_LOG"
+if [[ "$*" == *"$STUB_FAIL"* && -n "$STUB_FAIL" ]]; then echo "stub failure" >&2; exit 1; fi
+if [[ "$1 $2 $3" == "run services list" ]]; then printf '%s\n' "$STUB_READY"; fi
+exit 0
+`);
+  chmodSync(stub, 0o755);
+  let runs = 0;
+  const run = (step, { ready = '', fail = '', envExtra = {} } = {}) => {
+    const log = join(dir, `calls-${runs += 1}`);
+    writeFileSync(log, '');
+    const result = spawnSync('bash', ['-c', workflowStepScript(workflow, step)], { encoding: 'utf8', env: {
+      PATH: `${dir}:${process.env.PATH}`, STUB_LOG: log, STUB_READY: ready, STUB_FAIL: fail, GCP_PROJECT_ID: 'p', GCP_REGION: 'r',
+      API_SERVICE: 'the-api', WORKER_SERVICE: 'the-worker', GCP_RUNTIME_SERVICE_ACCOUNT: '', GITHUB_REF_NAME: 'v9.9.9', GITHUB_SHA: 'abc',
+      IMAGE_DIGEST: 'sha256:abc', IMAGE_DIGEST_REF: 'image@sha256:abc', ...envExtra,
+    } });
+    const raw = readFileSync(log, 'utf8').trim();
+    return { status: result.status, stderr: result.stderr, calls: raw ? raw.split('\n') : [] };
+  };
+  try {
+    for (const [step, service] of [['Deploy worker from immutable image', 'the-worker'], ['Deploy API from immutable image', 'the-api']]) {
+      const update = run(step, { ready: `${service}-00007-abc` });
+      const deploy = update.calls.find(call => call.startsWith('run deploy'));
+      assert(update.status === 0, `Expected ${step} to pass: ${update.stderr}`);
+      assert(update.calls[0].includes(`metadata.name=${service}`), `Expected ${step} to look up ${service}`);
+      assert(deploy.startsWith(`run deploy ${service} `) && deploy.includes('--no-traffic') && deploy.includes('--tag candidate'), `Expected no traffic for an existing service, got ${deploy}`);
+
+      const created = run(step).calls.find(call => call.startsWith('run deploy'));
+      assert(created.includes('--tag candidate') && !created.includes('--no-traffic'), 'Cloud Run refuses --no-traffic when it creates a service');
+
+      const unknown = run(step, { fail: 'services list' });
+      assert(unknown.status !== 0 && !unknown.calls.some(call => call.startsWith('run deploy')), 'Expected a failed lookup to stop the deploy');
+    }
+    // Verify step parses worker.revision and api.revision into GITHUB_OUTPUT.
+    const nodeStub = join(dir, 'node');
+    const realNode = process.execPath;
+    writeFileSync(nodeStub, `#!/bin/bash
+if [[ "$1" == "scripts/verify-release.mjs" ]]; then
+  printf '{"ok":true,"worker":{"revision":"the-worker-00008-new"},"api":{"revision":"the-api-00008-new"}}\n'
+  exit 0
+fi
+exec "${realNode}" "$@"
+`);
+    chmodSync(nodeStub, 0o755);
+    const ghOutput = join(dir, 'github-output');
+    writeFileSync(ghOutput, '');
+    const verified = run('Verify production release', { envExtra: { GITHUB_OUTPUT: ghOutput } });
+    assert(verified.status === 0, `Expected verify step to pass: ${verified.stderr}`);
+    const outputs = Object.fromEntries(readFileSync(ghOutput, 'utf8').trim().split('\n').map(line => line.split('=')));
+    assert(outputs['worker-revision'] === 'the-worker-00008-new', `Unexpected worker revision: ${outputs['worker-revision']}`);
+    assert(outputs['api-revision'] === 'the-api-00008-new', `Unexpected api revision: ${outputs['api-revision']}`);
+
+    const promote = 'Send traffic to the verified release';
+    const revEnv = { WORKER_REVISION: outputs['worker-revision'], API_REVISION: outputs['api-revision'] };
+    const sent = run(promote, { envExtra: revEnv });
+    assert(sent.status === 0, `Expected promotion to pass: ${sent.stderr}`);
+    assert(sent.calls.length === 2 && sent.calls[0].includes('update-traffic the-worker') && sent.calls[1].includes('update-traffic the-api'), `Unexpected promotion: ${sent.calls}`);
+    assert(sent.calls[0].includes('--to-revisions the-worker-00008-new=100'), `Expected worker revision promotion, got ${sent.calls[0]}`);
+    assert(sent.calls[1].includes('--to-revisions the-api-00008-new=100'), `Expected api revision promotion, got ${sent.calls[1]}`);
+    assert(sent.calls.every(call => !call.includes('--to-latest')), 'Expected promotion never to use --to-latest');
+    assert(run(promote, { fail: 'update-traffic the-worker', envExtra: revEnv }).calls.length === 1, 'Expected the API not to move when the worker could not');
+    assert(run(promote, { envExtra: { WORKER_REVISION: '', API_REVISION: 'the-api-00008-new' } }).status !== 0, 'Expected empty worker revision to fail promotion');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('verification calls the candidate revision, not the one users are on', async () => {
+  const env = [
+    ...['DATABASE_URL', 'GCS_BUCKET', 'GEMINI_API_KEY', 'ANTHROPIC_API_KEY', 'APP_PASSWORD', 'INTERNAL_DRAIN_TOKEN'].map(name => ({ name, value: 'set' })),
+  ];
+  const service = (name, traffic) => ({
+    spec: { template: { spec: { containers: [{ image: 'app@sha256:abc', env }] } } },
+    status: { url: `https://${name}.example.test`, latestReadyRevisionName: `${name}-2`, traffic },
+  });
+  const verify = async traffic => {
+    const called = [];
+    const error = await verifyRelease({
+      project: 'p', region: 'r', apiService: 'api', workerService: 'worker', tag: releaseTag, packageVersion,
+      describeService: async options => service(options.service, traffic),
+      describeRevision: async () => ({ status: { imageDigest: 'app@sha256:abc' } }),
+      fetchImpl: async url => { called.push(String(url)); return { ok: true, json: async () => ({ release: { version: releaseTag } }) }; },
+    }).then(() => '', err => err.message);
+    return { called, error };
+  };
+  const live = { revisionName: 'api-1', percent: 100 };
+  const good = await verify([live, { revisionName: 'api-2', tag: 'candidate', url: 'https://candidate---api.example.test' }]);
+  assert(good.error === '', `Expected the candidate to verify, got ${good.error}`);
+  assert(good.called.length === 1 && good.called[0] === 'https://candidate---api.example.test/api/healthz', `Unexpected calls ${good.called}`);
+  for (const traffic of [undefined, [live], [live, { revisionName: 'api-1', tag: 'candidate', url: 'https://old.example.test' }]]) {
+    const bad = await verify(traffic);
+    assert(bad.error.includes('API service URL is required') && bad.called.length === 0, `Expected a missing or old candidate to fail, got ${bad.error}`);
+  }
+});
+
 test('release documentation describes automated deploy, verification, and rollback', () => {
   const readme = readFileSync(join(root, 'README.md'), 'utf8');
   assert(readme.includes('Push a lowercase `vX.Y.Z` tag'), 'Expected README to document tag-triggered releases');
@@ -609,6 +722,7 @@ test('release workflow publishes without Cloud Run unless deployment is opted in
     'Deploy worker from immutable image',
     'Deploy API from immutable image',
     'Verify production release',
+    'Send traffic to the verified release',
   ];
   for (const step of cloudSteps) {
     const at = releaseWorkflow.indexOf(`      - name: ${step}\n`);

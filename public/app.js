@@ -2308,13 +2308,19 @@ function rdOpinionStats(p) {
   const total = owners.reduce((s, o) => s + (o.value > 0 ? o.value : 0), 0);
   const unrec = owners.reduce((s, o) => s + (o.unreconciled && o.value > 0 ? o.value : 0), 0);
   let reconciledPct = null;
+  let reconciledRawPct = null;
   let reconciledWhy = '';
   if (!owners.length) reconciledWhy = 'No owners listed';
   else if (unreadable.some(o => o.issue)) reconciledWhy = `${rdPlural(unreadable.length, 'owner row')} with a negative share or an interest that disagrees with its decimal`;
   else if (unreadable.length) reconciledWhy = `${unreadable.length} decimal${unreadable.length === 1 ? '' : 's'} not numeric`;
   else if (total <= 0) reconciledWhy = 'No mineral decimals';
   else if (total > 1 + 1e-6) reconciledWhy = `Shares total ${rdTrimNum(total)}, more than the whole`;
-  else reconciledPct = Math.round((total - unrec) * 1000) / 10;
+  else {
+    const reconciled = total - unrec;
+    reconciledRawPct = reconciled * 100;
+    reconciledPct = Math.round(reconciled * 1000) / 10;
+    if (reconciledPct === 100 && reconciled < 1 - 1e-6) reconciledPct = 99.9;
+  }
   const summaryClaim = rdSummaryClaim(p.summary);
   const summaryPct = summaryClaim.state === 'stated' ? summaryClaim.pct : null;
   const years = (p.chain || []).map(r => rdYear(r.date)).filter(Boolean);
@@ -2322,11 +2328,13 @@ function rdOpinionStats(p) {
   (p.defects || []).forEach(d => { sev[d.severity] = (sev[d.severity] || 0) + 1; });
   return {
     reconciledPct,
+    reconciledRawPct,
     reconciledWhy,
     summaryPct,
     summaryClaim,
     overReconciled: total > 1 + 1e-6 && !unreadable.length ? Math.round((total - unrec) * 1e8) / 1e8 : null,
     decimalTotal: Math.round(total * 1e8) / 1e8,
+    openShare: Math.max(0, 1 - (total - unrec)),
     sumState: !owners.length || unreadable.length ? 'unknown' : Math.abs(total - 1) <= 1e-6 ? 'whole' : total < 1 ? 'under' : 'over',
     unreconciledOwners: owners.filter(o => o.unreconciled && o.value > 0),
     ownerCount: owners.length,
@@ -2429,20 +2437,25 @@ function rdReconciledKpi(p) {
   const st = p.stats;
   const stated = st.summaryPct;
   const computed = st.reconciledPct;
+  const computedRaw = st.reconciledRawPct ?? computed;
   const over = st.sumState === 'over';
   const claim = st.summaryClaim || { state: 'none' };
   const prose = st.defectsState === 'prose';
   const defects = st.defectCount || (prose || st.defectsState === 'unknown' ? 1 : 0);
   const openDefects = st.defectCount ? rdPlural(st.defectCount, 'defect') + ' open' : prose ? 'defects listed as text' : st.defectsState === 'unknown' ? 'defects section is empty' : '';
   const openParts = pct => {
-    const open = Math.max(0, Math.round((100 - pct) * 10) / 10);
-    if (open > 0) return [`${rdFmtPct(open)} open`, ...st.unreconciledOwners.slice(0, 2).map(o => `${esc(o.name)} ${esc(o.interest || o.decimal)}`)];
+    const rawOpen = Math.max(0, 100 - pct);
+    const open = Math.round(rawOpen * 10) / 10;
+    const sliver = (open > 0 && pct === computed && st.openShare < 0.001) || (rawOpen > 1e-4 && open === 0);
+    if (open > 0 || sliver) return [`${sliver ? 'Less than 0.1%' : rdFmtPct(open)} open`, ...st.unreconciledOwners.slice(0, 2).map(o => `${esc(o.name)} ${esc(o.interest || o.decimal)}`)];
     return [defects ? `All listed interest reconciled · ${esc(openDefects)}` : 'All listed interest reconciled'];
   };
   const tone = pct => (pct === 100 && defects ? '' : 'teal');
   const overFacts = `shares total ${esc(rdTrimNum(st.decimalTotal))} of the whole${st.overReconciled != null ? `, ${esc(rdTrimNum(st.overReconciled))} reconciled` : ''}`;
   const overWarn = `Ownership table is over-allocated: ${overFacts}`;
-  const complements = claim.state === 'qualified' && claim.openPct != null && computed != null && Math.abs(claim.openPct + computed - 100) <= 0.05;
+  const complements = claim.state === 'qualified' && claim.openPct != null && computedRaw != null
+    && !(claim.openPct === 0 && st.openShare > 1e-6)
+    && Math.abs(claim.openPct + computedRaw - 100) <= 0.05;
   if ((claim.state === 'conflict' || claim.state === 'qualified') && !complements) {
     const said = claim.state === 'conflict'
       ? (claim.figures.length > 1 ? `The opinion gives conflicting figures (${claim.figures.map(rdFmtPct).join(' and ')})` : `The opinion states ${claim.figures.map(rdFmtPct).join('')} reconciled and also an unresolved claim`)
@@ -2453,8 +2466,9 @@ function rdReconciledKpi(p) {
   if (stated != null) {
     const sub = ['As stated in the opinion'];
     let warn = '';
+    const falseFullClaim = stated === 100 && st.openShare > 1e-6;
     if (over) warn = overWarn;
-    else if (computed != null && Math.abs(computed - stated) > 0.05) warn = `Ownership table computes ${esc(rdFmtPct(computed))}; check before relying on either`;
+    else if (computed != null && (falseFullClaim || Math.abs(computedRaw - stated) > 0.05)) warn = `Ownership table computes ${esc(rdFmtPct(computed))}; check before relying on either`;
     else if (computed == null) sub.push(`table not computed (${esc(st.reconciledWhy.toLowerCase())})`);
     else sub.push(...openParts(stated));
     const verified = !warn && computed != null;
@@ -6241,7 +6255,7 @@ async function rereadFlaggedPdfsAsHighDpi() {
       content: synthesis,
       kind: 'title-opinion',
       sourceJobId: savedResultOk ? jobId : null,
-      exportContext: homeRunExportContext(jobId, totalDocs, completedDocs, missingDocsCount, { ...exportResult, status: savedResultOk ? exportResult.status : null }),
+      exportContext: homeRunExportContext(jobId, tract, totalDocs, completedDocs, missingDocsCount, { ...exportResult, status: savedResultOk ? exportResult.status : null }),
     };
     if (opinionIdx >= 0) conversationHistory[opinionIdx] = nextOpinionMsg;
     else conversationHistory.push(nextOpinionMsg);
@@ -6395,7 +6409,7 @@ async function rereadJobPdfsAsHighDpi(job) {
         content: synthesis,
         kind: 'title-opinion',
         sourceJobId: job.id,
-        exportContext: homeRunExportContext(job.id, totalDocs, saved.completed, saved.failed, result, saved.neverRead),
+        exportContext: homeRunExportContext(job.id, tract, totalDocs, saved.completed, saved.failed, result, saved.neverRead),
       };
       renderResults();
     }
@@ -6863,7 +6877,7 @@ async function runStagedAnalysis(files, runOptions = {}) {
       { role: 'user', content: synthesisInput, displayText: `Analyzed ${files.length} document(s)`, kind: 'analysis-input' },
       {
         role: 'assistant', content: synthesis, kind: 'title-opinion', sourceJobId: usedServerSynthesis ? job.id : null,
-        exportContext: homeRunExportContext(job.id, files.length, completedDocumentsForJob(documentAbstracts.length, files.length), serverAbstractionFailedCount, exportResult),
+        exportContext: homeRunExportContext(job.id, tract, files.length, completedDocumentsForJob(documentAbstracts.length, files.length), serverAbstractionFailedCount, exportResult),
       },
     ];
     setTimeout(() => {
@@ -7550,7 +7564,7 @@ async function analyzeAdditional(additionalOptions = {}) {
       content: synthesis,
       kind: 'title-opinion',
       sourceJobId: usedServerSynthesis ? job.id : null,
-      exportContext: homeRunExportContext(job.id, totalAfter, completedTotalAfter, serverAbstractionFailedCount, exportResult, Math.max(0, serverAbstractionFailedCount - partlyRead)),
+      exportContext: homeRunExportContext(job.id, tract, totalAfter, completedTotalAfter, serverAbstractionFailedCount, exportResult, Math.max(0, serverAbstractionFailedCount - partlyRead)),
     });
 
     setTimeout(() => {
@@ -7697,7 +7711,7 @@ function homeExportContext() {
   return null;
 }
 
-function homeRunExportContext(jobId, totalDocuments, completedDocuments, failedDocuments, result, whollyUnread) {
+function homeRunExportContext(jobId, subjectTract, totalDocuments, completedDocuments, failedDocuments, result, whollyUnread) {
   // The server may have added unread documents to the list when it saved the opinion.
   const entries = failedDocumentList(result?.failedDocuments).filter(doc => doc?.errorType !== 'synthesis_segment_failed');
   const unread = Math.max(failedDocumentCount(failedDocuments), unreadDocumentsFrom(entries).length);
@@ -7706,6 +7720,7 @@ function homeRunExportContext(jobId, totalDocuments, completedDocuments, failedD
   return {
     job: {
       id: jobId,
+      subjectTract,
       status: result?.status,
       totalDocuments,
       completedDocuments: Math.min(completedDocuments, Math.max(0, totalDocuments - unread)),
@@ -7786,6 +7801,8 @@ function downloadPDF(options = {}) {
   const notices = (exportCtx ? rdCompletenessNotices(exportCtx.job, exportCtx.result) : [])
     .map(n => ({ ...n, text: pdfSafeText(n.text, unshown) }));
   const docsLine = exportCtx ? rdDocumentsAnalyzedLine(exportCtx.job, exportCtx.result) : '';
+  const jobTract = String(exportCtx?.job?.subjectTract || exportCtx?.job?.tractDescription || '').trim();
+  const tractText = pdfSafeText(jobTract, unshown);
 
   const closedRawOpinions = Array.from(rootElement.querySelectorAll('details.rd-raw:not([open])'));
   closedRawOpinions.forEach(d => { d.open = true; });
@@ -8042,6 +8059,13 @@ function downloadPDF(options = {}) {
     y += 3;
   }
 
+  if (tractText) {
+    if (y + 12 > pageH() - margin) startPage('portrait');
+    addText('LEGAL DESCRIPTION', 8.5, true, [184, 99, 30], 0);
+    addText(tractText, 8.5, false, [74, 60, 40], 0);
+    y += 4;
+  }
+
   cards.forEach((blocks, cardIdx) => {
     if (!blocks) return;
     if (cardIdx > 0) {
@@ -8100,12 +8124,13 @@ function downloadPDF(options = {}) {
   }
 
   const date = new Date().toISOString().slice(0, 10);
-  const tract = typeof options.tractOverride === 'string'
+  const name = typeof options.tractOverride === 'string'
     ? options.tractOverride.trim()
-    : document.getElementById('tractDescription')?.value?.trim();
-  const filename = tract
-    ? 'Title-Analysis-' + tract.replace(/[^a-zA-Z0-9]/g, '-').slice(0, 30) + '-' + date + '.pdf'
-    : 'Title-Analysis-' + date + '.pdf';
+    : exportCtx ? jobTract : document.getElementById('tractDescription')?.value?.trim() || '';
+  const label = name.replace(/[^a-zA-Z0-9]/g, '-').slice(0, 30);
+  // Jobs can share a name, so the job ID keeps their files apart.
+  const jobId = shortJobId(exportCtx?.job?.id);
+  const filename = ['Title-Analysis', label, name === `Job ${jobId}` ? '' : jobId, date].filter(Boolean).join('-') + '.pdf';
 
   doc.save(filename);
   return true;
