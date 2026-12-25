@@ -611,11 +611,10 @@ test('Bug fix: synthesis progress caps completedDocuments at files.length after 
   `);
 });
 
-test('Bug fix: server abstraction failed count uses chunk failure status', async () => {
+test('Bug fix: server abstraction failed count uses the unread document count', async () => {
   await runClientScript(`
     const source = ${JSON.stringify(script)};
-    assert(source.includes('failedChunkCount: status.failed || 0'), 'Server abstraction should expose failed chunk count from status');
-    assert(source.includes('serverAbstractionFailedCount = serverAbstraction.failedChunkCount'), 'Analyze should use server failed chunk count');
+    assert(source.includes('serverAbstractionFailedCount = serverAbstraction.unreadCount'), 'Analyze should count unread documents, not failed parts');
   `);
 });
 
