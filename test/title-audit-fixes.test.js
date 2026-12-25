@@ -1284,7 +1284,7 @@ test('an added document only the server counts as unread still counts in the add
   const added = homeJobId(tab);
   assert.deepEqual((await outcome(added)).filter((_, i) => i !== 1), ['partial_failed', 1, 3, ['lost-reply.pdf']]);
   const { job } = app.run('latestTitleOpinion()').exportContext;
-  assert.deepEqual([job.status, job.completedDocuments, job.failedDocuments], ['partial_failed', 2, 1]);
+  assert.deepEqual([job.status, job.completedDocuments, job.failedDocuments, job.whollyUnread], ['partial_failed', 2, 1, 1]);
   const next = await outcome(await addNewPdf(tab));
   assert.deepEqual([next[0], next[4]], ['partial_failed', ['lost-reply.pdf']]);
 });
@@ -1937,6 +1937,65 @@ test('a file name containing "truncated" does not hide the warning about it', ()
   const notices = JSON.parse(app.run('JSON.stringify(rdCompletenessNotices({}, SAVED))'));
   assert.ok(notices.some(n => n.text === lead));
   assert.ok(notices.some(n => n.kind === 'truncated_opinion'));
+});
+
+const twoPartsFailed = { name: 'long.pdf', chunks: [{ text: 'DOC TYPE: Deed\nGRANTOR: OLD READING' }, { fail: true }, { fail: true }] };
+const homeCounts = tab => {
+  const { job } = tab.app.run('latestTitleOpinion()').exportContext;
+  return [job.completedDocuments, job.failedDocuments, job.whollyUnread];
+};
+
+test('a document with two failed parts counts once through a home re-read and a job-page re-read', async () => {
+  const tab = await openInTab([BLURRED, twoPartsFailed, goodDocs(1)[0]]);
+  assert.equal((await store.getJobResult(tab.id)).failedDocuments.length, 2, 'the server lists each failed part');
+  await tab.app.run('rereadFlaggedPdfsAsHighDpi()');
+  assert.deepEqual(await outcome(tab.id), ['partial_failed', 2, 1, 3, ['long.pdf']]);
+  assert.equal((await store.getJobResult(tab.id)).failedDocuments[0].partlyRead, true);
+  await rereadOnJobPage(tab, tab.id);
+  assert.deepEqual(await outcome(tab.id), ['complete', 3, 0, 3, []]);
+});
+
+test('a document with two failed parts counts once through a server addition and a browser addition', async () => {
+  const tab = await openInTab([goodDocs(1)[0], twoPartsFailed]);
+  await addNewPdf(tab, { onServer: true });
+  assert.deepEqual(homeCounts(tab), [2, 1, 0]);
+  const second = await addNewPdf(tab);
+  assert.deepEqual(await outcome(second), ['partial_failed', 3, 1, 4, ['long.pdf']]);
+  await rereadOnJobPage(tab, second);
+  assert.deepEqual(await outcome(second), ['complete', 4, 0, 4, []]);
+});
+
+test('a home re-read clears documents that were read but left out of the earlier opinion', async () => {
+  const tab = await openInTab([BLURRED, failing('gone.pdf'), goodDocs(1)[0]]);
+  const [read] = await store.listDocumentAbstracts(tab.id);
+  const lost = { documentId: read.documentId, filename: read.sourceFilename, errorType: 'synthesis_segment_failed', errorMessage: 'Read, but left out.' };
+  await db.query('UPDATE job_results SET failed_documents_json = failed_documents_json || $1::jsonb WHERE job_id = $2', [JSON.stringify([lost]), tab.id]);
+  tab.app.ctx.LOST = lost;
+  tab.app.run('latestTitleOpinion().exportContext.result.failedDocuments.push(LOST)');
+  await tab.app.run('rereadFlaggedPdfsAsHighDpi()');
+  assert.deepEqual(await outcome(tab.id), ['partial_failed', 2, 1, 3, ['gone.pdf']]);
+  await rereadOnJobPage(tab, tab.id);
+  assert.deepEqual(await outcome(tab.id), ['complete', 3, 0, 3, []]);
+});
+
+test('a first run counts a document with two failed parts once', async () => {
+  const server = makeJobServer();
+  const app = loadIndex({ fetchImpl: server.fetch });
+  app.ctx.registerJobUploads = async () => ({ durable: true, job: { id: 'job_1' } });
+  app.ctx.startServerAbstraction = async () => ({ status: { total: 4, completed: 2, failed: 2, pending: 0, processing: 0, retry_wait: 0, failedChunks: [
+    { id: 'c3', documentId: 'd2', originalFilename: 'long.pdf' }, { id: 'c4', documentId: 'd2', originalFilename: 'long.pdf' },
+  ] } });
+  app.ctx.fetchServerAbstracts = async () => [
+    { sourceFilename: 'a.png', documentId: 'd1', abstract: 'DOC TYPE: Deed' }, { sourceFilename: 'long.pdf', documentId: 'd2', abstract: 'DOC TYPE: Lease' },
+  ];
+  app.ctx.runServerSynthesis = async () => { throw Object.assign(new Error('unavailable'), { browserFallback: true }); };
+  app.ctx.hierarchicalSynthesis = async () => opinionCiting(1, 2);
+  app.run("files = [{ name: 'a.png', size: 4, type: 'image/png', data: 'AAAA' }, { name: 'long.pdf', size: 4, type: 'image/png', data: 'BBBB' }];");
+  await app.run('analyze()');
+  const saved = server.state.resultSaves.at(-1);
+  assert.deepEqual([saved.status, saved.failedDocuments.length], ['partial_failed', 1]);
+  assert.match(saved.warnings.join(' '), /^1 document/);
+  assert.equal(app.run('latestTitleOpinion().exportContext.job.failedDocuments'), 1);
 });
 
 // --- run ---
