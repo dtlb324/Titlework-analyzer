@@ -7,8 +7,10 @@ import { invokeModel, isAnthropicModel, isGeminiModel, geminiApiKeyError, modelA
 import { buildMergeUserMessageContent } from './anthropic-request.js';
 import { runWithConcurrency } from './concurrency.js';
 import '../../public/opinion-checks.js';
+import '../../public/synthesis-text.js';
 
 const { documentCoverageWarnings, abstractReviewWarnings, opinionConflictWarnings } = globalThis.TitleOpinionChecks;
+const { documentHeading, buildAbstractInput: sharedBuildAbstractInput, splitLabel, followupLimitations } = globalThis.TitleSynthesisText;
 
 const DEFAULT_FINAL_SYNTHESIS_MODEL = 'claude-sonnet-5-6';
 
@@ -374,23 +376,8 @@ export function estimateRequestBytes(model, maxTokens, system, messages) {
   return utf8ByteLength(JSON.stringify({ model, max_tokens: maxTokens, system, messages }));
 }
 
-const SEGMENT_HEADING = /^(?:Segment \d+|Merged) \(Documents /;
-
-function documentHeading(item, index) {
-  if (!item.docNumber && SEGMENT_HEADING.test(item.filename)) return `### ${item.filename}`;
-  return `### Document ${item.docNumber || index + 1}: ${item.filename}`;
-}
-
-export function buildAbstractInput(abstracts, tract, ctx, preamble) {
-  let input = `${preamble}\n\n`;
-  if (tract) input += `**Subject Tract:** ${tract}\n\n`;
-  if (ctx) input += `**Additional Context:** ${ctx}\n\n`;
-  input += '---\n\n';
-  abstracts.forEach((d, i) => {
-    input += `${documentHeading(d, i)}\n\n${d.abstract}\n\n---\n\n`;
-  });
-  return input;
-}
+export const buildAbstractInput = (abstracts, tract, ctx, preamble) =>
+  sharedBuildAbstractInput(abstracts, tract, ctx, preamble);
 
 function compareNullableNumber(a, b) {
   const aMissing = a == null;
@@ -810,13 +797,6 @@ async function synthesizeWithBinarySplit({
   } catch (err) {
     throw closeIfPaid(err);
   }
-  const splitLabel = (docs, offset) => {
-    const range = item => (item.docNumber ? [item.docNumber, item.docNumber] : item.filename.match(/\(Documents (\d+)-(\d+)\)$/)?.slice(1));
-    const [first, last] = [range(docs[0]), range(docs[docs.length - 1])];
-    return first && last
-      ? `Merged (Documents ${first[0]}-${last[1]})`
-      : `Documents ${offset + 1}-${offset + docs.length} partial synthesis`;
-  };
   const mergeAbstracts = [
     { filename: splitLabel(left, 0), abstract: leftResult.text },
     { filename: splitLabel(right, left.length), abstract: rightResult.text },
@@ -2034,29 +2014,6 @@ function truncateForBudget(text, maxBytes) {
     else hi = mid - 1;
   }
   return text.slice(0, lo);
-}
-
-function followupLimitations(result, envelopeBytes) {
-  const names = [...new Set((result?.failedDocuments || []).map(d => d?.filename || d?.originalFilename || d?.name).filter(Boolean))];
-  const lines = [
-    ...(names.length ? [`Documents not reflected in this opinion: ${names.join(', ')}.`] : []),
-    ...(result?.warnings || []).map(String).filter(w => !w.startsWith('synthesis_driver:')),
-  ];
-  // Long lists must not crowd the opinion out of the request.
-  const budget = Math.min(20_000, Math.floor(envelopeBytes / 10));
-  const kept = [];
-  let used = 0;
-  for (const line of lines) {
-    if (used + line.length > budget) {
-      kept.push(`${line.slice(0, Math.max(0, budget - used))}… (list cut short; the opinion page shows every limit)`);
-      break;
-    }
-    kept.push(line);
-    used += line.length;
-  }
-  return kept.length
-    ? `## Known Limits Of This Opinion\n\n${kept.map(line => `- ${line}`).join('\n')}\n\nSay so when one of these limits affects the answer.\n\n`
-    : '';
 }
 
 export function buildFollowupMessages({

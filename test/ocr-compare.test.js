@@ -277,7 +277,7 @@ test('index.html serves pinned jsPDF and pdf-lib locally with verified SRI hashe
     assert.match(html, /http-equiv="Content-Security-Policy"[^>]*script-src 'self' 'wasm-unsafe-eval'(?=;|")/);
 
     const externalScripts = [...html.matchAll(/<script\b([^>]*\bsrc="([^"]+)"[^>]*)><\/script>/g)];
-    assert.deepEqual(externalScripts.map(m => m[2]), ['/vendor/jspdf/jspdf.umd.min.js', '/vendor/pdf-lib/pdf-lib.min.js', '/opinion-checks.js', '/app.js']);
+    assert.deepEqual(externalScripts.map(m => m[2]), ['/vendor/jspdf/jspdf.umd.min.js', '/vendor/pdf-lib/pdf-lib.min.js', '/opinion-checks.js', '/synthesis-text.js', '/app.js']);
 
     const hashes = new Map();
     for (const [, attrs, src] of externalScripts.filter(([, , src]) => src.startsWith('/vendor/'))) {
