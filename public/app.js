@@ -4569,8 +4569,6 @@ async function runServerDocumentAbstraction(jobId, fileList, items, run) {
   const unreadDocumentIds = unreadDocuments.map(doc => doc.documentId).filter(Boolean);
   return {
     abstracts,
-    failedChunkCount: status.failed || 0,
-    neverReadCount,
     unreadDocuments,
     unreadDocumentIds,
     // A failed chunk that does not say which document it belongs to counts as one of its own.
@@ -6198,7 +6196,8 @@ async function rereadFlaggedPdfsAsHighDpi() {
       .filter(i => i >= 0)
       .pop();
     const priorExport = opinionIdx >= 0 ? conversationHistory[opinionIdx]?.exportContext : null;
-    const priorFailedDocs = Array.isArray(priorExport?.result?.failedDocuments) ? priorExport.result.failedDocuments : [];
+    // Documents only left out of the earlier opinion were read, so this new opinion covers them.
+    const priorFailedDocs = markPartlyRead(unreadInOpinion(conversationHistory[opinionIdx]), documentAbstracts);
     const priorWarnings = Array.isArray(priorExport?.result?.warnings)
       ? priorExport.result.warnings.filter(w => !String(w).startsWith('synthesis_driver:'))
       : [];
@@ -6723,7 +6722,7 @@ async function runStagedAnalysis(files, runOptions = {}) {
       documentAbstracts = groupAbstractsBySourceDocument(serverAbstraction.abstracts);
       sessionAbstractsByJob.set(job.id, documentAbstracts.slice());
       usedServerAbstraction = true;
-      serverAbstractionFailedCount = serverAbstraction.failedChunkCount + serverAbstraction.neverReadCount;
+      serverAbstractionFailedCount = serverAbstraction.unreadCount;
       unreadDocuments = serverAbstraction.unreadDocuments;
     } catch (serverErr) {
       if (isAnalysisCanceled(run)) return;
@@ -6844,14 +6843,14 @@ async function runStagedAnalysis(files, runOptions = {}) {
     }
     if (isAnalysisCanceled(run)) return;
     items[items.length - 1].status = 'done';
-    updateProgress(100, `Analysis complete — ${documentAbstracts.length} document abstracts synthesized${serverAbstractionFailedCount ? ` (${serverAbstractionFailedCount} failed chunk(s) omitted)` : ''}`, items);
+    updateProgress(100, `Analysis complete — ${documentAbstracts.length} document abstracts synthesized${serverAbstractionFailedCount ? ` (${serverAbstractionFailedCount} not fully read)` : ''}`, items);
     if (!usedServerSynthesis) {
       const browserResultStatus = serverAbstractionFailedCount ? 'partial_failed' : 'complete';
       exportResult = {
         status: browserResultStatus,
         finalTitleOpinion: synthesis,
         warnings: serverAbstractionFailedCount
-          ? [`${serverAbstractionFailedCount} abstraction chunk(s) failed and were omitted from browser synthesis.`]
+          ? [`${serverAbstractionFailedCount} document(s) could not be fully read; the unread pages were omitted from browser synthesis.`]
           : [],
         failedDocuments: markPartlyRead(unreadDocuments, documentAbstracts),
         readDocumentIds: readHereIds,
@@ -7706,8 +7705,10 @@ function homeExportContext() {
 
 function homeRunExportContext(jobId, subjectTract, totalDocuments, completedDocuments, failedDocuments, result, whollyUnread) {
   // The server may have added unread documents to the list when it saved the opinion.
-  const listed = failedDocumentList(result?.failedDocuments).filter(doc => doc?.errorType !== 'synthesis_segment_failed');
-  const unread = Math.max(failedDocumentCount(failedDocuments), listed.length);
+  const entries = failedDocumentList(result?.failedDocuments).filter(doc => doc?.errorType !== 'synthesis_segment_failed');
+  const unread = Math.max(failedDocumentCount(failedDocuments), unreadDocumentsFrom(entries).length);
+  // Only a browser-written list says which documents were partly read.
+  const neverRead = result?.synthesisDriver === 'browser' ? unreadDocumentsFrom(entries.filter(doc => !doc.partlyRead)).length : 0;
   return {
     job: {
       id: jobId,
@@ -7716,7 +7717,7 @@ function homeRunExportContext(jobId, subjectTract, totalDocuments, completedDocu
       totalDocuments,
       completedDocuments: Math.min(completedDocuments, Math.max(0, totalDocuments - unread)),
       failedDocuments: unread,
-      whollyUnread: Number.isInteger(whollyUnread) ? Math.max(whollyUnread, listed.filter(doc => !doc.partlyRead).length) : whollyUnread,
+      whollyUnread: Number.isInteger(whollyUnread) ? Math.max(whollyUnread, neverRead) : whollyUnread,
     },
     result: {
       warnings: Array.isArray(result?.warnings) ? result.warnings.slice() : [],
