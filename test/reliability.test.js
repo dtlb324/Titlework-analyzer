@@ -8,7 +8,8 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const root = join(__dirname, '..');
 const indexHtml = readFileSync(join(root, 'public/index.html'), 'utf8');
 const readme = readFileSync(join(root, 'README.md'), 'utf8');
-const script = readFileSync(join(root, 'public/app.js'), 'utf8');
+// index.html loads opinion-checks.js before app.js.
+const script = ['public/opinion-checks.js', 'public/app.js'].map(file => readFileSync(join(root, file), 'utf8')).join('\n');
 
 function assert(condition, message) {
   if (!condition) throw new Error(message);
