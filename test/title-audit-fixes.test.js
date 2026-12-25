@@ -2098,6 +2098,118 @@ test('a first run counts a document with two failed parts once', async () => {
   assert.equal(app.run('latestTitleOpinion().exportContext.job.failedDocuments'), 1);
 });
 
+const UNREADABLE_GRANTOR = 'DOC TYPE: Deed\nGRANTOR: ILLEGIBLE - VERIFY MANUALLY\nGRANTEE: Mary Jones';
+const UNREADABLE_LEAD = 'Key details could not be read in these documents, so check them by hand: ';
+
+for (const segments of [1, 2]) {
+  test(`a document whose key details could not be read is named, and the job can still be complete (${segments} segment)`, async () => {
+    const { id } = await seedJob([goodDocs(1)[0], { name: 'blurred.pdf', chunks: [{ text: UNREADABLE_GRANTOR }] }]);
+    await processSynthesisJob(id, { store, config: { chunkSize: segments === 1 ? 10 : 1, maxAttempts: 1, concurrency: 1 },
+      modelClient: async request => reply(request.system === PARTIAL_SYNTHESIS_PROMPT ? SEGMENT : opinionCiting(1, 2)) });
+    const { status, warnings } = await store.getJobResult(id);
+    assert.equal(status, 'complete');
+    assert.deepEqual(warnings.filter(w => w.startsWith(UNREADABLE_LEAD)), [`${UNREADABLE_LEAD}blurred.pdf (Doc 2): grantor.`]);
+  });
+}
+
+test('a re-read that still cannot read a key detail says so, and one that can does not', async () => {
+  const tab = await openInTab([goodDocs(1)[0], failing('gone.pdf')]);
+  tab.app.ctx.abstractPdfAsHighDpiImages = async () => ({ abstract: UNREADABLE_GRANTOR });
+  await rereadOnJobPage(tab, tab.id);
+  assert.deepEqual(await outcome(tab.id), ['complete', 2, 0, 2, []]);
+  assert.ok((await store.getJobResult(tab.id)).warnings.includes(`${UNREADABLE_LEAD}gone.pdf (Doc 2): grantor.`));
+  const readable = await openInTab([goodDocs(1)[0], failing('gone.pdf')]);
+  await rereadOnJobPage(readable, readable.id);
+  assert.ok(!(await store.getJobResult(readable.id)).warnings.some(w => w.startsWith(UNREADABLE_LEAD)));
+});
+
+test('a home re-read drops the document warnings of the opinion it replaces', async () => {
+  const tab = await openInTab([BLURRED, failing('gone.pdf'), goodDocs(1)[0]]);
+  tab.app.ctx.STALE = [`${UNREADABLE_LEAD}blurred.pdf (Doc 1): grantor.`, 'The opinion may contradict these documents, so check them by hand: deed-1.pdf (Doc 2): date.', 'Another warning.'];
+  tab.app.run('latestTitleOpinion().exportContext.result.warnings = STALE');
+  await tab.app.run('rereadFlaggedPdfsAsHighDpi()');
+  const { status, warnings } = await store.getJobResult(tab.id);
+  assert.equal(status, 'partial_failed');
+  assert.deepEqual(warnings.filter(w => /by hand/.test(w)), []);
+  assert.ok(warnings.includes('Another warning.'));
+});
+
+test('unreadable key details are found the same way everywhere', async () => {
+  await import('../public/opinion-checks.js');
+  const { hasKeyIllegibleMarker } = await import('../public/ocr-accuracy.js');
+  const app = loadIndex({ fetchImpl: offline });
+  const MARK = 'ILLEGIBLE - VERIFY MANUALLY';
+  for (const [text, expected] of [
+    [`GRANTOR: ${MARK}\nRECORDING REF: Vol ${MARK}\nLEGAL DESC: Section 1\n${MARK} acres`, ['grantor', 'recording reference', 'legal description']],
+    [`**GRANTEE:** [ILLEGIBLE — VERIFY MANUALLY]\r\nDATE EXECUTED: 1950`, ['grantee']],
+    [`[deed.pdf (pp 1-50)]\nGRANTOR: A\n[deed.pdf (pp 51-60)]\nGRANTOR: ${MARK}`, ['grantor']],
+    [`GRANTOR: A\nISSUES: notary seal ${MARK}`, []],
+    [`GRANTOR: A\n[deed.pdf (pp 51-60)]\n${MARK}`, []],
+    [`Instrument: Deed\nDate: ${MARK}`, ['details']],
+    ['GRANTOR: A', []], ['', []],
+  ]) {
+    assert.deepEqual(globalThis.TitleOpinionChecks.unreadableFields(text), expected, text);
+    app.ctx.TEXT = text;
+    assert.deepEqual([hasKeyIllegibleMarker(text), app.run('hasKeyIllegibleMarker(TEXT)')], [expected.length > 0, expected.length > 0], text);
+  }
+});
+
+test('the page shows the unreadable-details warning whatever the file is called', () => {
+  const app = loadIndex({ fetchImpl: offline });
+  const warning = `${UNREADABLE_LEAD}opinion truncated output limit.pdf (Doc 2): grantor.`;
+  app.ctx.RESULT = { warnings: [warning] };
+  assert.equal(app.run('JSON.stringify(rdCompletenessNotices({}, RESULT))'), JSON.stringify([{ kind: 'other', text: warning }]));
+});
+
+const OLD_ANSWER_NOTE = /Q: Who owns it\?[^<]*<em>\(asked about an earlier draft of this opinion\)<\/em>/;
+async function askOnHomePage(tab, question, answer) {
+  tab.app.ctx.askServerFollowup = async () => ({ followup: { answer: typeof answer === 'function' ? await answer() : answer } });
+  await tab.app.ctx.askFollowup(question);
+}
+const homeHtml = tab => { tab.app.run('renderResults()'); return tab.app.getEl('results').innerHTML; };
+
+for (const [route, reread] of [['home page', tab => tab.app.run('rereadFlaggedPdfsAsHighDpi()')], ['job page', tab => rereadOnJobPage(tab, tab.id)]]) {
+  test(`answers about the opinion a ${route} re-read replaced are marked and left out of new questions`, async () => {
+    const tab = await openInTab([BLURRED, failing('gone.pdf'), goodDocs(1)[0]]);
+    await askOnHomePage(tab, 'Who owns it?', 'OLD ANSWER');
+    assert.doesNotMatch(homeHtml(tab), OLD_ANSWER_NOTE);
+    await reread(tab);
+    assert.match(homeHtml(tab), OLD_ANSWER_NOTE);
+    await askOnHomePage(tab, 'Any liens?', 'NEW ANSWER');
+    assert.equal(homeHtml(tab).split('asked about an earlier draft').length, 2, 'only the old answer is marked');
+    const prompt = tab.app.run("conversationHistory.push({ role: 'user', content: 'Next?', kind: 'followup' }), buildFollowupMessages('Next?')[0].content");
+    assert.ok(!prompt.includes('OLD ANSWER') && !prompt.includes('Who owns it?'));
+    assert.ok(prompt.includes('NEW ANSWER'));
+  });
+}
+
+test('an answer that arrives after a re-read replaced its opinion is marked', async () => {
+  const tab = await openInTab([BLURRED, failing('gone.pdf'), goodDocs(1)[0]]);
+  await askOnHomePage(tab, 'Who owns it?', async () => { await rereadOnJobPage(tab, tab.id); return 'LATE ANSWER'; });
+  assert.match(homeHtml(tab), OLD_ANSWER_NOTE);
+});
+
+test('answers above an opinion that added documents are not marked', async () => {
+  const tab = await openInTab(goodDocs(2));
+  await askOnHomePage(tab, 'Who owns it?', 'OLD ANSWER');
+  await addNewPdf(tab);
+  assert.ok(homeHtml(tab).includes('OLD ANSWER'));
+  assert.doesNotMatch(homeHtml(tab), OLD_ANSWER_NOTE);
+});
+
+test('the job page leaves answers about an earlier opinion out of new questions', async () => {
+  const app = loadIndex({ fetchImpl: async () => jsonResponse(503, { error: 'unavailable' }) });
+  let prompt = '';
+  app.ctx.callBackend = async messages => { prompt = messages[0].content; return 'ANSWER'; };
+  app.ctx.JOB = { id: 'job_q', totalDocuments: 1 };
+  app.run(`jobFollowupHistoryByJob.set('job_q', [
+    { question: 'q1', answer: 'OLD ANSWER', opinionHash: rdHash('first') }, { question: 'q2', answer: 'CURRENT ANSWER', opinionHash: rdHash('second') },
+  ])`);
+  await app.run("submitJobFollowup(JOB, { finalTitleOpinion: 'second', warnings: [] }, 'q3')");
+  assert.ok(prompt.includes('CURRENT ANSWER'));
+  assert.ok(!prompt.includes('OLD ANSWER'));
+});
+
 // --- run ---
 for (const { name, fn } of tests) {
   try {

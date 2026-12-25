@@ -2833,6 +2833,9 @@ function rdBarStatus(parsed) {
   return `Draft · ${n ? rdPlural(n, 'open defect') : 'no open defects'}`;
 }
 
+// Warnings from opinion-checks.js. They name documents, so a file name must not be read as the message.
+const DOCUMENT_CHECK_WARNING = /^(?:The opinion (?:never cites|may contradict|cites documents)|Parts of these summaries|Key details could not be read) /;
+
 function rdCompletenessNotices(job, result) {
   const notices = [];
   const seen = new Set();
@@ -2863,8 +2866,7 @@ function rdCompletenessNotices(job, result) {
   for (const w of warnings) {
     const text = (typeof w === 'string' ? w : (w && typeof w.message === 'string' ? w.message : '')).trim();
     if (!text || text === 'synthesis_driver:browser') continue;
-    // These name documents, so a file name must not be read as the message.
-    if (/^(?:The opinion (?:never cites|may contradict|cites documents)|Parts of these summaries) /.test(text)) {
+    if (DOCUMENT_CHECK_WARNING.test(text)) {
       add('other', text);
       continue;
     }
@@ -2999,6 +3001,12 @@ const jobFollowupPendingByJob = new Map();
 let jobFollowupSeq = 0;
 const FOLLOWUP_EMPTY_MESSAGE = 'The answer came back empty. Try asking again.';
 
+const EARLIER_OPINION_NOTE = ' <em>(asked about an earlier draft of this opinion)</em>';
+
+function askedAboutEarlierOpinion(turn, opinionText) {
+  return Boolean(turn.opinionHash && turn.opinionHash !== rdHash(opinionText));
+}
+
 function renderJobFollowupHistory(jobId, opinionText) {
   const historyEl = document.getElementById('jobFollowupHistory');
   if (!historyEl) return;
@@ -3006,7 +3014,7 @@ function renderJobFollowupHistory(jobId, opinionText) {
   const waiting = jobFollowupPendingByJob.get(jobId) || [];
   historyEl.innerHTML = list.map(pair => `
         <div class="analysis-card" style="margin-top:.7rem">
-          <div class="ac"><strong>Q:</strong> ${esc(pair.question)}${pair.opinionHash && pair.opinionHash !== rdHash(opinionText) ? ' <em>(asked about an earlier draft of this opinion)</em>' : ''}<br><br><strong>A:</strong> ${md(String(pair.answer || ''))}</div>
+          <div class="ac"><strong>Q:</strong> ${esc(pair.question)}${askedAboutEarlierOpinion(pair, opinionText) ? EARLIER_OPINION_NOTE : ''}<br><br><strong>A:</strong> ${md(String(pair.answer || ''))}</div>
         </div>`).join('') + waiting.map(p => `
         <div class="analysis-card followup-card followup-card--${p.state}" style="margin-top:.7rem">
           <div class="ac"><strong>Q:</strong> ${esc(p.question)}</div>
@@ -5431,49 +5439,9 @@ function isTimeoutError(err) {
 }
 
 const ILLEGIBLE_MARKER_RE = /ILLEGIBLE\s*[-—]\s*VERIFY MANUALLY/i;
-const KEY_ILLEGIBLE_FIELDS = new Set([
-  'DOC TYPE',
-  'GRANTOR',
-  'GRANTEE',
-  'DATE EXECUTED',
-  'DATE RECORDED',
-  'RECORDING REF',
-  'LEGAL DESC',
-  'MINERALS',
-  'ROYALTY/NPRI',
-  'FRACTION CONVEYED',
-  'RESERVATIONS',
-]);
 
 function hasKeyIllegibleMarker(text) {
-  const value = String(text || '').trim();
-  if (!value || !ILLEGIBLE_MARKER_RE.test(value)) return false;
-
-  let sawTemplateField = false;
-  let currentField = null;
-  for (const rawLine of value.replace(/\r\n?/g, '\n').split('\n')) {
-    const trimmed = rawLine.trim();
-    if (!trimmed || /^```/.test(trimmed)) continue;
-    if (/^DOCUMENT\s*#\d+(?:\s*\([^)]*\))?\s*:?/i.test(trimmed) || /^\[[^\]]+\]$/.test(trimmed)) {
-      currentField = null;
-      continue;
-    }
-    const candidate = trimmed
-      .replace(/^(?:[-*•]\s+)/, '')
-      .replace(/^\*\*([^*:]+?)\*\*:/, '$1:')
-      .replace(/^\*\*([^*:]+?:)\*\*\s*/, '$1 ');
-    const match = candidate.match(/^([A-Z][A-Z /-]*[A-Z]):\s*(.*)$/);
-    if (match) {
-      sawTemplateField = true;
-      currentField = match[1].trim();
-      if (KEY_ILLEGIBLE_FIELDS.has(currentField) && ILLEGIBLE_MARKER_RE.test(match[2])) {
-        return true;
-      }
-    } else if (currentField && KEY_ILLEGIBLE_FIELDS.has(currentField) && ILLEGIBLE_MARKER_RE.test(trimmed)) {
-      return true;
-    }
-  }
-  return !sawTemplateField;
+  return globalThis.TitleOpinionChecks.unreadableFields(text).length > 0;
 }
 
 function shouldEscalateAbstractText(text, options = {}) {
@@ -5918,12 +5886,12 @@ function buildSynthesisChunks(abstracts, tract, ctx, preamble, systemPrompt) {
 // An opinion must cite every document. A reading that conflicts with its source is a warning to check, not a failure.
 function withOpinionChecks(result, abstracts) {
   const documents = groupAbstractsBySourceDocument(abstracts);
-  const { documentCoverageWarnings, abstractReviewWarnings, opinionConflictWarnings } = globalThis.TitleOpinionChecks;
+  const { documentCoverageWarnings, abstractReviewWarnings, unreadableDetailWarnings, opinionConflictWarnings } = globalThis.TitleOpinionChecks;
   const uncited = documentCoverageWarnings(documents, result.finalTitleOpinion);
   return {
     ...result,
     status: uncited.length ? 'partial_failed' : result.status,
-    warnings: [...result.warnings, ...abstractReviewWarnings(documents), ...uncited, ...opinionConflictWarnings(documents, result.finalTitleOpinion)],
+    warnings: [...result.warnings, ...abstractReviewWarnings(documents), ...unreadableDetailWarnings(documents), ...uncited, ...opinionConflictWarnings(documents, result.finalTitleOpinion)],
   };
 }
 
@@ -6199,7 +6167,8 @@ async function rereadFlaggedPdfsAsHighDpi() {
     // Documents only left out of the earlier opinion were read, so this new opinion covers them.
     const priorFailedDocs = markPartlyRead(unreadInOpinion(conversationHistory[opinionIdx]), documentAbstracts);
     const priorWarnings = Array.isArray(priorExport?.result?.warnings)
-      ? priorExport.result.warnings.filter(w => !String(w).startsWith('synthesis_driver:'))
+      // The checks below run again on the new opinion.
+      ? priorExport.result.warnings.filter(w => !String(w).startsWith('synthesis_driver:') && !DOCUMENT_CHECK_WARNING.test(String(w)))
       : [];
     const missingDocsCount = Math.max(
       priorFailedDocs.length,
@@ -6929,14 +6898,15 @@ function buildFollowupMessages(question, titleOpinionOverride = null, priorPairs
     .slice()
     .reverse()
     .find(m => m.role === 'assistant' && (m.kind === 'title-opinion' || !m.kind))?.content || '';
+  // An answer about an earlier opinion could repeat what the current one corrected.
   const followupOnly = Array.isArray(priorPairs)
-    ? priorPairs.flatMap(pair => ([
+    ? priorPairs.filter(pair => !askedAboutEarlierOpinion(pair, titleOpinion)).flatMap(pair => ([
         { role: 'user', content: pair.question, kind: 'followup' },
         { role: 'assistant', content: pair.answer, kind: 'followup' },
       ])).filter(m => typeof m.content === 'string')
     : conversationHistory
         .slice(Math.max(2, conversationHistory.findLastIndex(m => m.role === 'assistant' && m.kind === 'title-opinion') + 1), -1)
-        .filter(m => m.kind === 'followup' && typeof m.content === 'string');
+        .filter(m => m.kind === 'followup' && typeof m.content === 'string' && !askedAboutEarlierOpinion(m, titleOpinion));
   for (let turns = FOLLOWUP_HISTORY_TURNS; turns >= 0; turns--) {
     const recent = turns === 0 ? [] : followupOnly.slice(-turns * 2);
     const recentText = recent.map(m => `${m.role === 'user' ? 'User' : 'Assistant'}: ${m.content}`).join('\n\n');
@@ -6998,7 +6968,9 @@ function askFollowup(questionOverride) {
 
 async function runFollowupTurn(q, history) {
   if (conversationHistory !== history) return;
-  const question = { role: 'user', content: q, kind: 'followup', pending: true };
+  const opinion = latestTitleOpinion();
+  const opinionHash = opinion ? rdHash(opinion.content) : null;
+  const question = { role: 'user', content: q, kind: 'followup', opinionHash, pending: true };
   history.push(question);
   renderResults();
   try {
@@ -7046,7 +7018,7 @@ async function runFollowupTurn(q, history) {
       failures.push({ question: q, message: FOLLOWUP_EMPTY_MESSAGE });
       followupFailuresByHistory.set(history, failures);
     } else {
-      history.push({ role: 'assistant', content: reply, kind: 'followup' });
+      history.push({ role: 'assistant', content: reply, kind: 'followup', opinionHash });
     }
   } catch (e) {
     if (conversationHistory !== history) return;
@@ -7084,8 +7056,10 @@ function renderResults() {
   });
   let animateRoot = false;
   const rawOpen = rdRawIsOpen(resultsEl);
+  let opinionAbove = '';
   resultsEl.innerHTML = conversationHistory.map((m, i) => {
     if (m.role === 'assistant') {
+      if (m.kind === 'title-opinion') opinionAbove = m.content;
       if (i === latestOpinion) {
         const parsed = parseTitleOpinion(m.content);
         if (parsed.ok) {
@@ -7103,7 +7077,7 @@ function renderResults() {
     if (m.role === 'user' && i > 1) {
       const txt = m.displayText || (typeof m.content === 'string' ? m.content : '');
       if (!txt) return '';
-      return `<div class="q-card">${m.kind === 'analysis-input' ? esc(txt) : `Q: ${esc(txt)}`}</div>${m.pending ? '<p class="followup-pending"><span class="spinner" aria-hidden="true"></span>Working on the answer…</p>' : ''}`;
+      return `<div class="q-card">${m.kind === 'analysis-input' ? esc(txt) : `Q: ${esc(txt)}${askedAboutEarlierOpinion(m, opinionAbove) ? EARLIER_OPINION_NOTE : ''}`}</div>${m.pending ? '<p class="followup-pending"><span class="spinner" aria-hidden="true"></span>Working on the answer…</p>' : ''}`;
     }
     return '';
   }).join('') + (followupFailuresByHistory.get(conversationHistory) || []).map((f, i) => `

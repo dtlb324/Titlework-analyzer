@@ -8,7 +8,7 @@ import { buildMergeUserMessageContent } from './anthropic-request.js';
 import { runWithConcurrency } from './concurrency.js';
 import '../../public/opinion-checks.js';
 
-const { documentCoverageWarnings, abstractReviewWarnings, opinionConflictWarnings } = globalThis.TitleOpinionChecks;
+const { documentCoverageWarnings, abstractReviewWarnings, unreadableDetailWarnings, opinionConflictWarnings } = globalThis.TitleOpinionChecks;
 
 const DEFAULT_FINAL_SYNTHESIS_MODEL = 'claude-sonnet-5-6';
 
@@ -1621,7 +1621,7 @@ export async function processSynthesisJob(jobId, options = {}) {
   const contextNotes = job.contextNotes || options.contextNotes || '';
 
   let result = existingResult || null;
-  const reviewWarnings = abstractReviewWarnings(abstracts);
+  const reviewWarnings = [...abstractReviewWarnings(abstracts), ...unreadableDetailWarnings(abstracts)];
   let failedDocumentRefs = null;
   async function failedDocumentsForMerge() {
     if (!failedDocumentRefs) failedDocumentRefs = await collectFailedDocuments(store, jobId);
