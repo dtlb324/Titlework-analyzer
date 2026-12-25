@@ -1311,7 +1311,8 @@ test('a job update that expects another status is refused', async () => {
   assert.equal((await patch({ status: 'synthesizing', expectedStatus: 'partial_failed' })).status, 409);
   assert.equal((await store.getJob(id)).status, 'abstracting');
   assert.equal((await patch({ status: 'synthesizing', expectedStatus: 'abstracting' })).status, 200);
-  assert.equal((await patch({ status: 'synthesizing', expectedStatus: 'abstracting' })).status, 200, 'a repeated request is not an error');
+  assert.equal((await patch({ status: 'synthesizing', expectedStatus: 'abstracting' })).status, 409, 'strict expectedStatus refuses a stale status even when already at nextStatus');
+  assert.equal((await patch({ status: 'synthesizing', expectedStatus: 'synthesizing' })).status, 200);
 });
 
 test('a home-page re-read does not save over a job another tab restarted', async () => {
@@ -1416,6 +1417,51 @@ test('a first run counts a document with two failed parts once', async () => {
   assert.deepEqual([saved.status, saved.failedDocuments.length], ['partial_failed', 1]);
   assert.match(saved.warnings.join(' '), /^1 document/);
   assert.equal(app.run('latestTitleOpinion().exportContext.job.failedDocuments'), 1);
+});
+
+test('updateJob rejects expectedStatus mismatch even when the job is already at nextStatus', async () => {
+  const { id } = await seedJob([goodDocs(1)[0]]);
+  await db.query("UPDATE analysis_jobs SET status = 'synthesizing' WHERE id = $1", [id]);
+  await assert.rejects(
+    () => store.updateJob(id, { status: 'synthesizing' }, { expectedStatus: 'partial_failed' }),
+    err => err.statusCode === 409 && /changed concurrently from partial_failed to synthesizing/.test(err.message),
+  );
+
+  // Browser high-DPI re-read must refuse to overwrite a concurrent synthesizing run.
+  const tab = await openInTab([BLURRED, failing('gone.pdf'), goodDocs(1)[0]]);
+  const before = (await store.getJobResult(tab.id)).finalTitleOpinion;
+  const callsBefore = tab.calls.length;
+  const { hierarchicalSynthesis } = tab.app.ctx;
+  tab.app.ctx.hierarchicalSynthesis = async (...args) => {
+    await db.query("UPDATE analysis_jobs SET status = 'synthesizing' WHERE id = $1", [tab.id]);
+    return hierarchicalSynthesis(...args);
+  };
+  await rereadOnJobPage(tab, tab.id);
+  assert.equal((await store.getJob(tab.id)).status, 'synthesizing');
+  assert.equal((await store.getJobResult(tab.id)).finalTitleOpinion, before);
+  assert.ok(!tab.calls.slice(callsBefore).some(call => call.endsWith('/result')));
+});
+
+test('retrying importContinuationAbstracts skips copying blobs for already-carried failed chunks', async () => {
+  const { id: sourceJobId } = await seedJob([failing('gone.pdf'), goodDocs(1)[0]]);
+  const target = await store.createJob({ subjectTract: 'SE/4 Section 14', contextNotes: '', totalDocuments: 2 });
+  const copies = [];
+  const previous = globalThis.__TITLE_ANALYZER_OBJECT_COPIER__;
+  globalThis.__TITLE_ANALYZER_OBJECT_COPIER__ = async args => {
+    copies.push(args);
+    return { blobKey: args.destKey, blobUrl: `gs://bucket/${args.destKey}` };
+  };
+  try {
+    const first = await store.importContinuationAbstracts(target.id, sourceJobId);
+    assert.equal(first.carriedDocuments, 1);
+    assert.equal(copies.length, 1);
+    const second = await store.importContinuationAbstracts(target.id, sourceJobId);
+    assert.equal(second.carriedDocuments, 1);
+    assert.equal(copies.length, 1, 'already-carried chunk should not trigger a second GCS copy');
+  } finally {
+    if (previous === undefined) delete globalThis.__TITLE_ANALYZER_OBJECT_COPIER__;
+    else globalThis.__TITLE_ANALYZER_OBJECT_COPIER__ = previous;
+  }
 });
 
 // --- run ---

@@ -607,7 +607,7 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
       const existing = await this.getJob(id);
       if (!existing) return null;
       const nextStatus = patch.status ?? existing.status;
-      if (options.expectedStatus && existing.status !== options.expectedStatus && existing.status !== nextStatus) {
+      if (options.expectedStatus && existing.status !== options.expectedStatus) {
         throw new JobApiError(`Job status changed concurrently from ${options.expectedStatus} to ${existing.status}.`, 409);
       }
       assertValidStatusTransition(existing.status, nextStatus);
@@ -643,7 +643,7 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
       if (!row) {
         const latest = await this.getJob(id);
         if (!latest) return null;
-        if (latest.status === nextStatus) row = await writePatch(latest);
+        if (!options.expectedStatus && latest.status === nextStatus) row = await writePatch(latest);
         if (!row) {
           if (!isValidStatusTransition(latest.status, nextStatus)) {
             assertValidStatusTransition(latest.status, nextStatus);
@@ -2573,8 +2573,16 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
       // seq is the chunk's place in the source job, so pages read later still land in page order.
       const readDocumentKeys = new Set(seenDocKeys);
       const copyCarriedBlobs = canCopyCarriedUnreadObjects();
+      const existingCarriedFingerprints = copyCarriedBlobs && failedRows.length
+        ? new Set((await sql`
+            SELECT fingerprint FROM document_chunks
+            WHERE job_id = ${targetJobId}
+              AND fingerprint = ANY(${failedRows.map(row => `continuation:${sourceJobId}:${row.id}`)}::text[])
+          `).map(r => r.fingerprint))
+        : new Set();
       for (const row of failedRows) {
         const sourceDocumentKey = `continuation:${sourceJobId}:${row.document_id || row.id}`;
+        const chunkFingerprint = `continuation:${sourceJobId}:${row.id}`;
         if (!seenDocKeys.has(sourceDocumentKey)) {
           seenDocKeys.add(sourceDocumentKey);
           docsToInsert.push({
@@ -2596,7 +2604,7 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
         let blobUrl = row.blob_url || null;
         let errorType = row.abstraction_error_type || 'unread_in_earlier_run';
         let errorMessage = row.abstraction_error_message || 'This document was not read in the earlier run.';
-        if (copyCarriedBlobs) {
+        if (copyCarriedBlobs && !existingCarriedFingerprints.has(chunkFingerprint)) {
           const destKey = buildChunkBlobKey(targetJobId, chunkId, chunkFilename);
           try {
             const copied = await copyCarriedUnreadObject({
@@ -2627,7 +2635,7 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
           page_start: row.page_start ?? null,
           page_end: row.page_end ?? null,
           split_from: row.split_from ?? null,
-          fingerprint: `continuation:${sourceJobId}:${row.id}`,
+          fingerprint: chunkFingerprint,
           model_used: null,
           media_type: row.media_type,
           size_bytes: row.size_bytes ?? 0,
