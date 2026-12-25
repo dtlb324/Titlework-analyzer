@@ -2033,13 +2033,15 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
       return rows.map(rowToSynthesisSegment);
     },
 
-    async resetFailedSynthesisSegments(jobId, planId) {
+    async resetFailedSynthesisSegments(jobId, planId, { rebuild = false } = {}) {
       await ensureSchema();
       const rows = await sql`
         UPDATE synthesis_segments
         SET
           status = 'pending',
           attempt_count = 0,
+          summary_text = NULL,
+          warnings = NULL,
           error_type = NULL,
           error_message = NULL,
           retry_at = NULL,
@@ -2049,7 +2051,14 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
           updated_at = now()
         WHERE job_id = ${jobId}
           AND plan_id = ${planId}
-          AND status IN ('failed', 'retry_wait')
+          AND (
+            status IN ('failed', 'retry_wait')
+            OR (
+              ${Boolean(rebuild)}::boolean
+              AND status = 'complete'
+              AND (SELECT COUNT(*) FROM synthesis_segments WHERE job_id = ${jobId} AND plan_id = ${planId}) = 1
+            )
+          )
         RETURNING *
       `;
       return rows.map(rowToSynthesisSegment);
@@ -2232,12 +2241,37 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
               AND COALESCE(abstraction_status, 'pending') NOT IN ('completed', 'split_superseded')
               AND (document_id = ANY(${readDocumentIds}::text[])) IS NOT TRUE
             UNION ALL
-            SELECT id, NULL, original_filename, NULL
-            FROM job_documents
-            WHERE job_id = ${jobId}::text
+            SELECT d.id, NULL, d.original_filename, NULL
+            FROM job_documents d
+            WHERE d.job_id = ${jobId}::text
               AND ${checkUnread}::boolean
-              AND COALESCE(upload_status, '') NOT IN ('uploaded', 'skipped')
-              AND NOT (id = ANY(${readDocumentIds}::text[]))
+              AND NOT (d.id = ANY(${readDocumentIds}::text[]))
+              AND (
+                COALESCE(d.upload_status, '') NOT IN ('uploaded', 'skipped')
+                OR (
+                  NOT EXISTS (SELECT 1 FROM document_chunks c WHERE c.document_id = d.id)
+                  AND NOT (
+                    length(COALESCE(d.checksum_sha256, '')) = 64
+                    AND EXISTS (
+                      SELECT 1 FROM job_documents o
+                      JOIN document_chunks c ON c.document_id = o.id
+                      WHERE o.job_id = d.job_id AND o.checksum_sha256 = d.checksum_sha256
+                    )
+                  )
+                )
+                OR (
+                  EXISTS (
+                    SELECT 1 FROM document_abstracts a
+                    JOIN document_chunks c ON c.id = a.chunk_id
+                    WHERE c.document_id = d.id
+                  )
+                  AND NOT EXISTS (
+                    SELECT 1 FROM document_abstracts a
+                    JOIN document_chunks c ON c.id = a.chunk_id
+                    WHERE c.document_id = d.id AND btrim(a.abstract_text, ${BLANK_CHARACTERS}) <> ''
+                  )
+                )
+              )
           ), unread_documents AS (
             SELECT DISTINCT ON (COALESCE(u.document_id, u.part_id))
               u.position,
@@ -2342,7 +2376,7 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
       }
     },
 
-    async restartSynthesis(jobId, planId, expectedStatus, phase) {
+    async restartSynthesis(jobId, planId, expectedStatus, phase, { rebuild = false } = {}) {
       await ensureSchema();
       const rows = await sql`
         WITH restarted AS (
@@ -2358,9 +2392,18 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
           DELETE FROM job_results WHERE job_id IN (SELECT id FROM restarted)
         ), reset AS (
           UPDATE synthesis_segments SET status = 'pending', attempt_count = 0,
+            summary_text = NULL, warnings = NULL,
             error_type = NULL, error_message = NULL, retry_at = NULL, claimed_at = NULL,
             lease_expires_at = NULL, worker_id = NULL, updated_at = now()
-          WHERE job_id IN (SELECT id FROM restarted) AND plan_id = ${planId} AND status IN ('failed', 'retry_wait')
+          WHERE job_id IN (SELECT id FROM restarted) AND plan_id = ${planId}
+            AND (
+              status IN ('failed', 'retry_wait')
+              OR (
+                ${Boolean(rebuild)}::boolean
+                AND status = 'complete'
+                AND (SELECT COUNT(*) FROM synthesis_segments WHERE job_id = ${jobId} AND plan_id = ${planId}) = 1
+              )
+            )
         )
         SELECT id FROM restarted
       `;

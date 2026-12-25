@@ -7,7 +7,8 @@ import jobRoutesHandler from '../api/jobs/[...path].js';
 import { createPostgresJobStore } from '../api/_lib/jobs.js';
 import { ORIGINAL_FILE_EXPIRED_MESSAGE, parseStorageUrl, resolveReadableObject } from '../api/_lib/storage.js';
 import { processSynthesisJob, PARTIAL_SYNTHESIS_PROMPT } from '../api/_lib/synthesis.js';
-import { enqueueAbstractionJob, processAbstractionBatch, processSynthesisBatch, retryFailedAbstractionChunks } from '../api/_lib/queue.js';
+import { enqueueAbstractionJob, enqueueSynthesisJob, processAbstractionBatch, processSynthesisBatch, retryFailedAbstractionChunks } from '../api/_lib/queue.js';
+import { runModelAbstraction } from '../api/_lib/abstraction.js';
 import { validateCreateChunkInput, validateCreateJobInput, validateCreateDocumentInput, validateImportContinuationInput, validatePatchJobInput } from '../api/_lib/validators.js';
 
 const tests = [];
@@ -2042,6 +2043,141 @@ test('retrying importContinuationAbstracts skips copying blobs for already-carri
     if (previous === undefined) delete globalThis.__TITLE_ANALYZER_OBJECT_COPIER__;
     else globalThis.__TITLE_ANALYZER_OBJECT_COPIER__ = previous;
   }
+});
+
+test('saveJobResult catches carried zero-chunk and blank-abstract unread documents', async () => {
+  // Zero-chunk unread document carried from an earlier job.
+  const source = await store.createJob({ subjectTract: 'SE/4 Section 14', contextNotes: '', totalDocuments: 1 });
+  const unreadChecksum = 'a'.repeat(64);
+  await store.createDocument(source.id, {
+    originalFilename: 'never-read.pdf', mediaType: 'application/pdf', sizeBytes: 10,
+    fingerprint: 'never-read.pdf', checksumSha256: unreadChecksum, uploadStatus: 'uploaded',
+  });
+  await db.query("UPDATE analysis_jobs SET status = 'partial_failed' WHERE id = $1", [source.id]);
+  const target = await store.createJob({ subjectTract: 'SE/4 Section 14', contextNotes: '', totalDocuments: 1 });
+  const good = await addDocuments(target.id, goodDocs(1));
+  await store.importContinuationAbstracts(target.id, source.id, { newDocuments: 1 });
+  await store.finalizeUploads(target.id);
+  await readChunks(target.id, good);
+
+  const saved = await store.saveJobResult(target.id, {
+    status: 'complete', finalTitleOpinion: opinionCiting(1), synthesisDriver: 'browser',
+  });
+  assert.equal(saved.status, 'partial_failed');
+  assert.ok(saved.failedDocuments.some(d => d.originalFilename === 'never-read.pdf'));
+
+  // Byte-identical replacement with chunks lets the job complete.
+  const replaced = await store.createJob({ subjectTract: 'SE/4 Section 14', contextNotes: '', totalDocuments: 1 });
+  const replacedDoc = await store.createDocument(replaced.id, {
+    originalFilename: 'never-read.pdf', mediaType: 'application/pdf', sizeBytes: 10,
+    fingerprint: 'replacement.pdf', checksumSha256: unreadChecksum, uploadStatus: 'uploaded',
+  });
+  const replacedChunk = await store.createChunk(replaced.id, replacedDoc.id, {
+    chunkOrder: 0, originalFilename: 'never-read.pdf', mediaType: 'application/pdf', sizeBytes: 10,
+    fingerprint: 'replacement.pdf:0', checksumSha256: unreadChecksum, uploadStatus: 'uploaded',
+  });
+  await store.updateChunk(replaced.id, replacedChunk.id, { uploadStatus: 'uploaded', blobKey: replacedChunk.blobKey, blobUrl: `gs://bucket/${replacedChunk.blobKey}` });
+  await store.importContinuationAbstracts(replaced.id, source.id, { newDocuments: 1 });
+  await store.finalizeUploads(replaced.id);
+  await readChunks(replaced.id, [{ chunk: replacedChunk, spec: { text: 'DOC TYPE: Deed\nGRANTOR: A' } }]);
+  const okSaved = await store.saveJobResult(replaced.id, {
+    status: 'complete', finalTitleOpinion: opinionCiting(1), synthesisDriver: 'browser',
+  });
+  assert.equal(okSaved.status, 'complete');
+
+  // Whitespace-only abstract is also treated as unread.
+  const blank = await seedJob([{ name: 'blank.pdf', chunks: [{ text: '   \n\t  ' }] }]);
+  const blankSaved = await store.saveJobResult(blank.id, {
+    status: 'complete', finalTitleOpinion: opinionCiting(1), synthesisDriver: 'browser',
+  });
+  assert.equal(blankSaved.status, 'partial_failed');
+  assert.ok(blankSaved.failedDocuments.some(d => d.originalFilename === 'blank.pdf'));
+});
+
+test('single-pass Rebuild re-runs the model while multi-segment Rebuild preserves completed segments', async () => {
+  const { id } = await seedJob(goodDocs(2));
+  let calls = 0;
+  await processSynthesisJob(id, {
+    store,
+    modelClient: async () => { calls += 1; return reply(opinionCiting(1)); },
+  });
+  assert.equal(calls, 1);
+  assert.equal((await store.getJob(id)).status, 'partial_failed');
+
+  await enqueueSynthesisJob(id, { store, rebuild: true });
+  await processSynthesisJob(id, {
+    store,
+    modelClient: async () => { calls += 1; return reply(opinionCiting(1, 2)); },
+  });
+  assert.equal(calls, 2, 'single-pass rebuild must reset segment 0 and invoke the model again');
+  assert.equal((await store.getJob(id)).status, 'complete');
+
+  // Multi-segment rebuild must keep completed segments and only re-run the final merge.
+  const multi = await seedJob(goodDocs(4));
+  let segmentCalls = 0;
+  let mergeCalls = 0;
+  const multiOpts = {
+    store,
+    config: { chunkSize: 2, bulkJobMinAbstracts: 1, largeJobMultiSegment: true },
+    modelClient: async request => {
+      if (request.system === PARTIAL_SYNTHESIS_PROMPT) { segmentCalls += 1; return reply(SEGMENT); }
+      mergeCalls += 1;
+      return reply(mergeCalls === 1 ? opinionCiting(1, 2) : opinionCiting(1, 2, 3, 4));
+    },
+  };
+  await processSynthesisJob(multi.id, multiOpts);
+  assert.deepEqual([segmentCalls, mergeCalls, (await store.getJob(multi.id)).status], [2, 1, 'partial_failed']);
+
+  await enqueueSynthesisJob(multi.id, { store, rebuild: true, config: multiOpts.config });
+  await processSynthesisJob(multi.id, multiOpts);
+  assert.deepEqual([segmentCalls, mergeCalls, (await store.getJob(multi.id)).status], [2, 2, 'complete']);
+});
+
+test('opinion checks catch plural unknown citations, repeated fractions, estate separation, and swapped surnames', () => {
+  const { opinionConflictWarnings } = globalThis.TitleOpinionChecks;
+  const check = (abstracts, opinion) => opinionConflictWarnings(abstracts, opinion).join(' ');
+
+  // Unknown citation in a plural list.
+  const oneDoc = [{ docNumber: 1, filename: 'a.pdf', abstract: 'DOC TYPE: Deed\nGRANTOR: Alice' }];
+  assert.match(check(oneDoc, 'See Docs 1 and 99.'), /Doc 99/);
+
+  // Repeated fractions across split PDFs vs genuinely ambiguous vs non-numeric tail.
+  const table = (grantor, interest) => `## CHAIN OF TITLE\n| Grantor | Interest | Recording Ref |\n|---|---|---|\n| ${grantor} | ${interest} | Vol 1, Pg 1 (Doc 1) |\n`;
+  const splitSame = [{ docNumber: 1, filename: 'split.pdf', abstract: 'DOC TYPE: Deed\nGRANTOR: Alice\nFRACTION CONVEYED: 1/8; 1/8' }];
+  assert.match(check(splitSame, table('Alice', '1/4')), /interest conveyed/);
+  assert.equal(check(splitSame, table('Alice', '1/8')), '');
+  const splitDiff = [{ docNumber: 1, filename: 'split.pdf', abstract: 'DOC TYPE: Deed\nGRANTOR: Alice\nFRACTION CONVEYED: 1/8; 1/4' }];
+  assert.equal(check(splitDiff, table('Alice', '1/2')), '');
+  const surfaceNote = [{ docNumber: 1, filename: 'surf.pdf', abstract: 'DOC TYPE: Deed\nGRANTOR: Alice\nFRACTION CONVEYED: 0% mineral interest; surface only' }];
+  assert.match(check(surfaceNote, table('Alice', '1/4 mineral')), /interest conveyed/);
+
+  // Surface share vs mineral fraction should not falsely conflict; royalty-to-mineral still warns.
+  const mixedEstate = [{ docNumber: 1, filename: 'mixed.pdf', abstract: 'DOC TYPE: Deed\nGRANTOR: Alice\nFRACTION CONVEYED: 1/8 of the minerals' }];
+  assert.equal(check(mixedEstate, table('Alice', '100% surface')), '');
+  const royaltyDeed = [{ docNumber: 1, filename: 'roy.pdf', abstract: 'DOC TYPE: Royalty Deed\nGRANTOR: Alice\nFRACTION CONVEYED: 1/8' }];
+  assert.match(check(royaltyDeed, table('Alice', '1/8 mineral')), /interest conveyed/);
+
+  // Swapped surnames caught while valid forms still pass.
+  const coGrantors = [{ docNumber: 1, filename: 'co.pdf', abstract: 'DOC TYPE: Deed\nGRANTOR: John Smith and Mary Jones' }];
+  assert.match(check(coGrantors, table('John Jones and Mary Smith', '')), /grantor/);
+  assert.equal(check(coGrantors, table('Smith, John and M. Jones', '')), '');
+  assert.equal(check(coGrantors, table('John A. Smith and Mary Jones', '')), '');
+});
+
+test('runModelAbstraction treats model_context_window_exceeded as output_truncated', async () => {
+  await assert.rejects(
+    () => runModelAbstraction({
+      messages: [{ role: 'user', content: 'hi' }],
+      model: 'claude-sonnet-5-6',
+      maxTokens: 1000,
+      payloadBytes: 10,
+      options: {
+        escalationEnabled: false,
+        modelClient: async () => ({ text: 'partial', model: 'claude-sonnet-5-6', stopReason: 'model_context_window_exceeded', usage: {} }),
+      },
+    }),
+    err => err.code === 'output_truncated' && /model_context_window_exceeded/.test(err.message),
+  );
 });
 
 // --- run ---
