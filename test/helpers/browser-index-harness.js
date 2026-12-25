@@ -8,6 +8,7 @@ const root = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const html = readFileSync(join(root, 'public/index.html'), 'utf8');
 const scriptSource = readFileSync(join(root, 'public/app.js'), 'utf8');
 const checksSource = readFileSync(join(root, 'public/opinion-checks.js'), 'utf8');
+const synthesisTextSource = readFileSync(join(root, 'public/synthesis-text.js'), 'utf8');
 const htmlIds = new Set([...`${html}\n${scriptSource}`.matchAll(/\bid="([^"]+)"/g)].map(m => m[1]));
 
 export class StubElement {
@@ -122,6 +123,7 @@ export function loadIndex({ fetchImpl, log = [], storage = 'memory' }) {
   sandbox.window = sandbox;
   const context = vm.createContext(sandbox);
   vm.runInContext(checksSource, context, { filename: 'public/opinion-checks.js' });
+  vm.runInContext(synthesisTextSource, context, { filename: 'public/synthesis-text.js' });
   vm.runInContext(scriptSource, context, { filename: 'public/index.html:inline-script' });
   const app = {
     ctx: context,
