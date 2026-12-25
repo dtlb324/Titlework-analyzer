@@ -45,7 +45,7 @@ async function jobWithChunks(statuses, jobStatus, { sizeBytes = 10 } = {}) {
     }
     ids.push(chunk.id);
   }
-  await pg.db.query('UPDATE analysis_jobs SET status = $2 WHERE id = $1', [job.id, jobStatus]);
+  await pg.db.query('UPDATE analysis_jobs SET status = $2, uploads_finalized_at = now() WHERE id = $1', [job.id, jobStatus]);
   return { jobId: job.id, chunkIds: ids };
 }
 

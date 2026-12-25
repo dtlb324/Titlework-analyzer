@@ -546,7 +546,7 @@ test('H7: a duplicate start on a ready job succeeds on real SQL, and a stale wri
   const pg = createPgliteSql();
   const store = createPostgresJobStore({ sql: pg.sql });
   const job = await store.createJob({ subjectTract: 'Section 12, Block C-8', contextNotes: '', totalDocuments: 1 });
-  await pg.db.query(`UPDATE analysis_jobs SET status = 'ready' WHERE id = $1`, [job.id]);
+  await pg.db.query(`UPDATE analysis_jobs SET status = 'ready', uploads_finalized_at = now() WHERE id = $1`, [job.id]);
 
   const starts = await Promise.allSettled([
     enqueueAbstractionJob(job.id, { store }),

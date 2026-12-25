@@ -203,7 +203,7 @@ test('Review D5: starting abstraction on a finished partial_failed job with noth
     const doc = await store.createDocument(job.id, { originalFilename: 'deed.pdf', mediaType: 'application/pdf', sizeBytes: 10, uploadStatus: 'uploaded', fingerprint: 'fp_d5' });
     const chunk = await store.createChunk(job.id, doc.id, { chunkOrder: 0, originalFilename: 'deed.pdf', mediaType: 'application/pdf', sizeBytes: 10, uploadStatus: 'uploaded', fingerprint: 'fp_d5' });
     await pg.db.query("UPDATE document_chunks SET abstraction_status = 'completed' WHERE id = $1", [chunk.id]);
-    await pg.db.query("UPDATE analysis_jobs SET status = 'partial_failed', current_phase = 'complete with synthesis warnings', completed_at = '2026-01-01T00:00:00Z' WHERE id = $1", [job.id]);
+    await pg.db.query("UPDATE analysis_jobs SET status = 'partial_failed', uploads_finalized_at = now(), current_phase = 'complete with synthesis warnings', completed_at = '2026-01-01T00:00:00Z' WHERE id = $1", [job.id]);
 
     await enqueueAbstractionJob(job.id, { store });
     const { rows: [row] } = await pg.db.query('SELECT status, current_phase, completed_at FROM analysis_jobs WHERE id = $1', [job.id]);

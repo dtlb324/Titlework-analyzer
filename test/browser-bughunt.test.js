@@ -110,7 +110,7 @@ test('finding 2: cancel during server abstraction stops analyzeAdditional() befo
   let app;
   const server = makeJobServer({ hooks: cancelDuringFirstAbstractionPoll(() => app) });
   app = loadIndex({ fetchImpl: server.fetch });
-  app.run("documentAbstracts = [{ filename: 'old.png', sourceFilename: 'old.png', abstract: 'OLD FACTS' }]");
+  app.run("activeJobId = 'job_0'; documentAbstracts = [{ filename: 'old.png', sourceFilename: 'old.png', abstract: 'OLD FACTS' }]");
   await app.ctx.handleAdditionalFiles([pngFile('new.png', 'y'.repeat(50))]);
   await app.run('analyzeAdditional()');
   await tick(30);
@@ -446,9 +446,9 @@ test('finding 3: an unreadable final result after server synthesis finished does
 });
 
 test('finding 3: analyzeAdditional keeps the durable run through one failed abstraction status read', async () => {
-  const server = makeJobServer({ hooks: failOnce('/api/jobs/job_1/abstraction/status'), abstractionReadyAfter: 1 });
+  const server = makeJobServer({ hooks: failOnce('/api/jobs/job_1/abstraction/status'), abstractionReadyAfter: 1, synthesisReadyAfter: 0 });
   const app = loadIndex({ fetchImpl: server.fetch });
-  app.run("documentAbstracts = [{ filename: 'old.png', sourceFilename: 'old.png', abstract: 'OLD FACTS' }]");
+  app.run("activeJobId = 'job_0'; documentAbstracts = [{ filename: 'old.png', sourceFilename: 'old.png', abstract: 'OLD FACTS' }]");
   await app.ctx.handleAdditionalFiles([pngFile('new.png', 'y'.repeat(50))]);
   await app.run('analyzeAdditional()');
   await tick(30);

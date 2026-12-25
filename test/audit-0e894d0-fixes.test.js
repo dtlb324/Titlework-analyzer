@@ -45,11 +45,11 @@ async function jobWithChunks(statuses, jobStatus) {
         status: 'completed', attemptCount: 1, workerId: 'wkr_setup',
       });
     } else {
-      await pg.db.query('UPDATE document_chunks SET abstraction_status = $2 WHERE id = $1', [chunk.id, chunkStatus]);
+      await pg.db.query("UPDATE document_chunks SET abstraction_status = $2, blob_url = 'gs://bucket/' || blob_key WHERE id = $1", [chunk.id, chunkStatus]);
     }
     ids.push(chunk.id);
   }
-  await pg.db.query('UPDATE analysis_jobs SET status = $2 WHERE id = $1', [job.id, jobStatus]);
+  await pg.db.query('UPDATE analysis_jobs SET status = $2, uploads_finalized_at = now() WHERE id = $1', [job.id, jobStatus]);
   return { jobId: job.id, chunkIds: ids };
 }
 

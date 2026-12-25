@@ -56,6 +56,7 @@ const RAW_PAYLOAD_KEYS = new Set([
 const MAX_FOLLOWUP_QUESTION_CHARS = 2000;
 const MAX_RESULT_WARNINGS = 100;
 const MAX_RESULT_FAILED_DOCUMENTS = 1000;
+const MAX_RESULT_READ_DOCUMENTS = 5000;
 const MAX_TITLE_OPINION_CHARS = 4_000_000;
 const ALLOWED_IMAGE_MEDIA_TYPES = new Set(['image/jpeg', 'image/png', 'image/gif', 'image/webp']);
 const DEFAULT_ABSTRACTION_MAX_ATTEMPTS = 5;
@@ -338,6 +339,7 @@ function sanitizeResultFailedDocument(value) {
     documentId: truncateText(value.documentId || value.document_id, 200),
     originalFilename: truncateText(value.originalFilename || value.filename || value.name, MAX_FILENAME_LENGTH),
     errorMessage: truncateText(value.errorMessage || value.lastError || value.error, 1000),
+    ...(value.partlyRead === true ? { partlyRead: true } : {}),
   };
 }
 
@@ -393,6 +395,10 @@ export function validateSaveJobResultInput(input) {
       planId: truncateText(input.planId, 200),
       status,
       finalTitleOpinion,
+      // Documents the browser read from the file itself. The server never receives those readings.
+      readDocumentIds: synthesisDriver === 'browser' && Array.isArray(input.readDocumentIds)
+        ? input.readDocumentIds.filter(id => typeof id === 'string' && id.startsWith('doc_') && id.length <= 200).slice(0, MAX_RESULT_READ_DOCUMENTS)
+        : [],
       warnings,
       failedDocuments,
       modelUsed: truncateText(input.modelUsed, 100),
@@ -408,6 +414,9 @@ export function validateSaveJobResultInput(input) {
 export function validateCreateDocumentInput(input) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) {
     return { valid: false, reason: 'Invalid document request body.' };
+  }
+  if (String(input.fingerprint || '').trim().startsWith('continuation:')) {
+    return { valid: false, reason: 'fingerprint uses a reserved prefix.' };
   }
   if (hasRawPayloadFields(input)) {
     return { valid: false, reason: 'Durable document metadata must not include raw document contents, base64 payloads, CSV text, abstracts, or title opinions.' };
@@ -451,6 +460,9 @@ export function validateCreateDocumentInput(input) {
 export function validateCreateChunkInput(input) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) {
     return { valid: false, reason: 'Invalid chunk request body.' };
+  }
+  if (String(input.fingerprint || '').trim().startsWith('continuation:')) {
+    return { valid: false, reason: 'fingerprint uses a reserved prefix.' };
   }
   if (hasRawPayloadFields(input)) {
     return { valid: false, reason: 'Durable chunk metadata must not include raw document contents, base64 payloads, CSV text, abstracts, or title opinions.' };
@@ -510,7 +522,12 @@ export function validateImportContinuationInput(input) {
   if (!sourceJobId || !/^job_[a-z0-9_-]+$/i.test(sourceJobId)) {
     return { valid: false, reason: 'sourceJobId must be a valid job id.' };
   }
-  return { valid: true, value: { sourceJobId } };
+  // How many documents the page is about to add. Older pages do not send it.
+  const newDocuments = input.newDocuments ?? null;
+  if (newDocuments !== null && (!Number.isInteger(newDocuments) || newDocuments < 0 || newDocuments > MAX_TOTAL_DOCUMENTS)) {
+    return { valid: false, reason: `newDocuments must be an integer from 0 to ${MAX_TOTAL_DOCUMENTS}.` };
+  }
+  return { valid: true, value: { sourceJobId, newDocuments } };
 }
 
 export function validatePatchChunkInput(input, context = {}) {

@@ -41,7 +41,14 @@ import {
   isInvalidJobStatusTransition,
 } from './validators.js';
 import { createSchemaEnsurer } from './schema.js';
-import { validateChunkFinalizationStorage } from './storage.js';
+import {
+  canCopyCarriedUnreadObjects,
+  copyCarriedUnreadObject,
+  isOriginalFileExpiredError,
+  ORIGINAL_FILE_EXPIRED_MESSAGE,
+  ORIGINAL_FILE_EXPIRED_TYPE,
+  validateChunkFinalizationStorage,
+} from './storage.js';
 
 let cachedStore = null;
 
@@ -89,6 +96,7 @@ function rowToJob(row) {
     status: row.status,
     subjectTract: row.subject_tract,
     jobName: row.job_name || null,
+    uploadsFinalizedAt: row.uploads_finalized_at instanceof Date ? row.uploads_finalized_at.toISOString() : row.uploads_finalized_at,
     contextNotes: row.context_notes,
     totalDocuments: row.total_documents,
     totalChunks: row.total_chunks ?? 0,
@@ -392,6 +400,11 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
           COUNT(*) FILTER (WHERE upload_status = 'uploaded' AND abstraction_status <> 'split_superseded')::integer AS total,
           COUNT(*) FILTER (WHERE upload_status = 'uploaded' AND abstraction_status = 'completed')::integer AS completed,
           COUNT(*) FILTER (WHERE upload_status = 'uploaded' AND abstraction_status = 'failed')::integer AS failed,
+          -- Failures carried from an earlier job are already known, so they must not hold up the opinion.
+          COUNT(*) FILTER (
+            WHERE upload_status = 'uploaded' AND abstraction_status = 'failed'
+              AND NOT starts_with(COALESCE(fingerprint, ''), 'continuation:')
+          )::integer AS new_failed,
           COUNT(*) FILTER (WHERE upload_status = 'uploaded' AND abstraction_status = 'retry_wait')::integer AS retry_wait,
           COUNT(*) FILTER (WHERE upload_status = 'uploaded' AND abstraction_status = 'processing')::integer AS processing,
           COUNT(*) FILTER (WHERE upload_status = 'uploaded' AND abstraction_status = 'pending')::integer AS pending,
@@ -447,7 +460,7 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
           WHEN status IN ('synthesizing', 'failed', 'partial_failed')
             AND counts.processing + counts.pending + counts.retry_wait = 0
             THEN completed_at
-          WHEN counts.total > 0 AND counts.completed + counts.failed = counts.total AND counts.failed > 0
+          WHEN counts.total > 0 AND counts.completed + counts.failed = counts.total AND (counts.new_failed > 0 OR counts.completed = 0)
             THEN COALESCE(completed_at, now())
           -- Every other branch leaves the job running (abstracting or synthesizing), so a finish time from an
           -- earlier failure must not survive a retry and become the final completion time.
@@ -458,7 +471,7 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
           WHEN status IN ('synthesizing', 'failed', 'partial_failed')
             AND counts.processing + counts.pending + counts.retry_wait = 0
             THEN status
-          WHEN counts.total > 0 AND counts.completed + counts.failed = counts.total AND counts.completed > 0 AND counts.failed > 0 THEN 'partial_failed'
+          WHEN counts.total > 0 AND counts.completed + counts.failed = counts.total AND counts.completed > 0 AND counts.new_failed > 0 THEN 'partial_failed'
           WHEN counts.total > 0 AND counts.completed + counts.failed = counts.total AND counts.completed > 0 THEN 'synthesizing'
           WHEN counts.total > 0 AND counts.completed + counts.failed = counts.total AND counts.completed = 0 THEN 'failed'
           ELSE 'abstracting'
@@ -500,9 +513,12 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
         WHERE job_id = ${jobId}
           AND (${chunkId}::text IS NULL OR id = ${chunkId}::text)
           AND abstraction_status IN ('failed', 'retry_wait')
+          AND COALESCE(blob_url, '') <> ''
+          AND COALESCE(abstraction_error_type, '') <> 'original_file_expired'
           AND EXISTS (
             SELECT 1 FROM analysis_jobs j
             WHERE j.id = document_chunks.job_id
+              AND j.uploads_finalized_at IS NOT NULL
               AND j.status NOT IN ('canceled', 'complete', 'synthesizing')
           )
         RETURNING *
@@ -591,7 +607,7 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
       const existing = await this.getJob(id);
       if (!existing) return null;
       const nextStatus = patch.status ?? existing.status;
-      if (options.expectedStatus && existing.status !== options.expectedStatus && existing.status !== nextStatus) {
+      if (options.expectedStatus && existing.status !== options.expectedStatus) {
         throw new JobApiError(`Job status changed concurrently from ${options.expectedStatus} to ${existing.status}.`, 409);
       }
       assertValidStatusTransition(existing.status, nextStatus);
@@ -627,7 +643,7 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
       if (!row) {
         const latest = await this.getJob(id);
         if (!latest) return null;
-        if (latest.status === nextStatus) row = await writePatch(latest);
+        if (!options.expectedStatus && latest.status === nextStatus) row = await writePatch(latest);
         if (!row) {
           if (!isValidStatusTransition(latest.status, nextStatus)) {
             assertValidStatusTransition(latest.status, nextStatus);
@@ -1085,6 +1101,7 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
         FROM document_chunks dc
         INNER JOIN analysis_jobs j ON j.id = dc.job_id
         WHERE j.status = ANY(${ABSTRACTION_RUNNABLE_STATUSES}::text[])
+          AND j.uploads_finalized_at IS NOT NULL
           AND dc.upload_status = 'uploaded'
           AND (
             dc.abstraction_status = 'pending'
@@ -1163,6 +1180,23 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
       await ensureSchema();
       const rows = await resetChunksForRetry(jobId);
       return rows.length;
+    },
+
+    async markFailedChunkExpired(jobId, chunkId) {
+      await ensureSchema();
+      const rows = await sql`
+        UPDATE document_chunks
+        SET
+          abstraction_error_type = ${ORIGINAL_FILE_EXPIRED_TYPE},
+          abstraction_error_message = ${ORIGINAL_FILE_EXPIRED_MESSAGE},
+          updated_at = now()
+        WHERE job_id = ${jobId}
+          AND id = ${chunkId}
+          AND abstraction_status IN ('failed', 'retry_wait')
+        RETURNING *
+      `;
+      if (!rows[0]) return null;
+      return rowToChunk(rows[0]);
     },
 
     async markChunkAbstractionFailed(jobId, chunkId, failure) {
@@ -1765,6 +1799,7 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
         LEFT JOIN job_results r
           ON r.job_id = j.id
         WHERE j.status = 'synthesizing'
+          AND j.uploads_finalized_at IS NOT NULL
           AND r.job_id IS NULL
           AND NOT EXISTS (
             SELECT 1 FROM document_chunks c
@@ -2142,16 +2177,66 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
         const status = JOB_RESULT_STATUSES.has(payload.status) ? payload.status : 'complete';
         const warnings = Array.isArray(payload.warnings) ? payload.warnings : [];
         const failedDocuments = Array.isArray(payload.failedDocuments) ? payload.failedDocuments : [];
+        const readDocumentIds = Array.isArray(payload.readDocumentIds) ? payload.readDocumentIds : [];
+        const stillUnread = 'The server still had unread pages when this opinion was saved, so it is not marked complete.';
+        // A browser can miss unread documents, so any the server knows of are added to the opinion's list.
+        const checkUnread = status === 'complete' || payload.synthesisDriver === 'browser';
         if (!isValidStatusTransition(job.status, status)) return null;
-        const nextPhase = job.status === status ? null
-          : status === 'complete' ? 'complete'
-          : status === 'partial_failed' ? 'complete with synthesis warnings'
-          : 'synthesis failed';
         const rows = await sql`
-          WITH saved_job AS (
+          WITH unread_parts AS (
+            SELECT document_id, id AS part_id, original_filename, chunk_order AS position
+            FROM document_chunks
+            WHERE job_id = ${jobId}::text
+              AND ${checkUnread}::boolean
+              AND COALESCE(abstraction_status, 'pending') NOT IN ('completed', 'split_superseded')
+              AND (document_id = ANY(${readDocumentIds}::text[])) IS NOT TRUE
+            UNION ALL
+            SELECT id, NULL, original_filename, NULL
+            FROM job_documents
+            WHERE job_id = ${jobId}::text
+              AND ${checkUnread}::boolean
+              AND COALESCE(upload_status, '') NOT IN ('uploaded', 'skipped')
+              AND NOT (id = ANY(${readDocumentIds}::text[]))
+          ), unread_documents AS (
+            SELECT DISTINCT ON (COALESCE(u.document_id, u.part_id))
+              u.position,
+              jsonb_strip_nulls(jsonb_build_object(
+                'id', CASE WHEN u.document_id IS NULL THEN u.part_id END,
+                'documentId', u.document_id,
+                'originalFilename', COALESCE(d.original_filename, u.original_filename),
+                'partlyRead', CASE WHEN EXISTS (
+                  SELECT 1 FROM document_chunks c
+                  WHERE c.job_id = ${jobId}::text AND c.document_id = u.document_id AND c.abstraction_status = 'completed'
+                ) THEN true END
+              )) AS entry
+            FROM unread_parts u
+            LEFT JOIN job_documents d ON d.id = u.document_id
+            WHERE NOT EXISTS (
+              SELECT 1 FROM jsonb_array_elements(${JSON.stringify(failedDocuments)}::jsonb) listed
+              WHERE listed->>'documentId' = u.document_id OR listed->>'id' = u.part_id
+            )
+            ORDER BY COALESCE(u.document_id, u.part_id), u.position
+          ), unlisted AS (
+            SELECT COALESCE(jsonb_agg(entry ORDER BY position), '[]'::jsonb) AS entries,
+              LEAST(${job.totalDocuments}::integer, COUNT(*)::integer + ${failedDocuments.length}::integer) AS unread_count
+            FROM unread_documents
+          ), saved_job AS (
             UPDATE analysis_jobs
-            SET status = ${status}::text,
-                current_phase = COALESCE(${nextPhase}::text, current_phase),
+            SET status = CASE
+                  WHEN ${status}::text = 'complete' AND EXISTS (SELECT 1 FROM unread_parts) THEN 'partial_failed'
+                  ELSE ${status}::text
+                END,
+                current_phase = CASE
+                  WHEN ${status}::text = 'complete' AND EXISTS (SELECT 1 FROM unread_parts) THEN 'complete with synthesis warnings'
+                  WHEN status = ${status}::text THEN current_phase
+                  WHEN ${status}::text = 'complete' THEN 'complete'
+                  WHEN ${status}::text = 'partial_failed' THEN 'complete with synthesis warnings'
+                  ELSE 'synthesis failed'
+                END,
+                failed_documents = CASE WHEN unlisted.entries = '[]'::jsonb THEN failed_documents
+                  ELSE GREATEST(failed_documents, unlisted.unread_count) END,
+                completed_documents = CASE WHEN unlisted.entries = '[]'::jsonb THEN completed_documents
+                  ELSE LEAST(completed_documents, total_documents - GREATEST(failed_documents, unlisted.unread_count)) END,
                 synthesis_preview_text = NULL,
                 synthesis_preview_complete = false,
                 synthesis_preview_degraded = false,
@@ -2162,13 +2247,14 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
                 synthesis_merge_lease_expires_at = NULL,
                 completed_at = COALESCE(completed_at, now()),
                 updated_at = now()
+            FROM unlisted
             WHERE id = ${jobId}::text
               AND status = ${job.status}::text
               AND (${payload.mergeWorkerId ?? null}::text IS NULL OR (
                 synthesis_plan_id = ${payload.planId || null}::text
                 AND synthesis_merge_worker_id = ${payload.mergeWorkerId ?? null}::text
               ))
-            RETURNING id
+            RETURNING id, status, unlisted.entries
           )
           INSERT INTO job_results (
             id, job_id, plan_id, status,
@@ -2177,8 +2263,10 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
             synthesis_duration_ms, generated_at
           )
           SELECT
-            ${id}::text, saved_job.id, ${payload.planId || null}::text, ${status}::text,
-            ${payload.finalTitleOpinion || ''}, ${JSON.stringify(warnings)}::jsonb, ${JSON.stringify(failedDocuments)}::jsonb,
+            ${id}::text, saved_job.id, ${payload.planId || null}::text, saved_job.status,
+            ${payload.finalTitleOpinion || ''},
+            CASE WHEN saved_job.status = ${status}::text THEN ${JSON.stringify(warnings)}::jsonb ELSE ${JSON.stringify([...warnings, stillUnread])}::jsonb END,
+            ${JSON.stringify(failedDocuments)}::jsonb || saved_job.entries,
             ${payload.modelUsed || null}::text, ${payload.inputTokens ?? null}::integer, ${payload.outputTokens ?? null}::integer, ${payload.payloadBytes ?? null}::integer,
             ${payload.synthesisDurationMs ?? null}::integer, now()
           FROM saved_job
@@ -2381,7 +2469,7 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
       };
     },
 
-    async importContinuationAbstracts(targetJobId, sourceJobId) {
+    async importContinuationAbstracts(targetJobId, sourceJobId, { newDocuments = null } = {}) {
       await ensureSchema();
       const [sourceJob, targetJob] = await Promise.all([
         this.getJob(sourceJobId, { includePreview: false }),
@@ -2403,9 +2491,22 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
         throw new JobApiError('Cannot import continuation abstracts after uploads are finalized.', 409);
       }
       const sourceRows = await this.listDocumentAbstracts(sourceJobId);
+      const sourceDocuments = new Map((await sql`
+        SELECT id, original_filename, size_bytes FROM job_documents WHERE job_id = ${sourceJobId}
+      `).map(row => [row.id, row]));
+      const failedRows = await sql`
+        SELECT dc.*,
+          COALESCE(jd.original_filename, dc.original_filename) AS source_filename,
+          jd.size_bytes AS source_size_bytes
+        FROM document_chunks dc
+        LEFT JOIN job_documents jd ON jd.id = dc.document_id
+        WHERE dc.job_id = ${sourceJobId}
+          AND dc.abstraction_status = 'failed'
+        ORDER BY dc.chunk_order ASC
+      `;
       const completed = sourceRows.filter(row => String(row.abstractText || '').trim().length > 0);
-      if (!completed.length) {
-        return { imported: 0, sourceJobId, targetJobId };
+      if (!completed.length && !failedRows.length) {
+        return { imported: 0, carriedDocuments: 0, unreadDocuments: 0, sourceJobId, targetJobId };
       }
       const seenDocKeys = new Set();
       const docsToInsert = [];
@@ -2421,7 +2522,7 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
             id: `doc_${randomUUID()}`,
             original_filename: row.sourceFilename || row.originalFilename || row.chunkId,
             media_type: 'application/pdf',
-            size_bytes: 0,
+            size_bytes: sourceDocuments.get(row.documentId)?.size_bytes ?? 0,
             page_start: row.pageStart ?? null,
             page_end: row.pageEnd ?? null,
             split_from: row.splitFrom ?? null,
@@ -2439,7 +2540,7 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
         const chunkFilename = row.originalFilename || row.sourceFilename || row.chunkId;
         const blobKey = buildChunkBlobKey(targetJobId, chunkId, chunkFilename);
         chunksToInsert.push({
-          seq: chunksToInsert.length,
+          seq: row.chunkOrder,
           id: chunkId,
           source_doc_fingerprint: sourceDocumentKey,
           original_filename: chunkFilename,
@@ -2450,6 +2551,11 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
           split_from: row.splitFrom ?? null,
           fingerprint: importFingerprint,
           model_used: row.modelUsed || null,
+          media_type: 'application/pdf',
+          size_bytes: 0,
+          abstraction_status: 'completed',
+          error_type: null,
+          error_message: null,
         });
         abstractsToInsert.push({
           id: `abs_${randomUUID()}`,
@@ -2463,6 +2569,84 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
           attempt_count: row.attemptCount || 1,
         });
       }
+
+      // seq is the chunk's place in the source job, so pages read later still land in page order.
+      const readDocumentKeys = new Set(seenDocKeys);
+      const copyCarriedBlobs = canCopyCarriedUnreadObjects();
+      const existingCarriedFingerprints = copyCarriedBlobs && failedRows.length
+        ? new Set((await sql`
+            SELECT fingerprint FROM document_chunks
+            WHERE job_id = ${targetJobId}
+              AND fingerprint = ANY(${failedRows.map(row => `continuation:${sourceJobId}:${row.id}`)}::text[])
+          `).map(r => r.fingerprint))
+        : new Set();
+      for (const row of failedRows) {
+        const sourceDocumentKey = `continuation:${sourceJobId}:${row.document_id || row.id}`;
+        const chunkFingerprint = `continuation:${sourceJobId}:${row.id}`;
+        if (!seenDocKeys.has(sourceDocumentKey)) {
+          seenDocKeys.add(sourceDocumentKey);
+          docsToInsert.push({
+            id: `doc_${randomUUID()}`,
+            original_filename: row.source_filename,
+            media_type: row.media_type,
+            size_bytes: row.source_size_bytes ?? row.size_bytes ?? 0,
+            page_start: row.page_start ?? null,
+            page_end: row.page_end ?? null,
+            split_from: row.split_from ?? null,
+            fingerprint: sourceDocumentKey,
+            checksum_sha256: null,
+            upload_status: 'uploaded',
+          });
+        }
+        const chunkId = `chk_${randomUUID()}`;
+        const chunkFilename = row.original_filename || row.source_filename || row.id;
+        let blobKey = row.blob_key;
+        let blobUrl = row.blob_url || null;
+        let errorType = row.abstraction_error_type || 'unread_in_earlier_run';
+        let errorMessage = row.abstraction_error_message || 'This document was not read in the earlier run.';
+        if (copyCarriedBlobs && !existingCarriedFingerprints.has(chunkFingerprint)) {
+          const destKey = buildChunkBlobKey(targetJobId, chunkId, chunkFilename);
+          try {
+            const copied = await copyCarriedUnreadObject({
+              sourceKey: row.blob_key,
+              sourceUrl: row.blob_url,
+              destKey,
+              mediaType: row.media_type,
+            });
+            if (copied?.blobKey) {
+              blobKey = copied.blobKey;
+              blobUrl = copied.blobUrl || blobUrl;
+            }
+          } catch (err) {
+            // After any other storage error the chunk keeps pointing at the earlier job's file, which a retry can still read.
+            if (isOriginalFileExpiredError(err)) {
+              errorType = ORIGINAL_FILE_EXPIRED_TYPE;
+              errorMessage = ORIGINAL_FILE_EXPIRED_MESSAGE;
+            }
+          }
+        }
+        chunksToInsert.push({
+          seq: row.chunk_order,
+          id: chunkId,
+          source_doc_fingerprint: sourceDocumentKey,
+          original_filename: row.original_filename,
+          blob_key: blobKey,
+          blob_url: blobUrl,
+          page_start: row.page_start ?? null,
+          page_end: row.page_end ?? null,
+          split_from: row.split_from ?? null,
+          fingerprint: chunkFingerprint,
+          model_used: null,
+          media_type: row.media_type,
+          size_bytes: row.size_bytes ?? 0,
+          abstraction_status: 'failed',
+          error_type: errorType,
+          error_message: errorMessage,
+        });
+      }
+      const carriedDocumentIds = docsToInsert.filter(doc => !readDocumentKeys.has(doc.fingerprint)).map(doc => doc.id);
+      const carriedDocuments = carriedDocumentIds.length;
+      const unreadDocuments = new Set(failedRows.map(row => row.document_id || row.id)).size;
 
       const sourceDocumentKeys = [...seenDocKeys];
 
@@ -2520,11 +2704,13 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
           candidates AS (
             SELECT
               c.seq, c.id, rd.id AS document_id, c.original_filename, c.blob_key, c.blob_url,
-              c.page_start, c.page_end, c.split_from, c.fingerprint, c.model_used
+              c.page_start, c.page_end, c.split_from, c.fingerprint, c.model_used,
+              c.media_type, c.size_bytes, c.abstraction_status, c.error_type, c.error_message
             FROM jsonb_to_recordset(${JSON.stringify(chunksToInsert)}::jsonb) AS c(
               seq integer, id text, source_doc_fingerprint text, original_filename text,
               blob_key text, blob_url text, page_start integer, page_end integer,
-              split_from text, fingerprint text, model_used text
+              split_from text, fingerprint text, model_used text, media_type text, size_bytes integer,
+              abstraction_status text, error_type text, error_message text
             )
             JOIN resolved_docs rd ON rd.fingerprint = c.source_doc_fingerprint
             WHERE EXISTS (
@@ -2543,14 +2729,16 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
             id, job_id, document_id, chunk_order, original_filename, blob_key,
             blob_url, media_type, size_bytes, page_start, page_end, split_from,
             fingerprint, checksum_sha256, upload_status, abstraction_status,
-            abstraction_completed_at, model_used
+            abstraction_completed_at, model_used, abstraction_error_type, abstraction_error_message
           )
           SELECT
             cand.id, ${targetJobId}, cand.document_id,
-            (SELECT max_order FROM base_order) + (ROW_NUMBER() OVER (ORDER BY cand.seq))::integer,
-            cand.original_filename, cand.blob_key, cand.blob_url, 'application/pdf', 0,
+            (SELECT max_order FROM base_order) + (ROW_NUMBER() OVER (ORDER BY cand.seq, cand.page_start NULLS LAST, cand.fingerprint))::integer,
+            cand.original_filename, cand.blob_key, cand.blob_url, cand.media_type, cand.size_bytes,
             cand.page_start, cand.page_end, cand.split_from,
-            cand.fingerprint, NULL, 'uploaded', 'completed', now(), cand.model_used
+            cand.fingerprint, NULL, 'uploaded', cand.abstraction_status,
+            CASE WHEN cand.abstraction_status = 'completed' THEN now() END,
+            cand.model_used, cand.error_type, cand.error_message
           FROM candidates cand
           RETURNING id, document_id, chunk_order
         `,
@@ -2581,6 +2769,28 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
           SELECT COALESCE(MAX(chunk_order), -1)::integer AS max_order
           FROM document_chunks
           WHERE job_id = ${targetJobId}
+        `,
+        // The total is what was copied plus the documents being added. A page that does not say how many it adds
+        // left the unread ones out, so only those inserted by this import are added to its total.
+        q`
+          UPDATE analysis_jobs
+          SET total_documents = CASE
+                WHEN ${newDocuments}::integer IS NULL THEN total_documents + (
+                  SELECT COUNT(*)::integer FROM job_documents
+                  WHERE job_id = ${targetJobId} AND id = ANY(${carriedDocumentIds}::text[])
+                )
+                ELSE ${newDocuments}::integer + (
+                  SELECT COUNT(*)::integer FROM job_documents
+                  WHERE job_id = ${targetJobId} AND starts_with(COALESCE(fingerprint, ''), 'continuation:')
+                )
+              END,
+              updated_at = now()
+          WHERE id = ${targetJobId} AND status IN ('created', 'uploading')
+          RETURNING total_documents
+        `,
+        q`
+          SELECT id, fingerprint FROM job_documents
+          WHERE job_id = ${targetJobId} AND fingerprint = ANY(${sourceDocumentKeys}::text[])
         `,
       ];
 
@@ -2616,7 +2826,10 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
       if (imported > 0) {
         await refreshUploadCounts(targetJobId);
       }
-      return { imported, sourceJobId, targetJobId, nextChunkOrder };
+      const totalDocuments = results[6]?.[0]?.total_documents;
+      // Copied documents get new IDs. A page still holding their files needs them to match a later re-read.
+      const documentIds = Object.fromEntries((results[7] || []).map(row => [row.fingerprint.slice(`continuation:${sourceJobId}:`.length), row.id]));
+      return { imported, carriedDocuments, unreadDocuments, totalDocuments, sourceJobId, targetJobId, nextChunkOrder, documentIds };
     },
 
     async finalizeUploads(jobId) {

@@ -1,4 +1,4 @@
-export const CURRENT_SCHEMA_VERSION = 4;
+export const CURRENT_SCHEMA_VERSION = 5;
 
 export const SCHEMA_ADVISORY_LOCK_ID = 741852963;
 const SCHEMA_ALREADY_CURRENT_CODE = 'TA001';
@@ -57,6 +57,7 @@ function buildDdlQueries(q) {
       )
     `,
     q`ALTER TABLE analysis_jobs ADD COLUMN IF NOT EXISTS job_name text`,
+    q`ALTER TABLE analysis_jobs ADD COLUMN IF NOT EXISTS uploads_finalized_at timestamptz`,
     q`ALTER TABLE analysis_jobs ADD COLUMN IF NOT EXISTS total_chunks integer NOT NULL DEFAULT 0 CHECK (total_chunks >= 0)`,
     q`ALTER TABLE analysis_jobs ADD COLUMN IF NOT EXISTS completed_chunks integer NOT NULL DEFAULT 0 CHECK (completed_chunks >= 0)`,
     q`ALTER TABLE analysis_jobs ADD COLUMN IF NOT EXISTS failed_chunks integer NOT NULL DEFAULT 0 CHECK (failed_chunks >= 0)`,
@@ -333,6 +334,12 @@ function buildDdlQueries(q) {
     q`ALTER TABLE followup_messages ADD COLUMN IF NOT EXISTS retrieved_document_ids jsonb`,
     q`ALTER TABLE followup_messages ADD COLUMN IF NOT EXISTS truncation_warning text`,
     q`ALTER TABLE followup_messages ADD COLUMN IF NOT EXISTS created_at timestamptz NOT NULL DEFAULT now()`,
+    q`
+      UPDATE analysis_jobs j SET uploads_finalized_at = now()
+      WHERE uploads_finalized_at IS NULL AND status NOT IN ('created', 'uploading')
+        AND EXISTS (SELECT 1 FROM document_chunks c WHERE c.job_id = j.id)
+        AND NOT EXISTS (SELECT 1 FROM document_chunks c WHERE c.job_id = j.id AND c.upload_status <> 'uploaded')
+    `,
     q`CREATE INDEX IF NOT EXISTS idx_followup_messages_job ON followup_messages(job_id, created_at)`,
     createRateLimitsTable(q),
     q`
@@ -375,11 +382,13 @@ function buildDdlQueries(q) {
       BEGIN
         PERFORM id FROM analysis_jobs WHERE id = job_key AND status = expected_status FOR UPDATE;
         IF NOT FOUND THEN RETURN; END IF;
-        RETURN QUERY UPDATE analysis_jobs SET status = 'ready', current_phase = 'ready', updated_at = now()
+        RETURN QUERY UPDATE analysis_jobs SET status = 'ready', current_phase = 'ready',
+          uploads_finalized_at = now(), updated_at = now()
           WHERE id = job_key AND EXISTS (SELECT 1 FROM document_chunks WHERE job_id = job_key)
           AND NOT EXISTS (
             SELECT 1 FROM document_chunks WHERE job_id = job_key AND
             (upload_status <> 'uploaded' OR (split_parent_chunk_id IS NULL AND abstraction_status <> 'completed'
+              AND NOT (abstraction_status = 'failed' AND starts_with(COALESCE(fingerprint, ''), 'continuation:'))
               AND (COALESCE(blob_url, '') = '' OR NOT starts_with(blob_key, 'jobs/' || job_key || '/chunks/' || id || '/'))))
           ) RETURNING *;
       END $$

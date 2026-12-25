@@ -42,7 +42,7 @@ async function jobWithChunk({ jobStatus, chunkStatus = 'pending' }) {
   const doc = await store.createDocument(job.id, { originalFilename: 'deed.pdf', mediaType: 'application/pdf', sizeBytes: 10, uploadStatus: 'uploaded', fingerprint });
   const chunk = await store.createChunk(job.id, doc.id, { chunkOrder: 0, originalFilename: 'deed.pdf', mediaType: 'application/pdf', sizeBytes: 10, uploadStatus: 'uploaded', fingerprint });
   await pg.db.query('UPDATE document_chunks SET abstraction_status = $2 WHERE id = $1', [chunk.id, chunkStatus]);
-  await pg.db.query('UPDATE analysis_jobs SET status = $2 WHERE id = $1', [job.id, jobStatus]);
+  await pg.db.query('UPDATE analysis_jobs SET status = $2, uploads_finalized_at = now() WHERE id = $1', [job.id, jobStatus]);
   return { jobId: job.id, chunkId: chunk.id, documentId: doc.id };
 }
 
@@ -69,7 +69,7 @@ async function synthesizingJobWithAbstracts(count) {
     chunks.push({ jobId: job.id, chunkId: chunk.id, documentId: doc.id });
   }
   for (const chunk of chunks) await saveServerAbstract(chunk);
-  await pg.db.query("UPDATE analysis_jobs SET status = 'synthesizing' WHERE id = $1", [job.id]);
+  await pg.db.query("UPDATE analysis_jobs SET status = 'synthesizing', uploads_finalized_at = now() WHERE id = $1", [job.id]);
   return job.id;
 }
 
@@ -110,8 +110,9 @@ test('C1: synthesis on a complete job is refused before planning, so the saved o
 });
 
 test('C2: a complete job with leftover pending chunks is not listed, claimed, retried or reverted', async () => {
-  const ids = await jobWithChunk({ jobStatus: 'ready', chunkStatus: 'pending' });
+  const ids = await jobWithChunk({ jobStatus: 'ready', chunkStatus: 'completed' });
   await store.saveJobResult(ids.jobId, { status: 'complete', finalTitleOpinion: 'Browser opinion' });
+  await pg.db.query("UPDATE document_chunks SET abstraction_status = 'pending' WHERE id = $1", [ids.chunkId]);
 
   assert.equal((await store.listRunnableAbstractionJobIds(100)).includes(ids.jobId), false);
   assert.equal(await store.claimChunkForAbstraction(ids.jobId, ids.chunkId, { workerId: 'wkr_late', leaseMs: 60_000, maxAttempts: 5 }), null);
@@ -122,10 +123,10 @@ test('C2: a complete job with leftover pending chunks is not listed, claimed, re
 });
 
 test('C2: an abstract that lands after the job completed does not delete the opinion', async () => {
-  const ids = await jobWithChunk({ jobStatus: 'abstracting', chunkStatus: 'processing' });
-  await pg.db.query("UPDATE document_chunks SET abstraction_worker_id = 'wkr_slow' WHERE id = $1", [ids.chunkId]);
-  await pg.db.query("UPDATE analysis_jobs SET status = 'synthesizing' WHERE id = $1", [ids.jobId]);
+  const ids = await jobWithChunk({ jobStatus: 'abstracting', chunkStatus: 'completed' });
+  await pg.db.query("UPDATE analysis_jobs SET status = 'synthesizing', uploads_finalized_at = now() WHERE id = $1", [ids.jobId]);
   await store.saveJobResult(ids.jobId, { status: 'complete', finalTitleOpinion: 'Browser opinion' });
+  await pg.db.query("UPDATE document_chunks SET abstraction_status = 'processing', abstraction_worker_id = 'wkr_slow' WHERE id = $1", [ids.chunkId]);
 
   const saved = await store.saveDocumentAbstract({
     jobId: ids.jobId, documentId: ids.documentId, chunkId: ids.chunkId,
@@ -779,7 +780,7 @@ test('losing both the complete preview and the result write does not repeat a pa
 
 test('M10: follow-ups asked about an earlier opinion are not fed into the prompt for a rebuilt one', async () => {
   const job = await store.createJob({ subjectTract: 'Section 12', contextNotes: '', totalDocuments: 1 });
-  await pg.db.query("UPDATE analysis_jobs SET status = 'synthesizing' WHERE id = $1", [job.id]);
+  await pg.db.query("UPDATE analysis_jobs SET status = 'synthesizing', uploads_finalized_at = now() WHERE id = $1", [job.id]);
   const old = await store.appendFollowupMessage(job.id, { question: 'QUESTION ABOUT OPINION V1', answer: 'answer v1' });
   await pg.db.query("UPDATE followup_messages SET created_at = now() - interval '1 hour' WHERE id = $1", [old.id]);
   await store.saveJobResult(job.id, { status: 'complete', finalTitleOpinion: OPINION });
