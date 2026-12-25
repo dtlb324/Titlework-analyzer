@@ -2178,12 +2178,12 @@ test('the home page shows the warnings of the opinion on screen', async () => {
 
 for (const chunkSize of [10, 1]) {
   test(`a partly read document is not called missing from a server opinion (segments of ${chunkSize})`, async () => {
-    const { id } = await seedJob([goodDocs(1)[0], { name: 'long.pdf', chunks: [{ text: 'DOC TYPE: Deed\nGRANTOR: B' }, { fail: true }, { fail: true }] }, failing('gone.pdf')]);
+    const { id } = await seedJob([goodDocs(1)[0], { name: 'long.pdf', chunks: [{ text: 'DOC TYPE: Deed\nGRANTOR: B' }, { fail: true }, { fail: true }] }, { name: 'gone.pdf', chunks: [{ fail: true }, { fail: true }] }]);
     await processSynthesisJob(id, { store, config: { chunkSize, maxAttempts: 1, concurrency: 1 },
       modelClient: async request => reply(request.system === PARTIAL_SYNTHESIS_PROMPT ? SEGMENT : opinionCiting(1, 2)) });
     const result = await store.getJobResult(id);
     assert.equal(result.status, 'partial_failed');
-    assert.deepEqual(result.failedDocuments.map(d => [d.filename, d.partlyRead === true]), [['long.pdf', true], ['long.pdf', true], ['gone.pdf', false]]);
+    assert.deepEqual(result.failedDocuments.map(d => [d.filename, d.partlyRead === true]), [['long.pdf', true], ['long.pdf', true], ['gone.pdf', false], ['gone.pdf', false]]);
     const app = loadIndex({ fetchImpl: offline });
     app.ctx.RESULT = result;
     const texts = JSON.parse(app.run('JSON.stringify(rdCompletenessNotices({}, RESULT).map(n => n.text))'));
