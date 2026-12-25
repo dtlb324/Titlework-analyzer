@@ -562,7 +562,10 @@ function fractionMatchesDocumentText(fraction, rawDocumentText) {
   const numericPattern = new RegExp(`(?<!\\d\\s*\\/\\s*)(?<!\\d)${num}\\s*\\/\\s*${den}(?!\\s*\\/\\s*\\d)(?!\\d)`);
   if (numericPattern.test(rawDocumentText)) return true;
   const wordPattern = FRACTION_WORD_PATTERNS.get(fraction);
-  return Boolean(wordPattern && wordPattern.test(rawDocumentText));
+  if (wordPattern && wordPattern.test(rawDocumentText)) return true;
+  // "1/2 of 1/8" states 1/16.
+  return [...String(rawDocumentText).matchAll(/(?<!\d)(\d{1,4})\s?\/\s?(\d{1,4})\)?\s{1,3}of\s{1,3}(?:an?\s|the\s)?(?:undivided\s|usual\s)?\(?(\d{1,4})\s?\/\s?(\d{1,4})(?!\d)/gi)]
+    .some(m => Number(m[1]) * Number(m[3]) * Number(den) === Number(m[2]) * Number(m[4]) * Number(num));
 }
 
 const BLOCK_ID_STOPWORDS = new Set([

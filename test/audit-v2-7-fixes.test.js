@@ -25,7 +25,7 @@ function test(name, fn) {
 const OPINION = [
   '# Title Opinion',
   '## Chain of Title',
-  'Grantor A conveyed to Grantee B.',
+  'Grantor A conveyed to Grantee B (Docs 1, 2).',
   '## Final Ownership',
   'B owns 100% of the minerals.',
   '## Opinion Qualifications',
@@ -804,7 +804,7 @@ test('L4: integer fields reject booleans, arrays and blanks; result arrays are c
   const browser = validateSaveJobResultInput({ finalTitleOpinion: 'Opinion', synthesisDriver: 'browser', warnings: ['synthesis_driver:server', 'note'] });
   assert.equal(JSON.stringify(browser.payload.warnings), '["synthesis_driver:browser","note"]');
   const huge = validateSaveJobResultInput({ finalTitleOpinion: 'Opinion', warnings: new Array(1_000_000).fill('w') });
-  assert.equal(huge.payload.warnings.length, 100);
+  assert.equal(huge.payload.warnings.length, 500);
 });
 
 test('L5: a zero concurrency still runs every item, and rollups, cancel, preview clears and lease reads agree with the SQL', async () => {

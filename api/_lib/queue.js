@@ -143,6 +143,7 @@ async function getAbstractionSnapshot(store, jobId) {
     failed: status.failed ?? 0,
     retry_wait: status.retry_wait ?? 0,
     failedChunks: status.failedChunks || [],
+    unreadDocuments: status.unreadDocuments || [],
     job: status.job || (await store.getJob(jobId)),
   };
 }
@@ -441,10 +442,10 @@ export async function enqueueSynthesisJob(jobId, options = {}) {
   const atomicRestart = restarting && store.restartSynthesis;
   if (atomicRestart) {
     const phase = job.status === 'failed' ? 'Resuming synthesis after failure' : 'Rebuilding opinion without failed documents';
-    await store.restartSynthesis(jobId, planId, job.status, phase);
+    await store.restartSynthesis(jobId, planId, job.status, phase, { rebuild });
   } else if (restarting) {
     if (planId && store.resetFailedSynthesisSegments) {
-      await store.resetFailedSynthesisSegments(jobId, planId);
+      await store.resetFailedSynthesisSegments(jobId, planId, { rebuild });
     }
     if (store.clearJobResult) {
       await store.clearJobResult(jobId);

@@ -294,6 +294,9 @@ function rowToFollowupMessage(row) {
   };
 }
 
+// What String.trim() removes, so SQL and synthesis agree on which readings are empty.
+const BLANK_CHARACTERS = '\t\n\v\f\r \u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff';
+
 export function getDatabaseUrl(env = process.env) {
   return env.DATABASE_URL || env.POSTGRES_URL || env.POSTGRES_PRISMA_URL || '';
 }
@@ -1568,13 +1571,15 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
     async findReusableAbstractForChunk(jobId, chunk) {
       await ensureSchema();
       if (!chunk) return null;
-      if (!chunk.fingerprint) return null;
+      // The fingerprint samples only part of a file, so the full checksum has to match too.
+      if (!chunk.fingerprint || !chunk.checksumSha256) return null;
       const byFingerprint = await sql`
         SELECT da.*, dc.id AS chunk_id_ref
         FROM document_abstracts da
         INNER JOIN document_chunks dc ON dc.id = da.chunk_id
         WHERE da.job_id = ${jobId}
           AND dc.fingerprint = ${chunk.fingerprint}
+          AND dc.checksum_sha256 = ${chunk.checksumSha256}
           AND dc.id <> ${chunk.id}
           AND dc.abstraction_status = 'completed'
           AND COALESCE(length(da.abstract_text), 0) > 0
@@ -1633,8 +1638,14 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
         return acc;
       }, {});
       const total = Object.values(counts).reduce((sum, n) => sum + n, 0);
+      // While work is pending, a document without a reading is not unread yet.
+      const settled = !(counts.pending || counts.processing || counts.retry_wait);
+      const unreadDocuments = settled
+        ? (await this.listUnreadDocuments(jobId)).map(row => ({ documentId: row.id, originalFilename: row.filename, sourceDocumentKey: row.fingerprint }))
+        : [];
       return {
         total,
+        unreadDocuments,
         pending: counts.pending || 0,
         processing: counts.processing || 0,
         completed: counts.completed || 0,
@@ -1741,6 +1752,36 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
         failed: counts.failed || 0,
         retry_wait: counts.retry_wait || 0,
       };
+    },
+
+    // Registered documents that nothing was read from and no failed chunk accounts for.
+    async listUnreadDocuments(jobId) {
+      await ensureSchema();
+      return sql`
+        SELECT d.id, d.original_filename AS filename, d.media_type, d.size_bytes, d.page_start, d.page_end, d.split_from, d.checksum_sha256, d.fingerprint
+        FROM job_documents d
+        WHERE d.job_id = ${jobId}
+          AND NOT EXISTS (
+            SELECT 1 FROM document_abstracts a
+            JOIN document_chunks c ON c.id = a.chunk_id
+            WHERE c.document_id = d.id AND btrim(a.abstract_text, ${BLANK_CHARACTERS}) <> ''
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM document_chunks c WHERE c.document_id = d.id AND c.abstraction_status = 'failed'
+          )
+          -- The same bytes were uploaded as another document, whose own pages show whether they were read.
+          -- A name and size are not enough, because two different deeds can share both.
+          AND NOT (
+            length(COALESCE(d.checksum_sha256, '')) = 64
+            AND NOT EXISTS (SELECT 1 FROM document_chunks c WHERE c.document_id = d.id)
+            AND EXISTS (
+              SELECT 1 FROM job_documents o
+              JOIN document_chunks c ON c.document_id = o.id
+              WHERE o.job_id = d.job_id AND o.checksum_sha256 = d.checksum_sha256
+            )
+          )
+        ORDER BY d.created_at, d.id
+      `;
     },
 
     async listFailedChunks(jobId) {
@@ -1992,13 +2033,15 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
       return rows.map(rowToSynthesisSegment);
     },
 
-    async resetFailedSynthesisSegments(jobId, planId) {
+    async resetFailedSynthesisSegments(jobId, planId, { rebuild = false } = {}) {
       await ensureSchema();
       const rows = await sql`
         UPDATE synthesis_segments
         SET
           status = 'pending',
           attempt_count = 0,
+          summary_text = NULL,
+          warnings = NULL,
           error_type = NULL,
           error_message = NULL,
           retry_at = NULL,
@@ -2008,7 +2051,14 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
           updated_at = now()
         WHERE job_id = ${jobId}
           AND plan_id = ${planId}
-          AND status IN ('failed', 'retry_wait')
+          AND (
+            status IN ('failed', 'retry_wait')
+            OR (
+              ${Boolean(rebuild)}::boolean
+              AND status = 'complete'
+              AND (SELECT COUNT(*) FROM synthesis_segments WHERE job_id = ${jobId} AND plan_id = ${planId}) = 1
+            )
+          )
         RETURNING *
       `;
       return rows.map(rowToSynthesisSegment);
@@ -2191,12 +2241,37 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
               AND COALESCE(abstraction_status, 'pending') NOT IN ('completed', 'split_superseded')
               AND (document_id = ANY(${readDocumentIds}::text[])) IS NOT TRUE
             UNION ALL
-            SELECT id, NULL, original_filename, NULL
-            FROM job_documents
-            WHERE job_id = ${jobId}::text
+            SELECT d.id, NULL, d.original_filename, NULL
+            FROM job_documents d
+            WHERE d.job_id = ${jobId}::text
               AND ${checkUnread}::boolean
-              AND COALESCE(upload_status, '') NOT IN ('uploaded', 'skipped')
-              AND NOT (id = ANY(${readDocumentIds}::text[]))
+              AND NOT (d.id = ANY(${readDocumentIds}::text[]))
+              AND (
+                COALESCE(d.upload_status, '') NOT IN ('uploaded', 'skipped')
+                OR (
+                  NOT EXISTS (SELECT 1 FROM document_chunks c WHERE c.document_id = d.id)
+                  AND NOT (
+                    length(COALESCE(d.checksum_sha256, '')) = 64
+                    AND EXISTS (
+                      SELECT 1 FROM job_documents o
+                      JOIN document_chunks c ON c.document_id = o.id
+                      WHERE o.job_id = d.job_id AND o.checksum_sha256 = d.checksum_sha256
+                    )
+                  )
+                )
+                OR (
+                  EXISTS (
+                    SELECT 1 FROM document_abstracts a
+                    JOIN document_chunks c ON c.id = a.chunk_id
+                    WHERE c.document_id = d.id
+                  )
+                  AND NOT EXISTS (
+                    SELECT 1 FROM document_abstracts a
+                    JOIN document_chunks c ON c.id = a.chunk_id
+                    WHERE c.document_id = d.id AND btrim(a.abstract_text, ${BLANK_CHARACTERS}) <> ''
+                  )
+                )
+              )
           ), unread_documents AS (
             SELECT DISTINCT ON (COALESCE(u.document_id, u.part_id))
               u.position,
@@ -2301,7 +2376,7 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
       }
     },
 
-    async restartSynthesis(jobId, planId, expectedStatus, phase) {
+    async restartSynthesis(jobId, planId, expectedStatus, phase, { rebuild = false } = {}) {
       await ensureSchema();
       const rows = await sql`
         WITH restarted AS (
@@ -2317,9 +2392,18 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
           DELETE FROM job_results WHERE job_id IN (SELECT id FROM restarted)
         ), reset AS (
           UPDATE synthesis_segments SET status = 'pending', attempt_count = 0,
+            summary_text = NULL, warnings = NULL,
             error_type = NULL, error_message = NULL, retry_at = NULL, claimed_at = NULL,
             lease_expires_at = NULL, worker_id = NULL, updated_at = now()
-          WHERE job_id IN (SELECT id FROM restarted) AND plan_id = ${planId} AND status IN ('failed', 'retry_wait')
+          WHERE job_id IN (SELECT id FROM restarted) AND plan_id = ${planId}
+            AND (
+              status IN ('failed', 'retry_wait')
+              OR (
+                ${Boolean(rebuild)}::boolean
+                AND status = 'complete'
+                AND (SELECT COUNT(*) FROM synthesis_segments WHERE job_id = ${jobId} AND plan_id = ${planId}) = 1
+              )
+            )
         )
         SELECT id FROM restarted
       `;
@@ -2505,7 +2589,8 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
         ORDER BY dc.chunk_order ASC
       `;
       const completed = sourceRows.filter(row => String(row.abstractText || '').trim().length > 0);
-      if (!completed.length && !failedRows.length) {
+      const unreadRows = await this.listUnreadDocuments(sourceJobId);
+      if (!completed.length && !failedRows.length && !unreadRows.length) {
         return { imported: 0, carriedDocuments: 0, unreadDocuments: 0, sourceJobId, targetJobId };
       }
       const seenDocKeys = new Set();
@@ -2644,9 +2729,27 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
           error_message: errorMessage,
         });
       }
+      // Nothing was read from these and no part of them failed, so the document alone is carried and stays listed as unread.
+      for (const row of unreadRows) {
+        const fingerprint = `continuation:${sourceJobId}:${row.id}`;
+        if (seenDocKeys.has(fingerprint)) continue;
+        seenDocKeys.add(fingerprint);
+        docsToInsert.push({
+          id: `doc_${randomUUID()}`,
+          original_filename: row.filename,
+          media_type: row.media_type,
+          size_bytes: row.size_bytes ?? 0,
+          page_start: row.page_start ?? null,
+          page_end: row.page_end ?? null,
+          split_from: row.split_from ?? null,
+          fingerprint,
+          checksum_sha256: row.checksum_sha256 ?? null,
+          upload_status: 'uploaded',
+        });
+      }
       const carriedDocumentIds = docsToInsert.filter(doc => !readDocumentKeys.has(doc.fingerprint)).map(doc => doc.id);
       const carriedDocuments = carriedDocumentIds.length;
-      const unreadDocuments = new Set(failedRows.map(row => row.document_id || row.id)).size;
+      const unreadDocuments = new Set([...failedRows.map(row => row.document_id || row.id), ...unreadRows.map(row => row.id)]).size;
 
       const sourceDocumentKeys = [...seenDocKeys];
 
@@ -2848,7 +2951,39 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
       if (existing.status !== 'ready') {
         assertValidStatusTransition(existing.status, 'ready');
       }
-      const rows = await sql`SELECT * FROM finalize_analysis_uploads(${jobId}, ${existing.status})`;
+      // Closing uploads locks the job, so no import or new file can race the second step, and both happen or neither does.
+      // The deleted rows hold no pages, and listUnreadDocuments already ignores them.
+      const buildCloseQueries = q => [
+        q`SELECT * FROM finalize_analysis_uploads(${jobId}, ${existing.status})`,
+        q`
+          WITH replaced AS (
+            DELETE FROM job_documents d
+            WHERE d.job_id = ${jobId}
+              AND EXISTS (SELECT 1 FROM analysis_jobs j WHERE j.id = d.job_id AND j.status = 'ready')
+              AND starts_with(COALESCE(d.fingerprint, ''), 'continuation:')
+              AND length(d.checksum_sha256) = 64
+              AND NOT EXISTS (SELECT 1 FROM document_chunks c WHERE c.document_id = d.id)
+              AND EXISTS (
+                SELECT 1 FROM job_documents o
+                JOIN document_chunks c ON c.document_id = o.id
+                WHERE o.job_id = d.job_id AND o.checksum_sha256 = d.checksum_sha256
+              )
+            RETURNING d.id
+          )
+          UPDATE analysis_jobs
+          SET total_documents = GREATEST(total_documents - (SELECT COUNT(*)::integer FROM replaced), completed_documents + failed_documents)
+          WHERE id = ${jobId} AND EXISTS (SELECT 1 FROM replaced)
+          RETURNING *
+        `,
+      ];
+      let results;
+      if (typeof sql.transaction === 'function') {
+        results = await sql.transaction(buildCloseQueries);
+      } else {
+        results = [];
+        for (const stmt of buildCloseQueries(sql)) results.push(await stmt);
+      }
+      const [rows, counted] = results;
       if (!rows[0]) {
         const latest = await this.getJob(jobId);
         if (!latest) return null;
@@ -2857,7 +2992,7 @@ export function createPostgresJobStore({ sql: sqlClient } = {}) {
         assertValidStatusTransition(latest.status, 'ready');
         throw new JobApiError(`Job status changed concurrently from ${existing.status} to ${latest.status}.`, 409);
       }
-      return { ready: true, job: rowToJob(rows[0]), pendingChunks: 0 };
+      return { ready: true, job: rowToJob(counted[0] || rows[0]), pendingChunks: 0 };
     },
   };
 }

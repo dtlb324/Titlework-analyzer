@@ -6,6 +6,9 @@ import { clampInt, createTimeoutSignal } from './config-utils.js';
 import { invokeModel, isAnthropicModel, isGeminiModel, geminiApiKeyError, modelApiKeyError, shouldUseOpenRouter, sanitizeModelClientError } from './model-client.js';
 import { buildMergeUserMessageContent } from './anthropic-request.js';
 import { runWithConcurrency } from './concurrency.js';
+import '../../public/opinion-checks.js';
+
+const { documentCoverageWarnings, abstractReviewWarnings, opinionConflictWarnings } = globalThis.TitleOpinionChecks;
 
 const DEFAULT_FINAL_SYNTHESIS_MODEL = 'claude-sonnet-5-6';
 
@@ -226,6 +229,7 @@ READABILITY RULES (non-negotiable — the reader scans, doesn't read):
 - Flags column = short uppercase code(s) only, comma-separated: GAP, OVERGRANT, AMBIG, ILLEGIBLE, CURATIVE-NEEDED, PARTIAL, UNRELEASED, or NONE. No prose.
 - Running Balance cell = math result only (e.g. "Owner X: 1/8; Owner Y: 1/16"). No reasoning prose.
 - Each defect's description ≤ 1 sentence. The reasoning belongs in the abstract — link by Source Doc.
+- Cite source documents by the number in their heading, written "Doc 12". Put it at the end of the Recording Ref cell, e.g. "Vol 12, Pg 34 (Doc 12)", and in every Source Doc cell. Write "Doc" before every number, e.g. "Doc 3, Doc 4"; never use a range.
 - Do NOT repeat the same finding across multiple sections. Each finding has ONE authoritative location (Defects table); other sections reference it by defect number.
 
 OUTPUT FORMAT (strict — tables where indicated, no narrative between sections):
@@ -250,6 +254,7 @@ ENUMERATION RULE: one row per named party in the chain. Do NOT use catch-all row
 ## OPINION QUALIFICATIONS
 - Assumptions: list every assumption that affected your reasoning, one bullet per assumption.
 - Illegible/unclear documents: list every illegible or unclear document individually, one bullet each, with Source Doc reference.
+- Documents not in the chain: one bullet for every document that has no CHAIN OF TITLE row, e.g. "Doc 12: surface plat, no effect on minerals."
 - Include verbatim: "This is an AI-assisted analytical aid. It is not a formal title opinion and should not be relied upon for drilling, leasing, division order, or any other action without verification by a licensed attorney in the state where the land lies."`;
 
 export const PARTIAL_SYNTHESIS_PROMPT = `You are a Texas-licensed oil and gas title attorney synthesizing one segment of a larger chain of title.
@@ -275,6 +280,8 @@ Rules:
 - Only use facts from the abstracts provided.
 - Liens, mortgages, leases, and other encumbrances remain UNRELEASED until the release/satisfaction/assignment is cited from the abstracts. No exceptions.
 - Do NOT produce a final ownership determination table — a later pass merges all segments.
+- Cite source documents by the number in their heading, written "Doc 12". Put it at the end of the Recording Ref cell, e.g. "Vol 12, Pg 34 (Doc 12)", and in every Source Doc cell. Write "Doc" before every number, e.g. "Doc 3, Doc 4"; never use a range.
+- Give every document in this batch a CHAIN ROWS row, even when it has no effect on title.
 - Do NOT add narrative paragraphs between table rows.
 - Flag gaps explicitly instead of inventing links.`;
 
@@ -294,7 +301,7 @@ OUTPUT FORMAT (strict — tables only, no preamble prose):
 | Owner/Interest | Mineral Balance | Notes |
 
 Rules:
-- Preserve all material facts from every segment.
+- Preserve all material facts from every segment, including every "Doc N" citation.
 - Do NOT produce final ownership determination prose — Sonnet expands this scaffold later.
 - Do NOT add narrative between rows.
 - Flag unresolved gaps explicitly.`;
@@ -367,13 +374,20 @@ export function estimateRequestBytes(model, maxTokens, system, messages) {
   return utf8ByteLength(JSON.stringify({ model, max_tokens: maxTokens, system, messages }));
 }
 
+const SEGMENT_HEADING = /^(?:Segment \d+|Merged) \(Documents /;
+
+function documentHeading(item, index) {
+  if (!item.docNumber && SEGMENT_HEADING.test(item.filename)) return `### ${item.filename}`;
+  return `### Document ${item.docNumber || index + 1}: ${item.filename}`;
+}
+
 export function buildAbstractInput(abstracts, tract, ctx, preamble) {
   let input = `${preamble}\n\n`;
   if (tract) input += `**Subject Tract:** ${tract}\n\n`;
   if (ctx) input += `**Additional Context:** ${ctx}\n\n`;
   input += '---\n\n';
   abstracts.forEach((d, i) => {
-    input += `### Document ${i + 1}: ${d.filename}\n\n${d.abstract}\n\n---\n\n`;
+    input += `${documentHeading(d, i)}\n\n${d.abstract}\n\n---\n\n`;
   });
   return input;
 }
@@ -470,14 +484,13 @@ export function buildSynthesisChunks(abstracts, tract, ctx, preamble, systemProm
   let current = [];
   let currentBytes = baseRequestBytes;
   for (const abstract of abstracts) {
-    const nextPos = current.length + 1;
-    const entryText = `### Document ${nextPos}: ${abstract.filename}\n\n${abstract.abstract}\n\n---\n\n`;
+    const entryText = `${documentHeading(abstract, current.length)}\n\n${abstract.abstract}\n\n---\n\n`;
     const entryBytes = utf8ByteLength(JSON.stringify(entryText)) - 2;
     const candidateBytes = currentBytes + entryBytes;
     if (current.length && (current.length >= config.chunkSize || candidateBytes > config.requestEnvelopeSafeBytes)) {
       chunks.push(current);
       current = [abstract];
-      const firstEntry = `### Document 1: ${abstract.filename}\n\n${abstract.abstract}\n\n---\n\n`;
+      const firstEntry = `${documentHeading(abstract, 0)}\n\n${abstract.abstract}\n\n---\n\n`;
       currentBytes = baseRequestBytes + utf8ByteLength(JSON.stringify(firstEntry)) - 2;
     } else {
       current.push(abstract);
@@ -488,8 +501,12 @@ export function buildSynthesisChunks(abstracts, tract, ctx, preamble, systemProm
   return chunks;
 }
 
-export function computePlanId({ jobId, tract, contextNotes, documentIds, abstractDigests }) {
+// Bump when a finished segment can no longer be reused, such as when document numbering changes.
+const SEGMENT_FORMAT = 'job-wide-document-numbers';
+
+export function computePlanId({ jobId, tract, contextNotes, documentIds, abstractDigests, segmentFormat = SEGMENT_FORMAT }) {
   const hash = createHash('sha256');
+  if (segmentFormat) hash.update(`${segmentFormat}|`);
   hash.update(String(jobId || ''));
   hash.update('|');
   hash.update(String(tract || ''));
@@ -632,7 +649,7 @@ function validateSegmentSummary(text) {
 function buildSegmentSummaryBlock(abstracts) {
   let block = '';
   abstracts.forEach((d, i) => {
-    block += `### Document ${i + 1}: ${d.filename}\n\n${d.abstract}\n\n---\n\n`;
+    block += `${documentHeading(d, i)}\n\n${d.abstract}\n\n---\n\n`;
   });
   return block;
 }
@@ -793,9 +810,16 @@ async function synthesizeWithBinarySplit({
   } catch (err) {
     throw closeIfPaid(err);
   }
+  const splitLabel = (docs, offset) => {
+    const range = item => (item.docNumber ? [item.docNumber, item.docNumber] : item.filename.match(/\(Documents (\d+)-(\d+)\)$/)?.slice(1));
+    const [first, last] = [range(docs[0]), range(docs[docs.length - 1])];
+    return first && last
+      ? `Merged (Documents ${first[0]}-${last[1]})`
+      : `Documents ${offset + 1}-${offset + docs.length} partial synthesis`;
+  };
   const mergeAbstracts = [
-    { filename: `Documents 1-${left.length} partial synthesis`, abstract: leftResult.text },
-    { filename: `Documents ${left.length + 1}-${abstracts.length} partial synthesis`, abstract: rightResult.text },
+    { filename: splitLabel(left, 0), abstract: leftResult.text },
+    { filename: splitLabel(right, left.length), abstract: rightResult.text },
   ];
   const recombineGoal = systemPrompt === SYNTHESIS_PROMPT
     ? 'one complete title opinion'
@@ -994,6 +1018,7 @@ export async function processSynthesisSegment(jobId, segment, abstracts, options
     const item = {
       filename: record.filename || record.originalFilename || record.documentId || record.chunkId,
       abstract: record.abstract || record.abstractText || '',
+      docNumber: record.docNumber,
       documentId: record.documentId,
       chunkId: record.chunkId,
       chunkIds: record.chunkIds || (record.chunkId ? [record.chunkId] : []),
@@ -1436,21 +1461,30 @@ export async function planJobSynthesis(jobId, options = {}) {
       sourceFilename: item.sourceFilename,
       abstract: item.abstractText || item.abstract || '',
     }));
-  const orderedAbstracts = groupAbstractsByDocument(normalizedAbstracts);
+  const orderedAbstracts = groupAbstractsByDocument(normalizedAbstracts)
+    .map((item, index) => ({ ...item, docNumber: index + 1 }));
   if (!orderedAbstracts.length) {
     const err = new Error('No abstracts available for synthesis.');
     err.statusCode = 409;
     throw err;
   }
-  const planId = computePlanId({
+  const planInput = {
     jobId,
     tract: job.subjectTract || options.tract || '',
     contextNotes: job.contextNotes || options.contextNotes || '',
     documentIds: orderedAbstracts.map(item => item.documentId || item.id),
     abstractDigests: orderedAbstracts.map(computeAbstractDigest),
-  });
-
+  };
+  let planId = computePlanId(planInput);
   const existingPlanId = await store.getCurrentSynthesisPlanId(jobId);
+  if (existingPlanId && existingPlanId !== planId && !options.rebuild && !options.force
+    && existingPlanId === computePlanId({ ...planInput, segmentFormat: '' })) {
+    // Saving a new plan deletes the saved opinion and the finished preview. Keep the older plan while there is a saved
+    // opinion, or a preview that already cites every document.
+    const saved = job.status === 'partial_failed' && await store.getJobResult?.(jobId);
+    const preview = saved ? null : await tryRecoverMergePreview(store, jobId, {});
+    if (saved || (preview && !documentCoverageWarnings(orderedAbstracts, preview.text).length)) planId = existingPlanId;
+  }
   let plan = null;
   if (existingPlanId === planId) {
     const existingSegments = await store.listSynthesisSegments(jobId, planId);
@@ -1587,6 +1621,7 @@ export async function processSynthesisJob(jobId, options = {}) {
   const contextNotes = job.contextNotes || options.contextNotes || '';
 
   let result = existingResult || null;
+  const reviewWarnings = abstractReviewWarnings(abstracts);
   let failedDocumentRefs = null;
   async function failedDocumentsForMerge() {
     if (!failedDocumentRefs) failedDocumentRefs = await collectFailedDocuments(store, jobId);
@@ -1599,7 +1634,7 @@ export async function processSynthesisJob(jobId, options = {}) {
   }
   async function appendResultWarnings(warnings) {
     const splitWarnings = await splitDegradationWarningsForMerge();
-    for (const warning of splitWarnings) {
+    for (const warning of [...reviewWarnings, ...splitWarnings]) {
       if (!warnings.includes(warning)) warnings.push(warning);
     }
     return warnings;
@@ -1654,8 +1689,11 @@ export async function processSynthesisJob(jobId, options = {}) {
       if (!validation.ok) opinionWarnings.push(`final_validation_failed: ${validation.reason}`);
       const failedDocs = await failedDocumentsForMerge();
       if (failedDocs.length) opinionWarnings.push(`${failedDocs.length} document abstract(s) excluded due to abstraction failure.`);
+      const uncited = validation.ok ? documentCoverageWarnings(abstracts, onlySummary.summaryText) : [];
+      opinionWarnings.push(...uncited);
+      if (validation.ok) opinionWarnings.push(...opinionConflictWarnings(abstracts, onlySummary.summaryText));
       await appendResultWarnings(opinionWarnings);
-      const status = !validation.ok ? 'failed' : failedDocs.length ? 'partial_failed' : 'complete';
+      const status = !validation.ok ? 'failed' : failedDocs.length || uncited.length ? 'partial_failed' : 'complete';
       const resultPayload = {
         planId,
         status,
@@ -1709,8 +1747,11 @@ export async function processSynthesisJob(jobId, options = {}) {
         lastMergeStreamMeta = { streamed: merged.streamed, timeToFirstDeltaMs: merged.timeToFirstDeltaMs };
         const failedDocs = await failedDocumentsForMerge();
         if (failedDocs.length) warningsAccum.push(`${failedDocs.length} document abstract(s) excluded due to abstraction failure.`);
+        const uncited = validation.ok ? documentCoverageWarnings(abstracts, merged.text) : [];
+        warningsAccum.push(...uncited);
+        if (validation.ok) warningsAccum.push(...opinionConflictWarnings(abstracts, merged.text));
         await appendResultWarnings(warningsAccum);
-        const status = !validation.ok ? 'failed' : failedDocs.length ? 'partial_failed' : 'complete';
+        const status = !validation.ok ? 'failed' : failedDocs.length || uncited.length ? 'partial_failed' : 'complete';
         const resultPayload = {
           planId,
           status,
@@ -1794,6 +1835,9 @@ export async function processSynthesisJob(jobId, options = {}) {
           lastMergeStreamMeta = { streamed: merged.streamed, timeToFirstDeltaMs: merged.timeToFirstDeltaMs };
           const failedDocs = await failedDocumentsForMerge();
           if (failedDocs.length) warningsAccum.push(`${failedDocs.length} document abstract(s) excluded due to abstraction failure.`);
+          const lostIds = new Set(failedSegments.flatMap(segment => segment.documentIds || []));
+          const mergedDocs = abstracts.filter(item => !lostIds.has(item.documentId || item.id));
+          if (validation.ok) warningsAccum.push(...documentCoverageWarnings(mergedDocs, merged.text), ...opinionConflictWarnings(abstracts, merged.text));
           await appendResultWarnings(warningsAccum);
           const resultStatus = validation.ok ? 'partial_failed' : 'failed';
           const resultPayload = {
@@ -1915,7 +1959,13 @@ async function collectFailedDocuments(store, jobId) {
   const chunks = store.listFailedChunks
     ? await store.listFailedChunks(jobId)
     : (store.listChunks ? (await store.listChunks(jobId)).filter(chunk => chunk.abstractionStatus === 'failed') : []);
-  return chunks.map(chunk => ({
+  const unread = store.listUnreadDocuments ? await store.listUnreadDocuments(jobId) : [];
+  return [...unread.map(doc => ({
+    documentId: doc.id,
+    filename: doc.filename,
+    errorType: 'document_not_read',
+    errorMessage: 'No page of this document was read.',
+  })), ...chunks.map(chunk => ({
     chunkId: chunk.id,
     documentId: chunk.documentId,
     chunkOrder: chunk.chunkOrder,
@@ -1924,7 +1974,7 @@ async function collectFailedDocuments(store, jobId) {
     pageEnd: chunk.pageEnd,
     errorType: chunk.abstractionErrorType,
     errorMessage: chunk.abstractionErrorMessage,
-  }));
+  }))];
 }
 
 const LOST_SEGMENT_ERROR = 'synthesis_segment_failed';
@@ -1986,14 +2036,39 @@ function truncateForBudget(text, maxBytes) {
   return text.slice(0, lo);
 }
 
+function followupLimitations(result, envelopeBytes) {
+  const names = [...new Set((result?.failedDocuments || []).map(d => d?.filename || d?.originalFilename || d?.name).filter(Boolean))];
+  const lines = [
+    ...(names.length ? [`Documents not reflected in this opinion: ${names.join(', ')}.`] : []),
+    ...(result?.warnings || []).map(String).filter(w => !w.startsWith('synthesis_driver:')),
+  ];
+  // Long lists must not crowd the opinion out of the request.
+  const budget = Math.min(20_000, Math.floor(envelopeBytes / 10));
+  const kept = [];
+  let used = 0;
+  for (const line of lines) {
+    if (used + line.length > budget) {
+      kept.push(`${line.slice(0, Math.max(0, budget - used))}… (list cut short; the opinion page shows every limit)`);
+      break;
+    }
+    kept.push(line);
+    used += line.length;
+  }
+  return kept.length
+    ? `## Known Limits Of This Opinion\n\n${kept.map(line => `- ${line}`).join('\n')}\n\nSay so when one of these limits affects the answer.\n\n`
+    : '';
+}
+
 export function buildFollowupMessages({
   question,
   finalTitleOpinion,
   recentTurns = [],
   retrievedAbstracts = [],
+  result = null,
   configOverrides = {},
 }) {
   const config = getSynthesisConfig(configOverrides);
+  const limitations = followupLimitations(result, config.requestEnvelopeSafeBytes);
   const safeOpinion = String(finalTitleOpinion || '');
   let truncationWarning = null;
 
@@ -2006,7 +2081,7 @@ export function buildFollowupMessages({
       `## Completed Title Opinion\n\n${opinion}\n\n` +
       (recentText ? `## Recent Follow-up Context\n\n${recentText}\n\n` : '') +
       (abstractBlock ? `## Source Excerpts (verification only)\n\n${abstractBlock}\n\n` : '') +
-      `## Follow-up Question\n\n${question}`;
+      `${limitations}## Follow-up Question\n\n${question}`;
     return [{ role: 'user', content }];
   }
 
@@ -2040,7 +2115,7 @@ export function buildFollowupMessages({
   return {
     messages: [{
       role: 'user',
-      content: `${truncationWarning}\n\n## Follow-up Question\n\n${question}`,
+      content: `${truncationWarning}\n\n${limitations}## Follow-up Question\n\n${question}`,
     }],
     truncationWarning,
   };
@@ -2073,6 +2148,7 @@ export async function answerFollowupQuestion(jobId, question, options = {}) {
       ? priorMessages.slice(-config.followupHistoryTurns).map(m => ({ question: m.question, answer: m.answer }))
       : [],
     retrievedAbstracts: [],
+    result,
     configOverrides: options.config || {},
   });
   const payloadBytes = estimateRequestBytes(config.model, config.maxTokens, FOLLOWUP_PROMPT, messages);

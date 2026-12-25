@@ -12,9 +12,10 @@ import { invokeModel } from '../api/_lib/model-client.js';
 const tests = [];
 function test(name, fn) { tests.push({ name, fn }); }
 
-const OPINION = '## CHAIN OF TITLE\n| Grantor | Grantee |\n| A | B |\n\n## FINAL OWNERSHIP\nB has one-half mineral interest.\n\n## OPINION QUALIFICATIONS\n'
+const OPINION = '## CHAIN OF TITLE\n| Grantor | Grantee | Source Doc |\n| A | B | Doc 1, Doc 2 |\n\n## FINAL OWNERSHIP\nB has one-half mineral interest.\n\n## OPINION QUALIFICATIONS\n'
   + 'Verify all instruments against source records. '.repeat(8)
   + '\n- Recorded release qualification: the source instrument is missing. Verify manually before relying on ownership.';
+const opinionCitingDocs = count => OPINION.replace('Doc 1, Doc 2', Array.from({ length: count }, (_, i) => `Doc ${i + 1}`).join(', '));
 const TRUNCATED_OPINION = OPINION.slice(0, OPINION.indexOf('missing.'));
 const SEGMENT = '## CHAIN ROWS\n| Date | Doc Type | Grantor | Grantee |\n| 2001 | Deed | A | B |\n\n## DEFECTS\nnone\n\n## RUNNING BALANCE\n| B | 1/2 | ' + 'chain content filler '.repeat(12) + ' |';
 
@@ -169,9 +170,10 @@ test('finding 4: OpenRouter streamed final merge completes and publishes the pre
 });
 
 test('finding 5: incomplete OpenRouter single-pass streams are never saved as a complete opinion', async () => {
+  const opinion = opinionCitingDocs(1);
   for (const mode of ['normal', 'eof', 'error']) {
     await withEnvironment(openRouterEnv, async ({ unhandled }) => {
-      const sent = mode === 'normal' ? OPINION : TRUNCATED_OPINION;
+      const sent = mode === 'normal' ? opinion : TRUNCATED_OPINION;
       let calls = 0;
       globalThis.fetch = async (_url, init) => {
         calls += 1;
@@ -185,7 +187,7 @@ test('finding 5: incomplete OpenRouter single-pass streams are never saved as a 
       assertStrict.deepEqual(unhandled, []);
       if (mode === 'normal') {
         assertStrict.equal(out.result.status, 'complete');
-        assertStrict.equal(out.result.finalTitleOpinion, OPINION);
+        assertStrict.equal(out.result.finalTitleOpinion, opinion);
         assertStrict.deepEqual(out.result.warnings, []);
       } else {
         assertStrict.equal(out.result.status, 'failed', `${mode}: truncated provider output must not be a finished opinion`);
@@ -437,7 +439,7 @@ async function runQueuedSegments({ cancelDuringCall }) {
   const store = makeStore({ docCount: 4 });
   let calls = 0;
   const modelClient = async request => {
-    if (request.system !== PARTIAL_SYNTHESIS_PROMPT) return { text: OPINION, model: 'claude-sonnet-5-6', usage: {}, stopReason: 'end_turn' };
+    if (request.system !== PARTIAL_SYNTHESIS_PROMPT) return { text: opinionCitingDocs(4), model: 'claude-sonnet-5-6', usage: {}, stopReason: 'end_turn' };
     calls += 1;
     if (calls === cancelDuringCall) store.job.status = 'canceled';
     return { text: SEGMENT, model: 'gemini-3.1-flash-lite', usage: {}, stopReason: 'end_turn' };
@@ -528,6 +530,7 @@ function synthesisCallLabel(request) {
 }
 
 test('recombine recovery: a multi-segment plan keeps the finished halves when the recombine truncates, with no extra call', async () => {
+  const opinion = opinionCitingDocs(4);
   await withEnvironment({}, async () => {
     const calls = [];
     const OUTPUT = { original: 1, half: 2, recombine: 8, final: 64 };
@@ -535,7 +538,7 @@ test('recombine recovery: a multi-segment plan keeps the finished halves when th
       const kind = callKind(request);
       calls.push({ kind, text: JSON.stringify(request.messages) });
       const truncated = kind === 'recombine' || (kind === 'original' && JSON.stringify(request.messages).includes('deed0.pdf'));
-      const text = kind === 'final' ? OPINION : (kind === 'half' ? `${SEGMENT} HALF_${calls.filter(c => c.kind === 'half').length}` : SEGMENT);
+      const text = kind === 'final' ? opinion : (kind === 'half' ? `${SEGMENT} HALF_${calls.filter(c => c.kind === 'half').length}` : SEGMENT);
       return { text, model: 'gemini-3.1-flash-lite', usage: { input_tokens: 1, output_tokens: OUTPUT[kind] }, stopReason: truncated ? 'max_tokens' : 'end_turn' };
     };
     const store = makeStore({ docCount: 4 });
@@ -546,7 +549,7 @@ test('recombine recovery: a multi-segment plan keeps the finished halves when th
     assertStrict.deepEqual(calls.filter(c => !isSecondSegment(c)).map(c => c.kind), ['original', 'half', 'half', 'recombine', 'final']);
     assertStrict.equal(calls.filter(isSecondSegment).length, 1);
     assertStrict.equal(out.result.status, 'complete');
-    assertStrict.equal(out.result.finalTitleOpinion, OPINION);
+    assertStrict.equal(out.result.finalTitleOpinion, opinion);
     const kept = segments[0];
     assertStrict.equal(kept.status, 'complete');
     assertStrict.deepEqual(kept.warnings, ['segment_split', 'segment_split_halves_kept']);
@@ -560,6 +563,7 @@ test('recombine recovery: a multi-segment plan keeps the finished halves when th
 });
 
 test('recombine recovery: a nested recombine after a payload split keeps the paid halves', async () => {
+  const opinion = opinionCitingDocs(8);
   await withEnvironment({}, async () => {
     const calls = [];
     const modelClient = async request => {
@@ -573,7 +577,7 @@ test('recombine recovery: a nested recombine after a payload split keeps the pai
       const truncated = kind === 'recombine' || (kind === 'half' && text.includes('deed2.pdf') && text.includes('deed3.pdf'));
       const marker = label === 'half:0-1' ? 'NESTED_OUTER_LEFT' : label === 'half:2' ? 'NESTED_DOC_2' : label === 'half:3' ? 'NESTED_DOC_3' : 'BODY';
       return {
-        text: kind === 'final' ? OPINION : `${SEGMENT} ${marker}`,
+        text: kind === 'final' ? opinion : `${SEGMENT} ${marker}`,
         model: 'gemini-3.1-flash-lite',
         usage: { input_tokens: 1, output_tokens: 2 },
         stopReason: truncated ? 'max_tokens' : 'end_turn',
@@ -601,12 +605,13 @@ test('recombine recovery: a nested recombine after a payload split keeps the pai
     assertStrict.equal(second.status, 'complete');
     assertStrict.deepEqual(second.warnings, []);
     assertStrict.equal(out.result.status, 'complete');
-    assertStrict.equal(out.result.finalTitleOpinion, OPINION);
+    assertStrict.equal(out.result.finalTitleOpinion, opinion);
     assertStrict.ok(out.result.warnings.includes('segment_1:segment_split_halves_kept'), JSON.stringify(out.result.warnings));
   });
 });
 
 test('recombine recovery: an outer truncation split on the same plan still keeps the halves', async () => {
+  const opinion = opinionCitingDocs(8);
   await withEnvironment({}, async () => {
     const calls = [];
     const modelClient = async request => {
@@ -617,7 +622,7 @@ test('recombine recovery: an outer truncation split on the same plan still keeps
       const truncated = kind === 'recombine' || (kind === 'original' && text.includes('deed0.pdf') && text.includes('deed3.pdf'));
       const marker = label === 'half:0-1' ? 'SHALLOW_LEFT' : label === 'half:2-3' ? 'SHALLOW_RIGHT' : 'BODY';
       return {
-        text: kind === 'final' ? OPINION : `${SEGMENT} ${marker}`,
+        text: kind === 'final' ? opinion : `${SEGMENT} ${marker}`,
         model: 'gemini-3.1-flash-lite',
         usage: {},
         stopReason: truncated ? 'max_tokens' : 'end_turn',
@@ -641,6 +646,7 @@ test('recombine recovery: an outer truncation split on the same plan still keeps
 });
 
 test('recombine recovery: kept halves are saved whole, so no document is cut from a complete segment', async () => {
+  const opinion = opinionCitingDocs(4);
   await withEnvironment({}, async () => {
     const calls = [];
     const modelClient = async request => {
@@ -653,7 +659,7 @@ test('recombine recovery: kept halves are saved whole, so no document is cut fro
         ? `${SEGMENT} ${'x'.repeat(4000)}`
         : label === 'half:1'
           ? `${SEGMENT} ${'y'.repeat(4000)} RIGHT_HALF_TAIL`
-          : (kind === 'final' ? OPINION : SEGMENT);
+          : (kind === 'final' ? opinion : SEGMENT);
       return { text: body, model: 'gemini-3.1-flash-lite', usage: {}, stopReason: truncated ? 'max_tokens' : 'end_turn' };
     };
     const store = makeStore({ docCount: 4 });
@@ -790,6 +796,7 @@ test('recombine recovery: a single-pass result lists the segment recovery warnin
 });
 
 test('recombine recovery: a four-document single-pass recombine that truncates is retried once', async () => {
+  const opinion = opinionCitingDocs(4);
   await withEnvironment({}, async () => {
     const calls = [];
     const modelClient = async request => {
@@ -797,7 +804,7 @@ test('recombine recovery: a four-document single-pass recombine that truncates i
       if (kind === 'recombine' && calls.some(call => call.kind === 'recombine')) kind = 'retry';
       calls.push({ kind, maxTokens: request.maxTokens });
       const truncated = kind === 'original' || kind === 'recombine';
-      return { text: kind === 'half' ? SEGMENT : OPINION, model: 'claude-sonnet-5-6', usage: {}, stopReason: truncated ? 'max_tokens' : 'end_turn' };
+      return { text: kind === 'half' ? SEGMENT : opinion, model: 'claude-sonnet-5-6', usage: {}, stopReason: truncated ? 'max_tokens' : 'end_turn' };
     };
     const store = makeStore({ docCount: 4 });
     const out = await processSynthesisJob('job_probe', { store, modelClient, config: { maxAttempts: 1, maxTokens: 8000 }, workerId: 'probe', budgetMs: 5000 });
@@ -807,7 +814,7 @@ test('recombine recovery: a four-document single-pass recombine that truncates i
     assertStrict.equal(larger[0].maxTokens, 16000);
     assertStrict.deepEqual(calls.map(call => call.kind), ['original', 'half', 'half', 'recombine', 'retry']);
     assertStrict.equal(out.result.status, 'complete');
-    assertStrict.equal(out.result.finalTitleOpinion, OPINION);
+    assertStrict.equal(out.result.finalTitleOpinion, opinion);
   });
 });
 

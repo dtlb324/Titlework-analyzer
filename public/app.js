@@ -320,6 +320,7 @@ READABILITY RULES (non-negotiable — the reader scans, doesn't read):
 - Flags column = short uppercase code(s) only, comma-separated: GAP, OVERGRANT, AMBIG, ILLEGIBLE, CURATIVE-NEEDED, PARTIAL, UNRELEASED, or NONE. No prose.
 - Running Balance cell = math result only (e.g. "Owner X: 1/8; Owner Y: 1/16"). No reasoning prose.
 - Each defect's description ≤ 1 sentence. The reasoning belongs in the abstract — link by Source Doc.
+- Cite source documents by the number in their heading, written "Doc 12". Put it at the end of the Recording Ref cell, e.g. "Vol 12, Pg 34 (Doc 12)", and in every Source Doc cell. Write "Doc" before every number, e.g. "Doc 3, Doc 4"; never use a range.
 - Do NOT repeat the same finding across multiple sections. Each finding has ONE authoritative location (Defects table); other sections reference it by defect number.
 
 OUTPUT FORMAT (strict — tables where indicated, no narrative between sections):
@@ -344,6 +345,7 @@ ENUMERATION RULE: one row per named party in the chain. Do NOT use catch-all row
 ## OPINION QUALIFICATIONS
 - Assumptions: list every assumption that affected your reasoning, one bullet per assumption.
 - Illegible/unclear documents: list every illegible or unclear document individually, one bullet each, with Source Doc reference.
+- Documents not in the chain: one bullet for every document that has no CHAIN OF TITLE row, e.g. "Doc 12: surface plat, no effect on minerals."
 - Include verbatim: "This is an AI-assisted analytical aid. It is not a formal title opinion and should not be relied upon for drilling, leasing, division order, or any other action without verification by a licensed attorney in the state where the land lies."`;
 
 const PARTIAL_SYNTHESIS_PROMPT = `You are a Texas-licensed oil and gas title attorney synthesizing one segment of a larger chain of title.
@@ -369,6 +371,8 @@ Rules:
 - Only use facts from the abstracts provided.
 - Liens, mortgages, leases, and other encumbrances remain UNRELEASED until the release/satisfaction/assignment is cited from the abstracts. No exceptions.
 - Do NOT produce a final ownership determination table — a later pass merges all segments.
+- Cite source documents by the number in their heading, written "Doc 12". Put it at the end of the Recording Ref cell, e.g. "Vol 12, Pg 34 (Doc 12)", and in every Source Doc cell. Write "Doc" before every number, e.g. "Doc 3, Doc 4"; never use a range.
+- Give every document in this batch a CHAIN ROWS row, even when it has no effect on title.
 - Do NOT add narrative paragraphs between table rows.
 - Flag gaps explicitly instead of inventing links.`;
 
@@ -2853,6 +2857,11 @@ function rdCompletenessNotices(job, result) {
   for (const w of warnings) {
     const text = (typeof w === 'string' ? w : (w && typeof w.message === 'string' ? w.message : '')).trim();
     if (!text || text === 'synthesis_driver:browser') continue;
+    // These name documents, so a file name must not be read as the message.
+    if (/^(?:The opinion (?:never cites|may contradict|cites documents)|Parts of these summaries) /.test(text)) {
+      add('other', text);
+      continue;
+    }
     if (/opinion[^.]*truncat|truncat[^.]*(opinion|last section|output limit)/i.test(text)) {
       add('truncated_opinion', 'The opinion was cut off at the model’s length limit; its last section may be missing text.');
       continue;
@@ -3045,7 +3054,7 @@ async function submitJobFollowup(job, result, questionOverride) {
     } else if (r.kind === 'server' && r.status === 503) {
       showError(`Server follow-up unavailable (${apiErrorText(r, `HTTP ${r.status}`)}); using browser fallback.`);
       const priorPairs = jobFollowupHistoryByJob.get(job.id) || [];
-      answer = await callBackend(buildFollowupMessages(q, result.finalTitleOpinion, priorPairs), SYNTHESIS_PROMPT, {
+      answer = await callBackend(buildFollowupMessages(q, result.finalTitleOpinion, priorPairs, result), SYNTHESIS_PROMPT, {
         model: SYNTHESIS_MODEL,
         max_tokens: SYNTHESIS_MAX_TOKENS,
         phase: 'followup',
@@ -4497,6 +4506,37 @@ async function runServerSynthesis(jobId, totalDocs, items, onProgress, run) {
   return { result, status: settled.status };
 }
 
+// Failed pages, and documents the server holds but nothing was read from.
+function unreadParts(status) {
+  return [
+    ...(status?.failedChunks || []),
+    ...(status?.unreadDocuments || []).map(doc => ({ ...doc, neverRead: true, errorMessage: 'No page of this document was read.' })),
+  ];
+}
+
+// An upload that stopped early leaves a document without pages on the server, though this tab may have read the file.
+function readInThisTab(part, readings) {
+  const ids = [part.documentId, part.sourceDocumentKey].filter(Boolean);
+  return readings.some(item => ids.includes(item.documentId) || ids.includes(item.sourceDocumentKey));
+}
+
+// Each original file with no usable reading. Readings are in file order, and a split PDF is several files.
+function settleBrowserReadings(jobId, fileList, readings) {
+  // Two different files can share a name, so each original gets its own ID before its parts are grouped.
+  const originals = new Map();
+  for (const file of fileList) {
+    const original = file.sourceOriginalFile || file;
+    if (!originals.has(original)) originals.set(original, file.documentId || `local_${jobId}_${originals.size + 1}`);
+    file.documentId = originals.get(original);
+  }
+  const abstracts = groupAbstractsBySourceDocument(readings.map((reading, i) => ({ ...reading, documentId: fileList[i]?.documentId })));
+  const readIds = [...new Set(abstracts.map(item => item.documentId).filter(Boolean))];
+  const unreadDocuments = [...originals]
+    .filter(([, documentId]) => !readIds.includes(documentId))
+    .map(([original, documentId]) => ({ documentId, originalFilename: original.name }));
+  return { abstracts, readIds, unreadDocuments };
+}
+
 async function runServerDocumentAbstraction(jobId, fileList, items, run) {
   showKeepOpenNotice();
   updateProgress(8, 'Starting server-side abstraction from durable chunks...', items);
@@ -4516,18 +4556,21 @@ async function runServerDocumentAbstraction(jobId, fileList, items, run) {
   }
   activeJobCompletedDocuments = Math.max(activeJobCompletedDocuments, abstracts.length);
   updateProgress(85, `Loaded ${abstracts.length} saved server abstract${abstracts.length === 1 ? '' : 's'}...`, items);
-  const identified = (status.failedChunks || []).filter(chunk => chunk.documentId);
-  const unreadDocuments = unreadDocumentsFrom(status.failedChunks);
+  const parts = unreadParts(status);
+  const neverReadCount = (status.unreadDocuments || []).length;
+  const identified = parts.filter(part => part.documentId);
+  const unreadDocuments = unreadDocumentsFrom(parts);
   const unreadDocumentIds = unreadDocuments.map(doc => doc.documentId).filter(Boolean);
   return {
     abstracts,
     unreadDocuments,
     unreadDocumentIds,
     // A failed chunk that does not say which document it belongs to counts as one of its own.
-    unreadCount: unreadDocumentIds.length + Math.max(0, (status.failed || 0) - identified.length),
+    unreadCount: unreadDocumentIds.length + Math.max(0, (status.failed || 0) + neverReadCount - identified.length),
   };
 }
 
+// The count alone does not say which documents to check.
 function completedDocumentsForJob(abstractCount, fileCount) {
   return Math.min(abstractCount, fileCount);
 }
@@ -5343,7 +5386,7 @@ async function callBackend(messages, system, options = {}, retryCount = 0) {
     throw makeBackendError('API error: ' + (errMsg || 'HTTP ' + response.status));
   }
 
-  if (data.stop_reason === 'max_tokens') {
+  if (data.stop_reason === 'max_tokens' || data.stop_reason === 'model_context_window_exceeded') {
     throw makeBackendError(`Output truncated: ${options.label || 'The model request'} hit its output limit before finishing, so the partial answer was not used.`, 'output_truncated');
   }
   return data.content?.map(b => b.text || '').join('') || '';
@@ -5740,12 +5783,19 @@ function groupAbstractsBySourceDocument(abstracts) {
   });
 }
 
+const SEGMENT_HEADING = /^(?:Segment \d+|Merged) \(Documents /;
+
+function documentHeading(item, index) {
+  if (!item.docNumber && SEGMENT_HEADING.test(item.filename)) return `### ${item.filename}`;
+  return `### Document ${item.docNumber || index + 1}: ${item.filename}`;
+}
+
 function buildAbstractInput(abstracts, tract, ctx, preamble) {
   let input = preamble + '\n\n';
   if (tract) input += `**Subject Tract:** ${tract}\n\n`;
   if (ctx) input += `**Additional Context:** ${ctx}\n\n`;
   input += '---\n\n';
-  abstracts.forEach((d, i) => { input += `### Document ${i + 1}: ${d.filename}\n\n${d.abstract}\n\n---\n\n`; });
+  abstracts.forEach((d, i) => { input += `${documentHeading(d, i)}\n\n${d.abstract}\n\n---\n\n`; });
   return input;
 }
 
@@ -5777,8 +5827,10 @@ async function synthesizeAbstracts(abstracts, tract, ctx, preamble, systemPrompt
     });
   } catch (e) {
     if (run && isAnalysisCanceled(run)) return '';
-    if (abstracts.length > 1 && (isEnvelopeError(e) || isTimeoutError(e))) {
-      return await synthesizeSplitAndMerge(abstracts, tract, ctx, preamble, prompt, isTimeoutError(e) ? 'timeout' : 'request size', run);
+    // A context limit is about the input, so smaller halves can finish. Halves already merged once are not split again.
+    const overContext = e?.data?.stop_reason === 'model_context_window_exceeded' && !abstracts.some(item => item.merged);
+    if (abstracts.length > 1 && (isEnvelopeError(e) || isTimeoutError(e) || overContext)) {
+      return await synthesizeSplitAndMerge(abstracts, tract, ctx, preamble, prompt, isTimeoutError(e) ? 'timeout' : overContext ? 'the context limit' : 'request size', run);
     }
     throw e;
   }
@@ -5813,9 +5865,16 @@ async function synthesizeSplitAndMerge(abstracts, tract, ctx, preamble, systemPr
   );
   if (run && isAnalysisCanceled(run)) return '';
 
+  const splitLabel = (docs, offset) => {
+    const range = item => (item.docNumber ? [item.docNumber, item.docNumber] : item.filename.match(/\(Documents (\d+)-(\d+)\)$/)?.slice(1));
+    const [first, last] = [range(docs[0]), range(docs[docs.length - 1])];
+    return first && last
+      ? `Merged (Documents ${first[0]}-${last[1]})`
+      : `Documents ${offset + 1}-${offset + docs.length} partial synthesis`;
+  };
   const mergeAbstracts = [
-    { filename: `Documents 1-${left.length} partial synthesis`, abstract: leftSummary },
-    { filename: `Documents ${left.length + 1}-${abstracts.length} partial synthesis`, abstract: rightSummary },
+    { filename: splitLabel(left, 0), abstract: leftSummary, merged: true },
+    { filename: splitLabel(right, left.length), abstract: rightSummary, merged: true },
   ];
   return await synthesizeAbstracts(
     mergeAbstracts,
@@ -5850,9 +5909,21 @@ function buildSynthesisChunks(abstracts, tract, ctx, preamble, systemPrompt) {
   return chunks;
 }
 
+// An opinion must cite every document. A reading that conflicts with its source is a warning to check, not a failure.
+function withOpinionChecks(result, abstracts) {
+  const documents = groupAbstractsBySourceDocument(abstracts);
+  const { documentCoverageWarnings, abstractReviewWarnings, opinionConflictWarnings } = globalThis.TitleOpinionChecks;
+  const uncited = documentCoverageWarnings(documents, result.finalTitleOpinion);
+  return {
+    ...result,
+    status: uncited.length ? 'partial_failed' : result.status,
+    warnings: [...result.warnings, ...abstractReviewWarnings(documents), ...uncited, ...opinionConflictWarnings(documents, result.finalTitleOpinion)],
+  };
+}
+
 async function hierarchicalSynthesis(abstracts, tract, ctx, onProgress, run = null) {
   if (run && isAnalysisCanceled(run)) return '';
-  abstracts = groupAbstractsBySourceDocument(abstracts);
+  abstracts = groupAbstractsBySourceDocument(abstracts).map((item, index) => ({ ...item, docNumber: index + 1 }));
   const singlePassPreamble = `Below are ${abstracts.length} document abstracts. Synthesize into a complete title opinion.`;
   const dynamicChunks = buildSynthesisChunks(abstracts, tract, ctx, singlePassPreamble, SYNTHESIS_PROMPT);
 
@@ -6133,7 +6204,7 @@ async function rereadFlaggedPdfsAsHighDpi() {
     const isPartial = missingDocsCount > 0;
     const totalDocs = sourceList.length || documentAbstracts.length;
     const completedDocs = completedDocumentsForJob(documentAbstracts.length, totalDocs);
-    let exportResult = {
+    let exportResult = withOpinionChecks({
       status: isPartial ? 'partial_failed' : 'complete',
       finalTitleOpinion: synthesis,
       warnings: isPartial
@@ -6143,7 +6214,7 @@ async function rereadFlaggedPdfsAsHighDpi() {
       readDocumentIds: [...(sessionReadDocumentsByJob.get(jobId) || [])],
       modelUsed: SYNTHESIS_MODEL,
       synthesisDriver: 'browser',
-    };
+    }, documentAbstracts);
     let savedResultOk = false;
     if (jobId) {
       const jobTotalDocs = Number(currentJobData?.totalDocuments) || totalDocs;
@@ -6236,7 +6307,7 @@ async function rereadJobPdfsAsHighDpi(job) {
       throw Object.assign(new Error('Could not check which pages are unread. Try again in a moment.'), { status: err?.status });
     });
     if (serverStatus.job?.status && serverStatus.job.status !== job.status) throw new Error(JOB_CHANGED_MESSAGE);
-    const failedChunks = serverStatus.status?.failedChunks || [];
+    const failedChunks = unreadParts(serverStatus.status).filter(part => !(part.neverRead && readInThisTab(part, mergedAbstracts)));
     // What this tab read counts only while its readings are the ones in use.
     const readHere = new Set(usesTabReadings ? sessionReadDocumentsByJob.get(job.id) : []);
     // A browser-written opinion can leave out documents the server has no record of.
@@ -6293,7 +6364,7 @@ async function rereadJobPdfsAsHighDpi(job) {
     const { partlyRead, neverRead, failed } = countUnread(failedDocuments);
     const reopened = await reopenJobForBrowserResult(job.id, job.status);
     if (reopened === false) throw new Error(JOB_CHANGED_MESSAGE);
-    let result = {
+    let result = withOpinionChecks({
       status: failed ? 'partial_failed' : 'complete',
       finalTitleOpinion: synthesis,
       warnings: [
@@ -6304,7 +6375,7 @@ async function rereadJobPdfsAsHighDpi(job) {
       readDocumentIds: [...readHere],
       modelUsed: SYNTHESIS_MODEL,
       synthesisDriver: 'browser',
-    };
+    }, mergedAbstracts);
     try {
       result = await saveBrowserJobResult(job.id, result);
     } catch (err) {
@@ -6635,7 +6706,7 @@ async function runStagedAnalysis(files, runOptions = {}) {
   updateProgress(0, `Starting analysis of ${files.length} document${files.length === 1 ? '' : 's'}...`, items);
   let usedServerAbstraction = false;
   let serverAbstractionFailedCount = 0;
-  let serverUnreadDocuments = [];
+  let unreadDocuments = [];
   let readHereIds = [];
 
   if (uploadRegistration.durable) {
@@ -6646,7 +6717,7 @@ async function runStagedAnalysis(files, runOptions = {}) {
       sessionAbstractsByJob.set(job.id, documentAbstracts.slice());
       usedServerAbstraction = true;
       serverAbstractionFailedCount = serverAbstraction.unreadCount;
-      serverUnreadDocuments = serverAbstraction.unreadDocuments;
+      unreadDocuments = serverAbstraction.unreadDocuments;
     } catch (serverErr) {
       if (isAnalysisCanceled(run)) return;
       if (!serverErr.browserFallback) return showServerRunUnconfirmed(job.id, serverErr);
@@ -6666,8 +6737,11 @@ async function runStagedAnalysis(files, runOptions = {}) {
     try {
       const readings = await runDocumentAbstraction(files, 0, items, showAllProgress, 'initial', job.id, run);
       if (isAnalysisCanceled(run)) return;
-      documentAbstracts = groupAbstractsBySourceDocument(readings);
-      readHereIds = [...new Set(files.filter((f, i) => f.documentId && String(readings[i]?.abstract || '').trim()).map(f => f.documentId))];
+      const settled = settleBrowserReadings(job.id, files, readings);
+      documentAbstracts = settled.abstracts;
+      unreadDocuments = settled.unreadDocuments;
+      serverAbstractionFailedCount = unreadDocuments.length;
+      readHereIds = settled.readIds;
       sessionAbstractsByJob.set(job.id, documentAbstracts.slice());
       sessionReadDocumentsByJob.set(job.id, new Set(readHereIds));
     } catch (e) {
@@ -6772,11 +6846,12 @@ async function runStagedAnalysis(files, runOptions = {}) {
         warnings: serverAbstractionFailedCount
           ? [`${serverAbstractionFailedCount} document(s) could not be fully read; the unread pages were omitted from browser synthesis.`]
           : [],
-        failedDocuments: markPartlyRead(serverUnreadDocuments, documentAbstracts),
+        failedDocuments: markPartlyRead(unreadDocuments, documentAbstracts),
         readDocumentIds: readHereIds,
         modelUsed: SYNTHESIS_MODEL,
         synthesisDriver: 'browser',
       };
+      exportResult = withOpinionChecks(exportResult, documentAbstracts);
       exportResult = await saveBrowserResultOrWarn(job.id, exportResult) || { ...exportResult, status: null };
     }
     if (isAnalysisCanceled(run)) return;
@@ -6819,7 +6894,31 @@ async function runStagedAnalysis(files, runOptions = {}) {
   }
 }
 
-function buildFollowupMessages(question, titleOpinionOverride = null, priorPairs = null) {
+function followupLimitations(result) {
+  const names = [...new Set((result?.failedDocuments || []).map(d => d?.filename || d?.originalFilename || d?.name).filter(Boolean))];
+  const lines = [
+    ...(names.length ? [`Documents not reflected in this opinion: ${names.join(', ')}.`] : []),
+    ...(result?.warnings || []).map(String).filter(w => !w.startsWith('synthesis_driver:')),
+  ];
+  // Long lists must not crowd the opinion out of the request.
+  const budget = Math.min(20_000, Math.floor(REQUEST_ENVELOPE_SAFE_BYTES / 10));
+  const kept = [];
+  let used = 0;
+  for (const line of lines) {
+    if (used + line.length > budget) {
+      kept.push(`${line.slice(0, Math.max(0, budget - used))}… (list cut short; the opinion page shows every limit)`);
+      break;
+    }
+    kept.push(line);
+    used += line.length;
+  }
+  return kept.length
+    ? `## Known Limits Of This Opinion\n\n${kept.map(line => `- ${line}`).join('\n')}\n\nSay so when one of these limits affects the answer.\n\n`
+    : '';
+}
+
+function buildFollowupMessages(question, titleOpinionOverride = null, priorPairs = null, resultOverride = null) {
+  const limitations = followupLimitations(resultOverride || latestTitleOpinion()?.exportContext?.result);
   const titleOpinion = titleOpinionOverride || conversationHistory
     .slice()
     .reverse()
@@ -6835,7 +6934,7 @@ function buildFollowupMessages(question, titleOpinionOverride = null, priorPairs
   for (let turns = FOLLOWUP_HISTORY_TURNS; turns >= 0; turns--) {
     const recent = turns === 0 ? [] : followupOnly.slice(-turns * 2);
     const recentText = recent.map(m => `${m.role === 'user' ? 'User' : 'Assistant'}: ${m.content}`).join('\n\n');
-    const content = `Use the completed title opinion below to answer the landman's follow-up question. Do not rely on the original raw document abstracts unless they are quoted in the title opinion. If the answer requires checking source documents, say so clearly.\n\n## Completed Title Opinion\n\n${titleOpinion}\n\n${recentText ? `## Recent Follow-up Context\n\n${recentText}\n\n` : ''}## Follow-up Question\n\n${question}`;
+    const content = `Use the completed title opinion below to answer the landman's follow-up question. Do not rely on the original raw document abstracts unless they are quoted in the title opinion. If the answer requires checking source documents, say so clearly.\n\n## Completed Title Opinion\n\n${titleOpinion}\n\n${recentText ? `## Recent Follow-up Context\n\n${recentText}\n\n` : ''}${limitations}## Follow-up Question\n\n${question}`;
     const messages = [{ role: 'user', content }];
     if (estimateRequestBytes(SYNTHESIS_MODEL, SYNTHESIS_MAX_TOKENS, SYNTHESIS_PROMPT, messages) <= REQUEST_ENVELOPE_SAFE_BYTES) {
       return messages;
@@ -6846,7 +6945,7 @@ function buildFollowupMessages(question, titleOpinionOverride = null, priorPairs
     const trimmedOpinion = titleOpinion.slice(0, keepChars);
     const messages = [{
       role: 'user',
-      content: `Use this truncated title opinion to answer the follow-up. If the truncation removes facts needed to answer safely, ask the user to rerun or narrow the question.\n\n## Title Opinion\n\n${trimmedOpinion}\n\n## Follow-up Question\n\n${question}`,
+      content: `Use this truncated title opinion to answer the follow-up. If the truncation removes facts needed to answer safely, ask the user to rerun or narrow the question.\n\n## Title Opinion\n\n${trimmedOpinion}\n\n${limitations}## Follow-up Question\n\n${question}`,
     }];
     if (estimateRequestBytes(SYNTHESIS_MODEL, SYNTHESIS_MAX_TOKENS, SYNTHESIS_PROMPT, messages) <= REQUEST_ENVELOPE_SAFE_BYTES) {
       return messages;
@@ -6855,7 +6954,7 @@ function buildFollowupMessages(question, titleOpinionOverride = null, priorPairs
   }
   return [{
     role: 'user',
-    content: `The prior title opinion is too large to include safely in this follow-up request. Ask the user to narrow the question or rerun a smaller analysis.\n\n## Follow-up Question\n\n${question}`,
+    content: `The prior title opinion is too large to include safely in this follow-up request. Ask the user to narrow the question or rerun a smaller analysis.\n\n${limitations}## Follow-up Question\n\n${question}`,
   }];
 }
 
@@ -7248,6 +7347,8 @@ async function analyzeAdditional(additionalOptions = {}) {
     }
   }
 
+  // Finalizing can drop a carried document that was uploaded again, so its total replaces the earlier one.
+  if (Number.isInteger(uploadRegistration.job?.totalDocuments)) totalAfter = uploadRegistration.job.totalDocuments;
   activeProgressTimer = createProgressTimer(newFiles, totalAfter);
   setProgressEta(formatInitialEstimate(activeProgressTimer));
   updateProgress(0, `Starting analysis of ${newFiles.length} additional document${newFiles.length === 1 ? '' : 's'}...`, items);
@@ -7288,27 +7389,12 @@ async function analyzeAdditional(additionalOptions = {}) {
     });
     try {
       const readings = await runDocumentAbstraction(newFiles, priorCount, items, showAllProgress, `additional-${priorCount}`, job.id, run);
-      // Two different files can share a name, so each original gets its own id before its parts are grouped.
-      const ids = new Map();
-      for (const f of newFiles) {
-        const original = f.sourceOriginalFile || f;
-        if (!ids.has(original)) ids.set(original, f.documentId || `local_${job.id}_${ids.size + 1}`);
-        f.documentId = ids.get(original);
-      }
-      newAbstracts = groupAbstractsBySourceDocument(readings.map((reading, i) => ({ ...reading, documentId: newFiles[i]?.documentId })));
-      const readAddedIds = new Set(newAbstracts.map(item => item.documentId).filter(Boolean));
-      failedAddedDocuments = [];
-      for (const [original, id] of ids) {
-        if (readAddedIds.has(id)) continue;
-        failedAddedDocuments.push({
-          documentId: id,
-          filename: original.name,
-          originalFilename: original.name,
-        });
-      }
+      const settled = settleBrowserReadings(job.id, newFiles, readings);
+      newAbstracts = settled.abstracts;
+      failedAddedDocuments = settled.unreadDocuments;
       unreadAdded = failedAddedDocuments.length;
-      readHereIds = [...readAddedIds];
-      sessionReadDocumentsByJob.set(job.id, readAddedIds);
+      readHereIds = settled.readIds;
+      sessionReadDocumentsByJob.set(job.id, new Set(readHereIds));
     } catch (e) {
       if (isAnalysisCanceled(run)) return;
       const completedTotal = completedDocumentsForJob(Math.max(priorCount, activeJobCompletedDocuments), totalAfter);
@@ -7439,6 +7525,7 @@ async function analyzeAdditional(additionalOptions = {}) {
         modelUsed: SYNTHESIS_MODEL,
         synthesisDriver: 'browser',
       };
+      exportResult = withOpinionChecks(exportResult, allAbstracts);
       exportResult = await saveBrowserResultOrWarn(job.id, exportResult) || { ...exportResult, status: null };
     }
     if (isAnalysisCanceled(run)) return;

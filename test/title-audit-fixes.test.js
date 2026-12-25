@@ -7,7 +7,8 @@ import jobRoutesHandler from '../api/jobs/[...path].js';
 import { createPostgresJobStore } from '../api/_lib/jobs.js';
 import { ORIGINAL_FILE_EXPIRED_MESSAGE, parseStorageUrl, resolveReadableObject } from '../api/_lib/storage.js';
 import { processSynthesisJob, PARTIAL_SYNTHESIS_PROMPT } from '../api/_lib/synthesis.js';
-import { enqueueAbstractionJob, processAbstractionBatch, processSynthesisBatch, retryFailedAbstractionChunks } from '../api/_lib/queue.js';
+import { enqueueAbstractionJob, enqueueSynthesisJob, processAbstractionBatch, processSynthesisBatch, retryFailedAbstractionChunks } from '../api/_lib/queue.js';
+import { runModelAbstraction } from '../api/_lib/abstraction.js';
 import { validateCreateChunkInput, validateCreateJobInput, validateCreateDocumentInput, validateImportContinuationInput, validatePatchJobInput } from '../api/_lib/validators.js';
 
 const tests = [];
@@ -527,7 +528,7 @@ test('documents lost with every segment are still named', async () => {
 });
 
 // Runs Add Documents in the browser against a fake server. `imported` is the import reply; null makes the import fail.
-async function addWithStorage({ driver = 'server', imported = null, abstractsStatus = 200, abstractsBody, prior = true, names = ['c.png'], earlierTotal = 2, serverRun = null, earlierJob = {}, priorTotal = 1 }) {
+async function addWithStorage({ driver = 'server', imported = null, abstractsStatus = 200, abstractsBody, prior = true, names = ['c.png'], earlierTotal = 2, serverRun = null, earlierJob = {}, priorTotal = 1, finalTotal }) {
   const calls = [];
   let created = null;
   const server = makeJobServer();
@@ -542,7 +543,7 @@ async function addWithStorage({ driver = 'server', imported = null, abstractsSta
   } });
   app.ctx.registerJobUploads = async () => {
     calls.push('REGISTER');
-    if (serverRun) return { durable: true, job: { id: 'job_1' } };
+    if (serverRun) return { durable: true, job: { id: 'job_1', totalDocuments: finalTotal } };
     throw new Error('bucket went away');
   };
   if (serverRun) {
@@ -1360,6 +1361,586 @@ test('a first run that leaves pages unread is not reported complete', async () =
   assert.equal(app.run('latestTitleOpinion().exportContext.job.failedDocuments'), 2);
 });
 
+async function deedPdf() {
+  const pdf = await PDFDocument.create();
+  const font = await pdf.embedFont(StandardFonts.Helvetica);
+  const page = pdf.addPage([900, 700]);
+  const text = 'WARRANTY DEED. John Smith, Grantor, to Mary Jones, Grantee, dated March 3, 1950, conveys an undivided 1/16 mineral interest in Section 14, Block 5. Recorded Volume 12, Page 34.';
+  for (let i = 0; i < 8; i++) page.drawText(text, { x: 10, y: 650 - i * 30, size: 8, font });
+  return Buffer.from(await pdf.save());
+}
+const deedAbstract = fraction => `DOC TYPE: Mineral Deed\nDATE EXECUTED: March 3, 1950\nDATE RECORDED: not stated\nRECORDING REF: Volume 12, Page 34\nGRANTOR: John Smith\nGRANTEE: Mary Jones\nLEGAL DESC: Section 14, Block 5\nMINERALS: yes\nFRACTION CONVEYED: ${fraction}\nRESERVATIONS: none stated\nISSUES: none noted\nCONFIDENCE: High.`;
+
+for (const path of ['single', 'batch']) {
+  for (const escalation of ['agrees', 'unavailable', 'corrects']) {
+    test(`a wrong fraction is flagged (${path} read, second model ${escalation})`, async () => {
+      const { processChunkAbstraction } = await import('../api/_lib/abstraction.js');
+      const { processMultiChunkAbstraction } = await import('../api/_lib/abstraction-batch.js');
+      const names = path === 'batch' ? ['a.pdf', 'b.pdf'] : ['a.pdf'];
+      const { id, made } = await seedJob(names.map(name => ({ name, chunks: [{ pending: true }] })));
+      const bytes = await deedPdf();
+      const options = {
+        store, workerId: 'w', globalStart: 0,
+        blobLoader: async () => ({ bytes, mediaType: 'application/pdf' }),
+        modelClient: async request => {
+          if (request.escalation && escalation === 'unavailable') throw Object.assign(new Error('down'), { status: 503 });
+          if (request.escalation) return reply(deedAbstract(escalation === 'corrects' ? '1/16' : '1/6'));
+          return reply(request.responseSchema?.type === 'array'
+            ? JSON.stringify(names.map((_, i) => ({ docIndex: i + 1, abstract: deedAbstract('1/6') })))
+            : deedAbstract('1/6'));
+        },
+      };
+      const chunks = made.map(item => item.chunk);
+      if (path === 'batch') await processMultiChunkAbstraction(await store.listChunks(id), options);
+      else await processChunkAbstraction(chunks[0], options);
+      const [first] = await store.listDocumentAbstracts(id);
+      await processSynthesisJob(id, { store, modelClient: async () => reply(opinionCiting(1, 2)) });
+      const result = await store.getJobResult(id);
+      if (escalation === 'corrects') {
+        assert.ok(!first.abstractText.includes('REVIEW REQUIRED'));
+        assert.equal(result.status, 'complete');
+      } else {
+        assert.match(first.abstractText, /REVIEW REQUIRED: .*fraction_mismatch/);
+        assert.equal(result.status, 'complete', 'a contradiction is a warning, not a failed job');
+        assert.ok(result.warnings.some(w => w.startsWith('Parts of these summaries could not be confirmed in the document text, so check them by hand: a.pdf (Doc 1): fraction conveyed')), JSON.stringify(result.warnings));
+      }
+    });
+  }
+}
+
+test('document numbers continue across segments', async () => {
+  const { id } = await seedJob(goodDocs(5));
+  const headings = [];
+  await processSynthesisJob(id, { store, config: { chunkSize: 2, maxAttempts: 1, concurrency: 1 }, modelClient: async request => {
+    const text = JSON.stringify(request.messages);
+    headings.push(...[...text.matchAll(/### (Document \d+: deed-\d+\.pdf|Segment \d+|Document \d+: Segment)/g)].map(m => m[1]));
+    return reply(request.system === PARTIAL_SYNTHESIS_PROMPT ? SEGMENT : opinionCiting(1, 2, 3, 4, 5));
+  } });
+  assert.deepEqual(headings, [
+    ...[1, 2, 3, 4, 5].map(n => `Document ${n}: deed-${n}.pdf`),
+    'Segment 1', 'Segment 2', 'Segment 3',
+  ]);
+});
+
+test('browser synthesis numbers documents across segments too', async () => {
+  const app = loadIndex({ fetchImpl: offline });
+  const inputs = [];
+  app.ctx.callBackend = async messages => { inputs.push(messages[0].content); return SEGMENT; };
+  app.ctx.DOCS = Array.from({ length: 260 }, (_, i) => ({ filename: `deed-${i + 1}.pdf`, abstract: 'DOC TYPE: Deed' }));
+  await app.run("hierarchicalSynthesis(DOCS, '', '', () => {})");
+  assert.ok(inputs.length > 2, 'this many documents must use more than one segment');
+  const numbers = inputs.join('\n').matchAll(/### Document (\d+): deed-(\d+)\.pdf/g);
+  const pairs = [...numbers].map(m => [m[1], m[2]]);
+  assert.equal(pairs.length, 260);
+  assert.ok(pairs.every(([number, file]) => number === file));
+  assert.match(inputs.at(-1), /### Segment 1 \(Documents 1-/);
+});
+
+test('a document missing from the final opinion is named', async () => {
+  const { id } = await seedJob([...goodDocs(3), { name: 'lien.pdf', chunks: [{ text: 'DOC TYPE: Deed of Trust' }] }]);
+  await processSynthesisJob(id, { store, config: { chunkSize: 2, maxAttempts: 1 }, modelClient: async request => (
+    reply(request.system === PARTIAL_SYNTHESIS_PROMPT ? SEGMENT : opinionCiting(1, 2, 3))
+  ) });
+  const { status, warnings } = await store.getJobResult(id);
+  assert.equal(status, 'partial_failed', 'an opinion must cite every document');
+  assert.deepEqual(warnings, ['The opinion never cites these documents, so check them by hand: lien.pdf (Doc 4).']);
+});
+
+test('citations are read one number at a time, never as a range or a fraction', async () => {
+  await import('../public/opinion-checks.js');
+  const { citedDocumentNumbers } = globalThis.TitleOpinionChecks;
+  assert.deepEqual([...citedDocumentNumbers('Vol 3 (Doc 7); Docs 8, 9 and 10; Doc 11, 1/8 interest')], [7, 8, 9, 10, 11]);
+  assert.deepEqual([...citedDocumentNumbers('Docs 1-120')], []);
+  assert.deepEqual([...citedDocumentNumbers('Docs 1, 2; 3 wells are producing. Docs 4, 5, 6 wells. County filing Doc 7-54321. Docs 8, 9; 10 of them were recorded late.')], [1, 2, 4, 5, 8, 9]);
+  assert.deepEqual([...citedDocumentNumbers('Docs 2 – 3; Docs 4 through 6; Docs 7 to Doc 9; Docs 1, 5 - 8')], [9, 1]);
+  for (const text of ['Docs 1 and 2 — 80 acres affected', 'Docs 1, 2 — 25% interest', 'Docs 1 and 2 — 3 wells covered', 'Docs 1, 2 - 12.5 net acres', 'Docs 1 and 2 – 1/8 royalty', 'Docs 1. The release (Doc 2) — 80 acres']) {
+    assert.deepEqual([...citedDocumentNumbers(text)], [1, 2], text);
+  }
+  for (const text of ['Docs 2 through 1000', 'Documents 2 through Documents 3', 'Docs 2 – 3.', 'Docs 2 to 3 are unrelated', 'Documents 2—3']) {
+    assert.ok(!citedDocumentNumbers(text).has(2), text);
+  }
+  assert.deepEqual([...citedDocumentNumbers('Doc 1 - 1950 deed; Docs 2, 3 – 3/3/1950; Docs 4 and 5 - 1951 leases; Doc 6 to Jones')], [1, 2, 3, 4, 5, 6]);
+  assert.deepEqual([...citedDocumentNumbers('Deed (Document 1); Release (Doc **2**); __Doc__ 3; `Doc 4`; Docs **5**, **6**')], [1, 2, 3, 4, 5, 6]);
+  assert.deepEqual([...citedDocumentNumbers('Doc 1, 2 acres conveyed; Doc 3 and 4 tracts; Docs 5, 6 acres; Doc 7.5; Doc 8b; Doc 9, 2 wells')], [1, 3, 5, 9]);
+  assert.deepEqual([...citedDocumentNumbers('Document 9; Documents 10 and 11; **Doc 12**; Doc #13; Doc. 014')], [9, 10, 11, 12, 13, 14]);
+  assert.deepEqual([...citedDocumentNumbers('Document No. 2001123; Document 2001123')], []);
+});
+
+test('browser opinions get the same review and coverage checks', () => {
+  const app = loadIndex({ fetchImpl: offline });
+  app.ctx.DOCS = [
+    { filename: 'a.pdf', abstract: 'DOC TYPE: Deed\nREVIEW REQUIRED: This abstract may not match the source document (fraction_mismatch). Verify manually.' },
+    { filename: 'lien.pdf', abstract: 'DOC TYPE: Deed of Trust' },
+  ];
+  app.ctx.TEXT = opinionCiting(1);
+  const checked = JSON.parse(app.run("JSON.stringify(withOpinionChecks({ status: 'complete', finalTitleOpinion: TEXT, warnings: [] }, DOCS))"));
+  assert.equal(checked.status, 'partial_failed');
+  assert.deepEqual(checked.warnings, [
+    'Parts of these summaries could not be confirmed in the document text, so check them by hand: a.pdf (Doc 1): fraction conveyed.',
+    'The opinion never cites these documents, so check them by hand: lien.pdf (Doc 2).',
+  ]);
+  app.ctx.CITED = opinionCiting(1, 2);
+  const cited = JSON.parse(app.run("JSON.stringify(withOpinionChecks({ status: 'complete', finalTitleOpinion: CITED, warnings: [] }, DOCS))"));
+  assert.equal(cited.status, 'complete', 'a contradiction is a warning, not a failed job');
+  assert.deepEqual(cited.warnings, ['Parts of these summaries could not be confirmed in the document text, so check them by hand: a.pdf (Doc 1): fraction conveyed.']);
+});
+
+test('a refused or cut-off reply is an error, not an answer', async () => {
+  const { invokeModel } = await import('../api/_lib/model-client.js');
+  const realFetch = globalThis.fetch;
+  const saved = { gemini: process.env.GEMINI_API_KEY, provider: process.env.MODEL_PROVIDER };
+  process.env.GEMINI_API_KEY = 'fixture-not-a-real-key';
+  delete process.env.MODEL_PROVIDER;
+  try {
+    for (const [finishReason, ok] of [['STOP', true], ['MAX_TOKENS', true], ['RECITATION', false], ['SAFETY', false]]) {
+      globalThis.fetch = async () => Response.json({ candidates: [{ finishReason, content: { parts: [{ text: 'partial' }] } }] });
+      const call = invokeModel({ model: 'gemini-helium', maxTokens: 10, messages: [{ role: 'user', content: 'a' }] });
+      if (ok) assert.equal((await call).text, 'partial');
+      else await assert.rejects(call, new RegExp(`stopped before finishing \\(${finishReason}\\)`));
+    }
+  } finally {
+    globalThis.fetch = realFetch;
+    if (saved.gemini === undefined) delete process.env.GEMINI_API_KEY; else process.env.GEMINI_API_KEY = saved.gemini;
+    if (saved.provider !== undefined) process.env.MODEL_PROVIDER = saved.provider;
+  }
+  const app = loadIndex({ fetchImpl: async () => jsonResponse(200, { content: [{ type: 'text', text: 'half' }], stop_reason: 'model_context_window_exceeded' }) });
+  await assert.rejects(app.run("callBackend([{ role: 'user', content: 'x' }], 'system', {})"), /Output truncated/);
+});
+
+test('follow-up questions tell the model what the opinion left out', async () => {
+  const { buildFollowupMessages } = await import('../api/_lib/synthesis.js');
+  const result = { warnings: ['synthesis_driver:browser', 'Parts of these summaries could not be confirmed in the document text, so check them by hand: a.pdf (Doc 1): fraction conveyed.'], failedDocuments: [{ filename: 'release.pdf' }] };
+  const server = buildFollowupMessages({ question: 'Is the lien released?', finalTitleOpinion: 'opinion', result }).messages[0].content;
+  const app = loadIndex({ fetchImpl: offline });
+  app.ctx.RESULT = result;
+  const browser = app.run("buildFollowupMessages('Is the lien released?', 'opinion', [], RESULT)[0].content");
+  for (const content of [server, browser]) {
+    assert.ok(content.includes('Documents not reflected in this opinion: release.pdf.'));
+    assert.ok(content.includes('Parts of these summaries could not be confirmed in the document text, so check them by hand: a.pdf (Doc 1): fraction conveyed.'));
+    assert.ok(!content.includes('synthesis_driver'));
+    assert.ok(content.endsWith('## Follow-up Question\n\nIs the lien released?'));
+  }
+});
+
+test('an abstract is reused only when the whole file matches', async () => {
+  const fingerprint = 'scan.csv:1000:same-sample';
+  const { id, made } = await seedJob([
+    { name: 'one.csv', chunks: [{ text: 'DOC TYPE: Deed', fingerprint, checksum: 'a'.repeat(64) }] },
+    { name: 'two.csv', chunks: [{ pending: true, fingerprint, checksum: 'b'.repeat(64) }] },
+    { name: 'three.csv', chunks: [{ pending: true, fingerprint, checksum: 'a'.repeat(64) }] },
+  ]);
+  const chunks = await store.listChunks(id);
+  assert.equal(made.length, 3);
+  assert.equal(await store.findReusableAbstractForChunk(id, chunks[1]), null);
+  assert.equal((await store.findReusableAbstractForChunk(id, chunks[2])).abstractText, 'DOC TYPE: Deed');
+});
+
+test('the opinion is compared with the documents it cites', async () => {
+  await import('../public/opinion-checks.js');
+  const { opinionConflictWarnings } = globalThis.TitleOpinionChecks;
+  const base = { type: 'Mineral Deed', executed: 'March 3, 1950', recorded: 'April 9, 1950', ref: 'Volume 12, Page 034', grantor: 'John Smith', grantee: 'Mary Jones', fraction: 'an undivided 1/2 of 1/8', reservations: 'none stated' };
+  const abstract = changes => {
+    const d = { ...base, ...changes };
+    return `DOC TYPE: ${d.type}\nDATE EXECUTED: ${d.executed}\nDATE RECORDED: ${d.recorded}\nRECORDING REF: ${d.ref}\nGRANTOR: ${d.grantor}\nGRANTEE: ${d.grantee}\nLEGAL DESC: NW 1/4 of Section 14\nSURFACE: no\nFRACTION CONVEYED: ${d.fraction}\nRESERVATIONS: ${d.reservations}`;
+  };
+  const good = { date: '03/03/1950', ref: 'Vol 12, Pg 34 (Doc 1)', grantor: 'SMITH, John', grantee: 'Mary Jones', interest: '1/2 x 1/8 = 1/16' };
+  const check = (row = {}, doc = {}, wrap = text => text) => {
+    const r = { type: 'MD', ...good, ...row };
+    const text = wrap(`## CHAIN OF TITLE\n| # | Date | Doc Type | Recording Ref | Grantor | Grantee | Interest Conveyed | Running Balance | Flags |\n|---|---|---|---|---|---|---|---|---|\n| 1 | ${r.date} | ${r.type} | ${r.ref} | ${r.grantor} | ${r.grantee} | ${r.interest} | Jones: 1/16 | NONE |\n\n## FINAL OWNERSHIP DETERMINATION\n`);
+    return opinionConflictWarnings([{ filename: 'a.pdf', abstract: abstract(doc) }, { filename: 'b.pdf', abstract: abstract() }], text)
+      .map(w => w.replace(/^.*a\.pdf \(Doc 1\): |\.$/g, ''));
+  };
+  const quiet = {
+    'shortened company': [{ grantee: 'Int’l Petro. Co.' }, { grantee: 'International Petroleum Company' }],
+    'partly illegible number': [{ ref: 'Instrument No. 2024-12346 (Doc 1)' }, { ref: 'Instrument No. 2024-12?46' }],
+    'same kind of instrument': [{ type: 'ROGL' }, { type: 'Partial Release of Oil and Gas Lease' }],
+    'assignment of a lease': [{ type: 'Assignment' }, { type: 'Assignment of Oil and Gas Lease' }],
+    'release that conveys nothing': [{ type: 'Release', interest: '0%' }, { type: 'Release of Oil and Gas Lease', fraction: '1/8' }],
+    'all of the grantor’s minerals': [{ interest: 'All of grantor’s minerals in the tract' }],
+    'surface only': [{ type: 'WD', interest: '0% mineral interest; surface only' }, { type: 'Warranty Deed', fraction: '100% of surface estate', reservations: 'all minerals' }],
+    'zero minerals under a surface deed': [{ type: 'WD', interest: '0% of the minerals' }, { type: 'Warranty Deed', fraction: '100% of the surface' }],
+    'effective date column': [{ date: '3/1/1950' }, {}, text => text.replace('| Date |', '| Effective Date |')],
+    'lease with a surrender clause': [{ type: 'Oil and Gas Lease (with right of surrender)' }, { type: 'Oil and Gas Lease' }],
+    'all of what the grantor owned': [{ interest: 'All of his interest' }],
+    'typed date column': [{ date: '4/9/1950' }, {}, text => text.replace('| Date |', '| Date Recorded |')],
+    'matching row': [], 'product only': [{ interest: '1/16 MI' }], 'percent': [{ interest: '6.25%' }],
+    'ISO date': [{ date: '1950-03-03' }], 'recording date': [{ date: 'Apr. 9, 1950' }], 'both dates': [{ date: '3/3/1950, rec. 4/9/1950' }],
+    'day-first date': [{ date: '3rd day of March, 1950' }], 'date with A.D.': [{}, { executed: 'March 3rd, A.D. 1950' }],
+    'nothing comparable': [{ date: 'not stated', ref: '(Doc 1)', grantor: 'ILLEGIBLE', interest: 'All' }],
+    'no recording date in the abstract': [{ date: '03/03/1950' }, { recorded: 'ILLEGIBLE - VERIFY MANUALLY' }],
+    'fraction in words': [{ interest: '1/2' }, { fraction: 'an undivided one-half (1/2) interest' }],
+    'all less a reservation': [{ interest: '3/4' }, { fraction: '100%', reservations: 'an undivided 1/4 of the minerals' }],
+    'two documents': [{ ref: 'Doc 1, Doc 2', interest: '1/3' }],
+    'initials and spouse': [{ grantor: 'J. Smith et ux.', grantee: 'M. Jones' }],
+    'abbreviated given name': [{ grantor: 'Wm. Smith' }, { grantor: 'William Smith and wife, Sue Smith' }],
+    'one of several grantors': [{ grantor: 'John Smith, et al.' }, { grantor: 'John Smith; Bob Smith; Ann Lee' }],
+    'one misread letter': [{ grantor: 'John Srnith'.replace('rn', 'n') }, { grantor: 'John Smith' }],
+    'company suffix': [{ grantee: 'Acme Oil Co.' }, { grantee: 'Acme Oil Company, a Texas corporation' }],
+    'partly legible party': [{ grantor: 'John Smythe' }, { grantor: 'J[ILLEGIBLE] Sm??' }],
+    'instrument number': [{ ref: "Inst. No. 2001-00123 (Doc 1)" }, { ref: 'Instrument No. 200100123' }],
+    'plain volume over page': [{ ref: '12/34 (Doc 1)' }],
+    'royalty shown as royalty': [{ interest: '1/16 RI' }, { type: 'Royalty Deed', fraction: '1/16 royalty' }],
+  };
+  for (const [name, args] of Object.entries(quiet)) assert.deepEqual(check(...args), [], name);
+  const conflicts = {
+    'release reported as a lease': [[{ type: 'Oil and Gas Lease' }, { type: 'Release of Oil and Gas Lease' }], 'document type'],
+    'zero interest': [[{ interest: '0% minerals conveyed' }], 'interest conveyed'],
+    'zero surface under a surface deed': [[{ type: 'WD', interest: '0% of the surface' }, { type: 'Warranty Deed', fraction: '100% of the surface estate' }], 'interest conveyed'],
+    'full fee': [[{ interest: 'All minerals in the tract (full fee)' }], 'interest conveyed'],
+    'recording date shown as execution': [[{ date: '4/9/1950' }, {}, text => text.replace('| Date |', '| Date Executed |')], 'date'],
+    'alternate heading': [[{ grantor: 'Aaron Brown' }, {}, text => text.replace('CHAIN OF TITLE', 'TITLE CHAIN')], 'grantor'],
+    'one factor only': [[{ interest: '1/2' }], 'interest conveyed'],
+    'whole interest': [[{ interest: '100%' }], 'interest conveyed'],
+    'right factors, wrong result': [[{ interest: '1/2 x 1/8 = 1/8' }], 'interest conveyed'],
+    'right result, wrong factors': [[{ interest: '1/4 x 1/8 = 1/16' }], 'interest conveyed'],
+    'squared factor': [[{ interest: '1/4' }], 'interest conveyed'],
+    'reservation shown as the grant': [[{ interest: '1/4' }, { fraction: '100%', reservations: '1/4 of the minerals' }], 'interest conveyed'],
+    'royalty shown as minerals': [[{ interest: '1/16 MI' }, { type: 'Royalty Deed', fraction: '1/16 royalty' }], 'interest conveyed'],
+    'another given name': [[{ grantor: 'James Smith' }], 'grantor'],
+    'invented co-grantor': [[{ grantor: 'John Smith and Bob Reed' }], 'grantor'],
+    'swapped parties': [[{ grantor: 'Mary Jones', grantee: 'John Smith' }], 'grantor and grantee'],
+    'swapped volume and page': [[{ ref: 'Vol 34, Pg 12 (Doc 1)' }], 'recording reference'],
+    'shortened instrument number': [[{ ref: 'Inst. No. 2001-0012 (Doc 1)' }, { ref: 'Instrument No. 2001-00123' }], 'recording reference'],
+    'wrong recording date beside a right one': [[{ date: '3/3/1950, rec. 4/9/1960' }], 'date'],
+    'no outer pipes': [[{ interest: '1/4' }, {}, text => text.replace(/^\| | \|$/gm, '')], 'interest conveyed'],
+    'bold headers': [[{ interest: '1/4' }, {}, text => text.replace(/(Interest Conveyed|Grantor|Date)/, '**$1**').replace('## CHAIN OF TITLE', '**CHAIN OF TITLE**')], 'interest conveyed'],
+    'deeper heading': [[{ interest: '1/4' }, {}, text => text.replace('## CHAIN', '### CHAIN')], 'interest conveyed'],
+  };
+  for (const [name, [args, expected]] of Object.entries(conflicts)) assert.deepEqual(check(...args), [expected], name);
+  assert.deepEqual(opinionConflictWarnings([{ filename: 'a.pdf', abstract: '' }], 'See Doc 9 and Doc 1.'), ['The opinion cites documents that are not in this job: Doc 9.']);
+});
+
+test('the opinion checks stay fast and never drop a name', async () => {
+  await import('../public/opinion-checks.js');
+  const { documentCoverageWarnings, opinionConflictWarnings, abstractReviewWarnings, citedDocumentNumbers } = globalThis.TitleOpinionChecks;
+  const many = Array.from({ length: 2000 }, (_, i) => ({ filename: `a-rather-long-recorded-instrument-name-${i + 1}.pdf`, abstract: '' }));
+  const { validateSaveJobResultInput } = await import('../api/_lib/validators.js');
+  const saved = validateSaveJobResultInput({ finalTitleOpinion: 'x', warnings: documentCoverageWarnings(many, 'none') });
+  const text = JSON.stringify(saved);
+  assert.ok(many.every(item => text.includes(`${item.filename} (Doc`)), 'every uncited document must survive saving');
+  const row = ref => `| 1 | ${'1/'.repeat(1000)} | D | ${ref} | ${'a '.repeat(900)} | b | ${'1/2 '.repeat(500)} | x | y |`;
+  const opinion = `## CHAIN OF TITLE\n| # | Date | Doc Type | Recording Ref | Grantor | Grantee | Interest Conveyed | Running Balance | Flags |\n${Array.from({ length: 200 }, () => row('Vol 1 (Doc 1)')).join('\n')}`;
+  const noisy = ['GRANTOR', 'FRACTION CONVEYED', 'ISSUES', 'RECORDING REF', 'DATE EXECUTED'].map(f => `${f}: ${'1'.repeat(30_000)} ${'1/2 '.repeat(5_000)}${'vol 1 '.repeat(5_000)}`).join('\n');
+  const start = performance.now();
+  opinionConflictWarnings([{ filename: 'a.pdf', abstract: noisy }], opinion);
+  abstractReviewWarnings([{ filename: 'a.pdf', abstract: `REVIEW REQUIRED: ${'('.repeat(50_000)}` }]);
+  citedDocumentNumbers(`Docs ${'1, '.repeat(20_000)}`);
+  assert.ok(performance.now() - start < 3000, `${Math.round(performance.now() - start)} ms`);
+});
+
+test('changing the numbering version never costs a saved opinion or a finished preview', async () => {
+  const { computePlanId } = await import('../api/_lib/synthesis.js');
+  const { enqueueSynthesisJob } = await import('../api/_lib/queue.js');
+  const { createHash } = await import('node:crypto');
+  const digest = (id, text) => createHash('sha256').update(`${id}|${text}`).digest('hex').slice(0, 16);
+  const earlier = async docs => {
+    const { id } = await seedJob(goodDocs(docs));
+    const abstracts = await store.listDocumentAbstracts(id);
+    const job = await store.getJob(id);
+    const planId = computePlanId({ jobId: id, tract: job.subjectTract, contextNotes: job.contextNotes, documentIds: abstracts.map(a => a.documentId), abstractDigests: abstracts.map(a => digest(a.documentId, a.abstractText)), segmentFormat: '' });
+    await store.saveSynthesisPlan(id, { planId, segments: [{ segmentIndex: 0, startSequenceIndex: 0, endSequenceIndex: docs - 1, documentIds: abstracts.map(a => a.documentId), filenames: [] }] });
+    return { id, planId };
+  };
+
+  // Saved by the server, or by the page, which stores no plan ID.
+  for (const byServer of [true, false]) {
+    const { id, planId } = await earlier(2);
+    await store.saveJobResult(id, { planId: byServer ? planId : null, status: 'partial_failed', finalTitleOpinion: opinionCiting(1), warnings: [], failedDocuments: [] });
+    await enqueueSynthesisJob(id, { store });
+    assert.equal(await store.getCurrentSynthesisPlanId(id), planId);
+    assert.equal((await store.getJobResult(id))?.finalTitleOpinion, opinionCiting(1), `byServer=${byServer}`);
+    await enqueueSynthesisJob(id, { store, rebuild: true });
+    assert.notEqual(await store.getCurrentSynthesisPlanId(id), planId);
+  }
+
+  // An interrupted run is redone, unless its opinion was already written and cites everything.
+  for (const [text, reused] of [[null, false], [opinionCiting(1), false], [opinionCiting(1, 2), true]]) {
+    const { id, planId } = await earlier(2);
+    if (text) await db.query("UPDATE analysis_jobs SET synthesis_preview_text = $2, synthesis_preview_complete = true WHERE id = $1", [id, text]);
+    await enqueueSynthesisJob(id, { store });
+    assert.equal(await store.getCurrentSynthesisPlanId(id) === planId, reused, String(text).slice(-40));
+  }
+});
+
+test('a document nothing was read from keeps its job and any later job from being complete', async () => {
+  for (const blank of [null, " \n\t", '\u00a0', '\ufeff']) {
+    const { id } = await seedJob(blank ? [...goodDocs(1), { name: 'release.pdf', chunks: [{ text: 'DOC TYPE: Release' }] }] : goodDocs(1));
+    if (blank) await db.query("UPDATE document_abstracts SET abstract_text = $2 WHERE chunk_id IN (SELECT id FROM document_chunks WHERE job_id = $1 AND original_filename = 'release.pdf')", [id, blank]);
+    else await db.query("INSERT INTO job_documents (id, job_id, original_filename, media_type, size_bytes) VALUES ($1, $2, 'release.pdf', 'application/pdf', 10)", [`doc_${id}_x`, id]);
+    await processSynthesisJob(id, { store, modelClient: async () => reply(opinionCiting(1)) });
+    const result = await store.getJobResult(id);
+    assert.equal(result.status, 'partial_failed', `blank=${JSON.stringify(blank)}`);
+    assert.deepEqual(result.failedDocuments.map(d => d.filename), ['release.pdf']);
+
+    const next = await store.createJob({ title: 'next', subjectTract: 'Section 14', totalDocuments: 0 });
+    const first = await store.importContinuationAbstracts(next.id, id, { newDocuments: 0 });
+    assert.deepEqual([first.unreadDocuments, first.totalDocuments], [1, 2]);
+    assert.equal((await store.importContinuationAbstracts(next.id, id, { newDocuments: 0 })).totalDocuments, 2);
+    assert.deepEqual((await store.listUnreadDocuments(next.id)).map(d => d.filename), ['release.pdf']);
+  }
+});
+
+test('uploading the same file again clears a carried document that was never read, whatever the order', async () => {
+  const [same, other, short] = ['a'.repeat(64), 'b'.repeat(64), 'c'.repeat(32)];
+  // [checksums of the unread originals, checksum uploaded, order of steps, total after finalizing, documents still unread]
+  const cases = [
+    [[same], same, ['import', 'register', 'import'], 2, []],
+    [[same], same, ['register', 'import', 'import'], 2, []],
+    [[same, same], same, ['import', 'register'], 2, []],
+    [[same, same], same, ['register', 'import'], 2, []],
+    [[same], other, ['import', 'register'], 3, ['release-0.pdf']],
+    [[same], null, ['import', 'register'], 3, ['release-0.pdf']],
+    [[null], null, ['import', 'register'], 3, ['release-0.pdf']],
+    [[short], short, ['import', 'register'], 3, ['release-0.pdf']],
+  ];
+  for (const [originals, checksumSha256, steps, total, unread] of cases) {
+    const label = JSON.stringify([originals.map(c => c?.length), checksumSha256?.length, steps]);
+    const { id } = await seedJob(goodDocs(1));
+    for (const [i, checksum] of originals.entries()) {
+      await db.query("INSERT INTO job_documents (id, job_id, original_filename, media_type, size_bytes, checksum_sha256) VALUES ($1, $2, $3, 'application/pdf', 10, $4)", [`doc_${id}_${i}`, id, `release-${i}.pdf`, checksum]);
+    }
+    await processSynthesisJob(id, { store, modelClient: async () => reply(opinionCiting(1)) });
+    const next = await store.createJob({ title: 'next', subjectTract: 'Section 14', totalDocuments: 1 });
+    let document;
+    for (const step of steps) {
+      if (step === 'import') await store.importContinuationAbstracts(next.id, id, { newDocuments: 1 });
+      else document = await store.createDocument(next.id, { originalFilename: 'release-0.pdf', mediaType: 'application/pdf', sizeBytes: 10, fingerprint: 'upload', checksumSha256, uploadStatus: 'pending' });
+    }
+    const chunk = await store.createChunk(next.id, document.id, { originalFilename: 'release-0.pdf', fingerprint: 'upload', mediaType: 'application/pdf', sizeBytes: 10, chunkOrder: 5, uploadStatus: 'pending' });
+    await store.updateChunk(next.id, chunk.id, { uploadStatus: 'uploaded', blobKey: chunk.blobKey, blobUrl: `gs://fixture/${chunk.blobKey}` });
+    const finalized = await store.finalizeUploads(next.id);
+    assert.equal(finalized.ready, true, label);
+    assert.equal(finalized.job.totalDocuments, total, label);
+    assert.equal((await store.getAbstractionStatus(next.id)).unreadDocuments.length, 0, 'nothing is reported unread while work is pending');
+    assert.ok(await store.claimChunkForAbstraction(next.id, chunk.id, { workerId: 'w', leaseMs: 60_000 }));
+    await store.saveDocumentAbstract({ jobId: next.id, chunkId: chunk.id, documentId: document.id, workerId: 'w', abstractText: 'DOC TYPE: Release', modelUsed: 'fake', payloadBytes: 1, latencyMs: 1, status: 'completed', attemptCount: 1 });
+    assert.deepEqual((await store.getAbstractionStatus(next.id)).unreadDocuments.map(d => d.originalFilename), unread, label);
+    await processSynthesisJob(next.id, { store, modelClient: async () => reply(opinionCiting(1, 2)) });
+    assert.equal((await store.getJobResult(next.id)).status, unread.length ? 'partial_failed' : 'complete', label);
+  }
+});
+
+test('closing uploads never removes a file that is still being added, and a late import cannot leave a stray document', async () => {
+  const checksumSha256 = 'd'.repeat(64);
+  const register = (jobId, name) => store.createDocument(jobId, { originalFilename: name, mediaType: 'application/pdf', sizeBytes: 10, fingerprint: name, checksumSha256, uploadStatus: 'pending' });
+  const addChunk = (jobId, document, order) => store.createChunk(jobId, document.id, { originalFilename: document.originalFilename, fingerprint: document.id, mediaType: 'application/pdf', sizeBytes: 10, chunkOrder: order, uploadStatus: 'pending' });
+  const upload = (jobId, chunk) => store.updateChunk(jobId, chunk.id, { uploadStatus: 'uploaded', blobKey: chunk.blobKey, blobUrl: `gs://fixture/${chunk.blobKey}` });
+  // Runs `during` just before the statement that closes uploads.
+  const racing = during => {
+    let done = false;
+    const wrapped = (strings, ...values) => sql(strings, ...values);
+    wrapped.transaction = async build => {
+      if (!done && String(build).includes('finalize_analysis_uploads(')) { done = true; await during(); }
+      return sql.transaction(build);
+    };
+    return createPostgresJobStore({ sql: wrapped });
+  };
+
+  const open = await store.createJob({ title: 'open', subjectTract: 'Section 14', totalDocuments: 2 });
+  await upload(open.id, await addChunk(open.id, await register(open.id, 'first.pdf'), 0));
+  const late = await register(open.id, 'late.pdf');
+  let lateChunk;
+  await assert.rejects(racing(async () => { lateChunk = await addChunk(open.id, late, 1); }).finalizeUploads(open.id), /changed during finalization/);
+  assert.ok(lateChunk);
+  await upload(open.id, lateChunk);
+  // The same bytes registered twice, with pages under only one of them.
+  const twin = await register(open.id, 'twin.pdf');
+  assert.equal((await store.finalizeUploads(open.id)).job.totalDocuments, 2);
+  assert.ok(await store.getDocument(open.id, twin.id));
+  assert.ok(!(await store.listUnreadDocuments(open.id)).some(d => d.id === twin.id));
+
+  const { id } = await seedJob(goodDocs(1));
+  await db.query("INSERT INTO job_documents (id, job_id, original_filename, media_type, size_bytes, checksum_sha256) VALUES ($1, $2, 'release.pdf', 'application/pdf', 10, $3)", [`doc_${id}_x`, id, checksumSha256]);
+  await processSynthesisJob(id, { store, modelClient: async () => reply(opinionCiting(1)) });
+  const next = await store.createJob({ title: 'next', subjectTract: 'Section 14', totalDocuments: 1 });
+  await upload(next.id, await addChunk(next.id, await register(next.id, 'again.pdf'), 5));
+  const closed = await racing(() => store.importContinuationAbstracts(next.id, id, { newDocuments: 1 })).finalizeUploads(next.id);
+  assert.equal(closed.job.totalDocuments, 2);
+  assert.deepEqual((await store.listUnreadDocuments(next.id)).map(d => d.filename), ['again.pdf']); // uploaded, not read yet
+  assert.equal((await store.finalizeUploads(next.id)).job.totalDocuments, 2);
+
+  // Nothing is removed when uploads cannot close yet.
+  const early = await store.createJob({ title: 'early', subjectTract: 'Section 14', totalDocuments: 2 });
+  await store.importContinuationAbstracts(early.id, id, { newDocuments: 2 });
+  const again = await register(early.id, 'again.pdf');
+  await upload(early.id, await addChunk(early.id, again, 5));
+  const countDocuments = async () => (await db.query('SELECT count(*)::int AS n FROM job_documents WHERE job_id = $1', [early.id])).rows[0].n;
+  const before = await countDocuments();
+  await assert.rejects(racing(() => store.createChunk(early.id, again.id, { originalFilename: 'again.pdf', fingerprint: 'page 2', mediaType: 'application/pdf', sizeBytes: 10, chunkOrder: 6, uploadStatus: 'pending' })).finalizeUploads(early.id), /changed during finalization/);
+  assert.equal(await countDocuments(), before);
+
+  // An interruption leaves uploads open, so a retry still corrects the total.
+  const retried = await store.createJob({ title: 'retried', subjectTract: 'Section 14', totalDocuments: 1 });
+  await store.importContinuationAbstracts(retried.id, id, { newDocuments: 1 });
+  await upload(retried.id, await addChunk(retried.id, await register(retried.id, 'again.pdf'), 5));
+  const cutOff = (strings, ...values) => {
+    if (strings.join('').includes('DELETE FROM job_documents')) throw new Error('connection lost');
+    return sql(strings, ...values);
+  };
+  cutOff.transaction = build => sql.transaction(txn => build((strings, ...values) => (
+    strings.join('').includes('DELETE FROM job_documents') ? txn`SELECT 1 / 0` : txn(strings, ...values)
+  )));
+  await assert.rejects(createPostgresJobStore({ sql: cutOff }).finalizeUploads(retried.id));
+  assert.equal((await store.getJob(retried.id)).status, 'uploading');
+  assert.equal((await store.finalizeUploads(retried.id)).job.totalDocuments, 2);
+});
+
+test('a high-DPI re-read does not call a file unread when this tab read it', async () => {
+  // The upload stopped after a file was registered, so the server holds the document without its pages.
+  for (const [label, reading, status] of [
+    ['matched by document id', { sourceDocumentKey: 'doc_9' }, 'complete'],
+    ['matched by source key', { sourceDocumentKey: 'cached.png:4:abc' }, 'complete'],
+    ['only the name matches', { sourceDocumentKey: 'cached.png:4:other' }, 'partial_failed'],
+    ['its page failed on the server', { documentId: 'doc_8' }, 'partial_failed'],
+  ]) {
+    const server = makeJobServer({ hooks: {
+      'GET /api/jobs/job_1/abstraction/status': async () => jsonResponse(200, { status: {
+        failedChunks: label.includes('failed') ? [{ documentId: 'doc_8', originalFilename: 'cached.png' }] : [],
+        unreadDocuments: label.includes('failed') ? [] : [{ documentId: 'doc_9', originalFilename: 'cached.png', sourceDocumentKey: 'cached.png:4:abc' }],
+      } }),
+    } });
+    const app = loadIndex({ fetchImpl: server.fetch });
+    app.ctx.abstractPdfAsHighDpiImages = async () => ({ abstract: 'DOC TYPE: Deed' });
+    app.ctx.hierarchicalSynthesis = async () => opinionCiting(1, 2);
+    app.ctx.READINGS = [{ filename: 'cached.png', abstract: 'DOC TYPE: Release', ...reading }, { filename: 'b.pdf', documentId: 'd2', abstract: 'GRANTOR: ILLEGIBLE - VERIFY MANUALLY' }];
+    app.run(`sessionSourceFilesByJob.set('job_1', [{ name: 'b.pdf', type: 'application/pdf', documentId: 'd2', sourceFile: {} }]);
+      sessionAbstractsByJob.set('job_1', READINGS);
+      rdLatestJob = { ...rdLatestJob, jobId: 'job_1', result: { synthesisDriver: 'browser' } };`);
+    await app.ctx.rereadJobPdfsAsHighDpi({ id: 'job_1', status: 'partial_failed', totalDocuments: 2 });
+    assert.equal(server.state.resultSaves.at(-1).status, status, label);
+  }
+});
+
+test('a browser-written opinion names documents the server holds but never read', async () => {
+  const status = { total: 2, completed: 2, failed: 0, pending: 0, processing: 0, retry_wait: 0, failedChunks: [], unreadDocuments: [{ documentId: 'd9', originalFilename: 'release.pdf' }] };
+  const server = makeJobServer();
+  const app = loadIndex({ fetchImpl: server.fetch });
+  app.ctx.registerJobUploads = async () => ({ durable: true, job: { id: 'job_1' } });
+  app.ctx.startServerAbstraction = async () => ({ status });
+  app.ctx.fetchServerAbstracts = async () => [{ sourceFilename: 'a.png', documentId: 'd1', abstract: 'DOC TYPE: Deed' }];
+  app.ctx.runServerSynthesis = async () => { throw Object.assign(new Error('unavailable'), { browserFallback: true }); };
+  app.ctx.hierarchicalSynthesis = async () => opinionCiting(1);
+  app.run("files = [{ name: 'a.png', size: 4, type: 'image/png', data: 'AAAA' }, { name: 'release.pdf', size: 4, type: 'image/png', data: 'BBBB' }];");
+  await app.run('analyze()');
+  const saved = server.state.resultSaves.at(-1);
+  assert.equal(saved.status, 'partial_failed');
+  assert.deepEqual(saved.failedDocuments.map(doc => doc.originalFilename), ['release.pdf']);
+});
+
+test('a file the browser reads back blank is named and keeps the job from being complete', async () => {
+  const server = makeJobServer();
+  const app = loadIndex({ fetchImpl: server.fetch });
+  app.ctx.registerJobUploads = async () => { throw new Error('no storage'); };
+  app.ctx.runDocumentAbstraction = async list => list.map(f => ({ sourceFilename: f.name, abstract: f.name === 'blank.png' ? ' ' : 'DOC TYPE: Deed' }));
+  app.ctx.hierarchicalSynthesis = async () => opinionCiting(1);
+  app.run("files = [{ name: 'a.png', size: 4, type: 'image/png', data: 'AAAA' }, { name: 'blank.png', size: 4, type: 'image/png', data: 'BBBB' }];");
+  await app.run('analyze()');
+  const first = server.state.resultSaves.at(-1);
+  assert.equal(first.status, 'partial_failed');
+  assert.deepEqual(first.failedDocuments.map(doc => doc.originalFilename), ['blank.png']);
+  app.ctx.FIRST = first;
+  assert.match(app.run('JSON.stringify(rdCompletenessNotices({}, FIRST))'), /Not reflected in this opinion: blank\.png\./);
+  const { saved } = await addWithStorage({ names: ['b.png', 'blank.png'] });
+  assert.deepEqual(saved.failedDocuments.map(doc => doc.originalFilename), ['blank.png']);
+});
+
+test('adding documents uses the total the server settled on', async () => {
+  const { job } = await addWithStorage({
+    imported: { imported: 1, carriedDocuments: 1, unreadDocuments: 1, totalDocuments: 3, nextChunkOrder: 1 }, finalTotal: 2,
+    serverRun: { status: { total: 2, completed: 2, failed: 0, pending: 0, processing: 0, retry_wait: 0, failedChunks: [] }, abstracts: [{ sourceFilename: 'a.pdf', documentId: 'd1', abstract: 'DOC TYPE: Deed' }, { sourceFilename: 'b.png', documentId: 'd2', abstract: 'DOC TYPE: Release' }] },
+  });
+  assert.deepEqual([job.completedDocuments, job.failedDocuments, job.totalDocuments], [2, 0, 2]);
+});
+
+test('a refusal is not retried, and an unexplained stop still is', async () => {
+  const { classifyProviderError } = await import('../api/_lib/provider-error.js');
+  const { invokeModel } = await import('../api/_lib/model-client.js');
+  const realFetch = globalThis.fetch;
+  const saved = { gemini: process.env.GEMINI_API_KEY, provider: process.env.MODEL_PROVIDER };
+  process.env.GEMINI_API_KEY = 'fixture-not-a-real-key';
+  delete process.env.MODEL_PROVIDER;
+  try {
+    for (const [finishReason, type] of [['RECITATION', 'model_refused'], ['SAFETY', 'model_refused'], ['OTHER', null]]) {
+      globalThis.fetch = async () => Response.json({ candidates: [{ finishReason, content: { parts: [{ text: 'partial' }] } }] });
+
+      const err = await invokeModel({ model: 'gemini-helium', maxTokens: 10, messages: [{ role: 'user', content: 'a' }] }).catch(e => e);
+      assert.equal(classifyProviderError(err), type, finishReason);
+    }
+    globalThis.fetch = async () => Response.json({ promptFeedback: { blockReason: 'PROHIBITED_CONTENT' } });
+    const blocked = await invokeModel({ model: 'gemini-helium', maxTokens: 10, messages: [{ role: 'user', content: 'a' }] }).catch(e => e);
+    assert.equal(classifyProviderError(blocked), 'model_refused', 'a blocked prompt');
+  } finally {
+    globalThis.fetch = realFetch;
+    if (saved.gemini === undefined) delete process.env.GEMINI_API_KEY; else process.env.GEMINI_API_KEY = saved.gemini;
+    if (saved.provider !== undefined) process.env.MODEL_PROVIDER = saved.provider;
+  }
+});
+
+test('browser synthesis halves its input at the context limit, keeps job-wide numbers and stops', async () => {
+  const run = async (docs, overLimit) => {
+    const inputs = [];
+    const app = loadIndex({ fetchImpl: async (url, options) => {
+      const content = JSON.parse(options.body).messages[0].content;
+      inputs.push(content);
+      return jsonResponse(200, overLimit(content) ? { content: [{ type: 'text', text: 'half' }], stop_reason: 'model_context_window_exceeded' } : { content: [{ type: 'text', text: SEGMENT }], stop_reason: 'end_turn' });
+    } });
+    app.ctx.DOCS = docs;
+    const outcome = await app.run("hierarchicalSynthesis(DOCS, '', '', () => {})").catch(e => e);
+    return { inputs, outcome };
+  };
+  const docs = Array.from({ length: 4 }, (_, i) => ({ filename: `deed-${i + 1}.pdf`, abstract: 'DOC TYPE: Deed' }));
+  const count = text => (text.match(/### Document \d+: deed/g) || []).length;
+  const ok = await run(docs, text => count(text) > 2);
+  assert.equal(ok.outcome, SEGMENT);
+  assert.match(ok.inputs.at(-1), /### Merged \(Documents 1-2\)[\s\S]*### Merged \(Documents 3-4\)/);
+  const stuck = await run(docs, () => true);
+  assert.match(String(stuck.outcome), /Output truncated/);
+  assert.ok(stuck.inputs.length <= 8, `${stuck.inputs.length} calls`);
+  let calls = 0;
+  const merging = await run(docs, text => {
+    if (++calls > 40) throw new Error('endless paid calls');
+    return count(text) > 2 || text.includes('### Merged');
+  });
+  assert.match(String(merging.outcome), /Output truncated/);
+  assert.ok(merging.inputs.length <= 4, `${merging.inputs.length} calls`);
+});
+
+test('follow-up limits stay small even with a very long list', async () => {
+  const { buildFollowupMessages } = await import('../api/_lib/synthesis.js');
+  const result = { warnings: Array.from({ length: 300 }, (_, i) => `warning ${i} ${'x'.repeat(800)}`), failedDocuments: [{ filename: 'release.pdf' }] };
+  const { messages } = buildFollowupMessages({ question: 'Is it released?', finalTitleOpinion: 'opinion', result });
+  assert.ok(messages[0].content.length < 25_000, `${messages[0].content.length}`);
+  assert.match(messages[0].content, /release\.pdf[\s\S]*list cut short/);
+});
+
+test('a summary that multiplies out a stated fraction is not flagged', async () => {
+  const { validateAbstractQuality } = await import('../public/ocr-accuracy.js');
+  const source = 'John Smith to Mary Jones, an undivided 1/2 of 1/8 mineral interest in Section 14, Block 5, dated March 3, 1950, recorded Volume 12, Page 34.';
+  const reasons = fraction => validateAbstractQuality(deedAbstract(fraction), { documentText: source, textCoverage: 'full' }).reasons;
+  assert.ok(!reasons('1/16').includes('fraction_mismatch'));
+  assert.ok(reasons('1/6').includes('fraction_mismatch'));
+});
+
+test('an opinion that contradicts a document is saved as complete with a warning', async () => {
+  const { id } = await seedJob([{ name: 'a.pdf', chunks: [{ text: 'DOC TYPE: Deed\nRECORDING REF: Vol 5, Page 77' }] }]);
+  await processSynthesisJob(id, { store, modelClient: async () => reply(opinionCiting(1)) });
+  const { status, warnings } = await store.getJobResult(id);
+  assert.equal(status, 'complete');
+  assert.deepEqual(warnings, ['The opinion may contradict these documents, so check them by hand: a.pdf (Doc 1): recording reference.']);
+  const app = loadIndex({ fetchImpl: offline });
+  app.ctx.SAVED = { warnings };
+  assert.match(app.run('rdCompletenessNotices({}, SAVED).map(n => n.text).join(" ")'), /may contradict these documents.*a\.pdf/);
+});
+
+test('a file name containing "truncated" does not hide the warning about it', () => {
+  const app = loadIndex({ fetchImpl: offline });
+  const lead = 'The opinion never cites these documents, so check them by hand: truncated-release.pdf (Doc 2).';
+  app.ctx.SAVED = { warnings: [lead, 'Title opinion was truncated at the output limit'] };
+  const notices = JSON.parse(app.run('JSON.stringify(rdCompletenessNotices({}, SAVED))'));
+  assert.ok(notices.some(n => n.text === lead));
+  assert.ok(notices.some(n => n.kind === 'truncated_opinion'));
+});
+
 const twoPartsFailed = { name: 'long.pdf', chunks: [{ text: 'DOC TYPE: Deed\nGRANTOR: OLD READING' }, { fail: true }, { fail: true }] };
 const homeCounts = tab => {
   const { job } = tab.app.run('latestTitleOpinion()').exportContext;
@@ -1462,6 +2043,141 @@ test('retrying importContinuationAbstracts skips copying blobs for already-carri
     if (previous === undefined) delete globalThis.__TITLE_ANALYZER_OBJECT_COPIER__;
     else globalThis.__TITLE_ANALYZER_OBJECT_COPIER__ = previous;
   }
+});
+
+test('saveJobResult catches carried zero-chunk and blank-abstract unread documents', async () => {
+  // Zero-chunk unread document carried from an earlier job.
+  const source = await store.createJob({ subjectTract: 'SE/4 Section 14', contextNotes: '', totalDocuments: 1 });
+  const unreadChecksum = 'a'.repeat(64);
+  await store.createDocument(source.id, {
+    originalFilename: 'never-read.pdf', mediaType: 'application/pdf', sizeBytes: 10,
+    fingerprint: 'never-read.pdf', checksumSha256: unreadChecksum, uploadStatus: 'uploaded',
+  });
+  await db.query("UPDATE analysis_jobs SET status = 'partial_failed' WHERE id = $1", [source.id]);
+  const target = await store.createJob({ subjectTract: 'SE/4 Section 14', contextNotes: '', totalDocuments: 1 });
+  const good = await addDocuments(target.id, goodDocs(1));
+  await store.importContinuationAbstracts(target.id, source.id, { newDocuments: 1 });
+  await store.finalizeUploads(target.id);
+  await readChunks(target.id, good);
+
+  const saved = await store.saveJobResult(target.id, {
+    status: 'complete', finalTitleOpinion: opinionCiting(1), synthesisDriver: 'browser',
+  });
+  assert.equal(saved.status, 'partial_failed');
+  assert.ok(saved.failedDocuments.some(d => d.originalFilename === 'never-read.pdf'));
+
+  // Byte-identical replacement with chunks lets the job complete.
+  const replaced = await store.createJob({ subjectTract: 'SE/4 Section 14', contextNotes: '', totalDocuments: 1 });
+  const replacedDoc = await store.createDocument(replaced.id, {
+    originalFilename: 'never-read.pdf', mediaType: 'application/pdf', sizeBytes: 10,
+    fingerprint: 'replacement.pdf', checksumSha256: unreadChecksum, uploadStatus: 'uploaded',
+  });
+  const replacedChunk = await store.createChunk(replaced.id, replacedDoc.id, {
+    chunkOrder: 0, originalFilename: 'never-read.pdf', mediaType: 'application/pdf', sizeBytes: 10,
+    fingerprint: 'replacement.pdf:0', checksumSha256: unreadChecksum, uploadStatus: 'uploaded',
+  });
+  await store.updateChunk(replaced.id, replacedChunk.id, { uploadStatus: 'uploaded', blobKey: replacedChunk.blobKey, blobUrl: `gs://bucket/${replacedChunk.blobKey}` });
+  await store.importContinuationAbstracts(replaced.id, source.id, { newDocuments: 1 });
+  await store.finalizeUploads(replaced.id);
+  await readChunks(replaced.id, [{ chunk: replacedChunk, spec: { text: 'DOC TYPE: Deed\nGRANTOR: A' } }]);
+  const okSaved = await store.saveJobResult(replaced.id, {
+    status: 'complete', finalTitleOpinion: opinionCiting(1), synthesisDriver: 'browser',
+  });
+  assert.equal(okSaved.status, 'complete');
+
+  // Whitespace-only abstract is also treated as unread.
+  const blank = await seedJob([{ name: 'blank.pdf', chunks: [{ text: '   \n\t  ' }] }]);
+  const blankSaved = await store.saveJobResult(blank.id, {
+    status: 'complete', finalTitleOpinion: opinionCiting(1), synthesisDriver: 'browser',
+  });
+  assert.equal(blankSaved.status, 'partial_failed');
+  assert.ok(blankSaved.failedDocuments.some(d => d.originalFilename === 'blank.pdf'));
+});
+
+test('single-pass Rebuild re-runs the model while multi-segment Rebuild preserves completed segments', async () => {
+  const { id } = await seedJob(goodDocs(2));
+  let calls = 0;
+  await processSynthesisJob(id, {
+    store,
+    modelClient: async () => { calls += 1; return reply(opinionCiting(1)); },
+  });
+  assert.equal(calls, 1);
+  assert.equal((await store.getJob(id)).status, 'partial_failed');
+
+  await enqueueSynthesisJob(id, { store, rebuild: true });
+  await processSynthesisJob(id, {
+    store,
+    modelClient: async () => { calls += 1; return reply(opinionCiting(1, 2)); },
+  });
+  assert.equal(calls, 2, 'single-pass rebuild must reset segment 0 and invoke the model again');
+  assert.equal((await store.getJob(id)).status, 'complete');
+
+  // Multi-segment rebuild must keep completed segments and only re-run the final merge.
+  const multi = await seedJob(goodDocs(4));
+  let segmentCalls = 0;
+  let mergeCalls = 0;
+  const multiOpts = {
+    store,
+    config: { chunkSize: 2, bulkJobMinAbstracts: 1, largeJobMultiSegment: true },
+    modelClient: async request => {
+      if (request.system === PARTIAL_SYNTHESIS_PROMPT) { segmentCalls += 1; return reply(SEGMENT); }
+      mergeCalls += 1;
+      return reply(mergeCalls === 1 ? opinionCiting(1, 2) : opinionCiting(1, 2, 3, 4));
+    },
+  };
+  await processSynthesisJob(multi.id, multiOpts);
+  assert.deepEqual([segmentCalls, mergeCalls, (await store.getJob(multi.id)).status], [2, 1, 'partial_failed']);
+
+  await enqueueSynthesisJob(multi.id, { store, rebuild: true, config: multiOpts.config });
+  await processSynthesisJob(multi.id, multiOpts);
+  assert.deepEqual([segmentCalls, mergeCalls, (await store.getJob(multi.id)).status], [2, 2, 'complete']);
+});
+
+test('opinion checks catch plural unknown citations, repeated fractions, estate separation, and swapped surnames', () => {
+  const { opinionConflictWarnings } = globalThis.TitleOpinionChecks;
+  const check = (abstracts, opinion) => opinionConflictWarnings(abstracts, opinion).join(' ');
+
+  // Unknown citation in a plural list.
+  const oneDoc = [{ docNumber: 1, filename: 'a.pdf', abstract: 'DOC TYPE: Deed\nGRANTOR: Alice' }];
+  assert.match(check(oneDoc, 'See Docs 1 and 99.'), /Doc 99/);
+
+  // Repeated fractions across split PDFs vs genuinely ambiguous vs non-numeric tail.
+  const table = (grantor, interest) => `## CHAIN OF TITLE\n| Grantor | Interest | Recording Ref |\n|---|---|---|\n| ${grantor} | ${interest} | Vol 1, Pg 1 (Doc 1) |\n`;
+  const splitSame = [{ docNumber: 1, filename: 'split.pdf', abstract: 'DOC TYPE: Deed\nGRANTOR: Alice\nFRACTION CONVEYED: 1/8; 1/8' }];
+  assert.match(check(splitSame, table('Alice', '1/4')), /interest conveyed/);
+  assert.equal(check(splitSame, table('Alice', '1/8')), '');
+  const splitDiff = [{ docNumber: 1, filename: 'split.pdf', abstract: 'DOC TYPE: Deed\nGRANTOR: Alice\nFRACTION CONVEYED: 1/8; 1/4' }];
+  assert.equal(check(splitDiff, table('Alice', '1/2')), '');
+  const surfaceNote = [{ docNumber: 1, filename: 'surf.pdf', abstract: 'DOC TYPE: Deed\nGRANTOR: Alice\nFRACTION CONVEYED: 0% mineral interest; surface only' }];
+  assert.match(check(surfaceNote, table('Alice', '1/4 mineral')), /interest conveyed/);
+
+  // Surface share vs mineral fraction should not falsely conflict; royalty-to-mineral still warns.
+  const mixedEstate = [{ docNumber: 1, filename: 'mixed.pdf', abstract: 'DOC TYPE: Deed\nGRANTOR: Alice\nFRACTION CONVEYED: 1/8 of the minerals' }];
+  assert.equal(check(mixedEstate, table('Alice', '100% surface')), '');
+  const royaltyDeed = [{ docNumber: 1, filename: 'roy.pdf', abstract: 'DOC TYPE: Royalty Deed\nGRANTOR: Alice\nFRACTION CONVEYED: 1/8' }];
+  assert.match(check(royaltyDeed, table('Alice', '1/8 mineral')), /interest conveyed/);
+
+  // Swapped surnames caught while valid forms still pass.
+  const coGrantors = [{ docNumber: 1, filename: 'co.pdf', abstract: 'DOC TYPE: Deed\nGRANTOR: John Smith and Mary Jones' }];
+  assert.match(check(coGrantors, table('John Jones and Mary Smith', '')), /grantor/);
+  assert.equal(check(coGrantors, table('Smith, John and M. Jones', '')), '');
+  assert.equal(check(coGrantors, table('John A. Smith and Mary Jones', '')), '');
+});
+
+test('runModelAbstraction treats model_context_window_exceeded as output_truncated', async () => {
+  await assert.rejects(
+    () => runModelAbstraction({
+      messages: [{ role: 'user', content: 'hi' }],
+      model: 'claude-sonnet-5-6',
+      maxTokens: 1000,
+      payloadBytes: 10,
+      options: {
+        escalationEnabled: false,
+        modelClient: async () => ({ text: 'partial', model: 'claude-sonnet-5-6', stopReason: 'model_context_window_exceeded', usage: {} }),
+      },
+    }),
+    err => err.code === 'output_truncated' && /model_context_window_exceeded/.test(err.message),
+  );
 });
 
 // --- run ---

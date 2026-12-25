@@ -11,7 +11,7 @@ const isSynthesisCall = call => call.model.startsWith('claude');
 const errorText = app => app.getEl('errorBox').innerHTML.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
 
 function geminiOrSonnetReply(geminiText) {
-  return body => (body.model.startsWith('gemini') ? geminiText : '## FINAL OWNERSHIP DETERMINATION\nBob.');
+  return body => (body.model.startsWith('gemini') ? geminiText : '## FINAL OWNERSHIP DETERMINATION\nBob (Docs 1, 2).');
 }
 
 test('finding 1: a batch answer missing a DOCUMENT label fails loudly instead of giving the file another document\'s facts', async () => {
@@ -261,7 +261,7 @@ function truncatingAnalyze(truncate) {
     const geminiCall = calls.filter(model => model.startsWith('gemini')).length;
     const text = body.model.startsWith('gemini')
       ? `DOCUMENT #${Math.max(1, geminiCall - 1)}:\nDOC TYPE: Deed\nGRANTOR: Grantor ${geminiCall}\n`
-      : '## FINAL OWNERSHIP DETERMINATION\nBob owns an undivided 1/';
+      : '## FINAL OWNERSHIP DETERMINATION\nDocs 1, 2: Bob owns an undivided 1/';
     return jsonResponse(200, { content: [{ type: 'text', text }], stop_reason: truncate(body.model, geminiCall) ? 'max_tokens' : 'end_turn' });
   };
   return { calls, synthesisInputs, hooks: { ...browserOnlyStorage, 'POST /api/analyze': hook } };
@@ -801,8 +801,8 @@ test('priority 7: home re-read checks the durable status before processing flagg
         : body.messages[0].content.map(b => b.text || '').join('\n');
       assert.match(text, /Clean PNG abstract to Alice/);
       return synthesisPass === 1
-        ? '## FINAL OWNERSHIP DETERMINATION\nInitial uncertain lease.'
-        : '## FINAL OWNERSHIP DETERMINATION\nUpdated Carol Vol. 42, Page 109.';
+        ? '## FINAL OWNERSHIP DETERMINATION\nInitial uncertain lease (Docs 1, 2).'
+        : '## FINAL OWNERSHIP DETERMINATION\nUpdated Carol Vol. 42, Page 109 (Docs 1, 2).';
     },
   });
   const app = loadIndex({ fetchImpl: server.fetch });

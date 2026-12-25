@@ -236,7 +236,24 @@ async function invokeOpenRouterModelStream(request, options = {}) {
   }
 }
 
+const FINISHED_STOP_REASONS = new Set([
+  'end_turn', 'stop', 'stop_sequence', 'max_tokens', 'length', 'model_context_window_exceeded',
+]);
+
 export async function invokeModel(request, options = {}) {
+  const result = await invokeProviderModel(request, options);
+  const stopReason = result?.stopReason;
+  if (stopReason && !FINISHED_STOP_REASONS.has(String(stopReason).toLowerCase())) {
+    const error = new Error(`The model stopped before finishing (${stopReason}).`);
+    error.status = 502;
+    // The same request would be refused again, so it is not retried.
+    if (/refus|safety|recitation|blocklist|prohibited|spii|content_filter/i.test(stopReason)) error.code = 'model_refused';
+    throw error;
+  }
+  return result;
+}
+
+async function invokeProviderModel(request, options = {}) {
   const model = request?.model;
   if (!model) {
     const error = new Error('Model is required.');

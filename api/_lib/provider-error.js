@@ -1,7 +1,7 @@
 const PAYLOAD_TOO_LARGE = /too large|request payload|payload size|request entity|prompt is too long|maximum context length|exceeds the maximum number of tokens/i;
 
 export function classifyProviderError(err) {
-  if (err?.code === 'output_truncated') return 'output_truncated';
+  if (err?.code === 'output_truncated' || err?.code === 'model_refused') return err.code;
   const status = Number(err?.status || err?.statusCode || err?.response?.status || 0);
   const message = String(err?.message || err || '');
   if (err?.code === 'missing_api_key' || status === 401 || status === 403) return 'auth_error';
