@@ -910,13 +910,13 @@ export async function runChunkEscalation({
       ...(escalationMediaResolution ? { mediaResolution: escalationMediaResolution } : {}),
     });
     const usage = extractUsage(escalatedResponse?.usage);
-    if (escalatedResponse?.stopReason === 'max_tokens') {
+    if (isTruncatedStopReason(escalatedResponse?.stopReason)) {
       logEscalationFailure({
         chunk,
         model: escalationModel,
         reasons,
         errorType: 'output_truncated',
-        message: 'Escalated model output was truncated at the token limit (max_tokens).',
+        message: `Escalated model output was truncated at the token limit (${escalatedResponse.stopReason}).`,
       });
       return {
         ok: false,
@@ -970,6 +970,8 @@ export async function runChunkEscalation({
   }
 }
 
+const isTruncatedStopReason = stopReason => stopReason === 'max_tokens' || stopReason === 'model_context_window_exceeded';
+
 export async function runModelAbstraction({
   messages,
   model,
@@ -1007,7 +1009,7 @@ export async function runModelAbstraction({
     ...(schemaForModel ? { responseSchema: schemaForModel } : {}),
     ...(mediaResolutionForModel ? { mediaResolution: mediaResolutionForModel } : {}),
   });
-  if (schemaForModel === SOLO_ABSTRACT_RESPONSE_SCHEMA && response?.stopReason !== 'max_tokens') {
+  if (schemaForModel === SOLO_ABSTRACT_RESPONSE_SCHEMA && !isTruncatedStopReason(response?.stopReason)) {
     response = { ...response, text: formatSoloStructuredAbstract(response.text) };
   }
   let usage = extractUsage(response.usage);
@@ -1069,13 +1071,13 @@ export async function runModelAbstraction({
           ...(escalationMediaResolution ? { mediaResolution: escalationMediaResolution } : {}),
         });
         usage = addUsage(usage, extractUsage(escalatedResponse.usage));
-        if (escalatedResponse?.stopReason === 'max_tokens') {
+        if (isTruncatedStopReason(escalatedResponse?.stopReason)) {
           logEscalationFailure({
             chunk,
             model: escalationModel,
             reasons: assessment.reasons,
             errorType: 'output_truncated',
-            message: 'Escalated model output was truncated at the token limit (max_tokens).',
+            message: `Escalated model output was truncated at the token limit (${escalatedResponse.stopReason}).`,
           });
           response = escalatedResponse;
           escalated = true;
@@ -1103,8 +1105,8 @@ export async function runModelAbstraction({
       }
     }
   }
-  if (response.stopReason === 'max_tokens') {
-    const err = new Error('Model output was truncated at the token limit (max_tokens).');
+  if (isTruncatedStopReason(response.stopReason)) {
+    const err = new Error(`Model output was truncated at the token limit (${response.stopReason}).`);
     err.code = 'output_truncated';
     throw err;
   }

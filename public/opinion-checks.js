@@ -156,30 +156,43 @@ globalThis.TitleOpinionChecks = (() => {
     return short.slice(long.length === short.length ? i + 1 : i) === long.slice(i + 1);
   }
 
+  function partyMatches(words, party) {
+    const strange = words.filter(word => !party.some(other => sameWord(word, other)));
+    if (strange.length === words.length || strange.length > 1) return false;
+    if (!words.some(word => word.length > 2 && party.some(other => other.length > 2 && sameWord(word, other)))) return false;
+    if (!strange.length) return true;
+    return !party.some(other => !words.some(word => sameWord(word, other)));
+  }
+
   function partyConflict(cell, source) {
     if (UNREADABLE.test(cell) || UNREADABLE.test(source)) return false;
     const known = parties(source);
-    const pool = known.flat();
-    if (!pool.length) return false;
-    return parties(cell).some(words => {
-      const strange = words.filter(word => !pool.some(other => sameWord(word, other)));
-      if (strange.length === words.length || strange.length > 1) return true;
-      if (!words.some(word => word.length > 2 && pool.some(other => other.length > 2 && sameWord(word, other)))) return true;
-      if (!strange.length) return false;
-      // One unknown word is a different person when the closest source party has a name the row does not.
-      const matched = party => words.filter(word => party.some(other => sameWord(word, other))).length;
-      const closest = known.reduce((best, party) => (matched(party) > matched(best) ? party : best));
-      return closest.some(other => !words.some(word => sameWord(word, other)));
-    });
+    if (!known.length) return false;
+    return parties(cell).some(words => !known.some(party => partyMatches(words, party)));
   }
 
   const WORD_NUMBERS = { one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9 };
   const WORD_PARTS = { half: 2, third: 3, fourth: 4, quarter: 4, fifth: 5, sixth: 6, seventh: 7, eighth: 8, ninth: 9, tenth: 10, twelfth: 12, sixteenth: 16, thirtysecond: 32, sixtyfourth: 64 };
   const VALUE = /(\d{1,7}(?:,\d{3})*)\s?\/\s?(\d{1,7}(?:,\d{3})*)(?:ths?|nds?|rds?|sts?)?(?![\d/])|(\d{1,3}(?:\.\d{1,8})?)\s?%|\b(one|two|three|four|five|six|seven|eight|nine)[ -](half|third|fourth|quarter|fifth|sixth|seventh|eighth|ninth|tenth|twelfth|sixteenth|thirty-second|sixty-fourth)s?\b/gi;
 
+  const HAS_VALUE = new RegExp(VALUE.source, 'i');
+
   // The interest a phrase states: "1/2 of 1/8" and "1/2 x 1/8 = 1/16" are both 0.0625. Null when it is not one clear number.
   function statedInterest(text) {
-    const phrase = text.slice(0, 600);
+    if (String(text || '').includes(';')) {
+      const parts = String(text).split(';').map(part => part.trim()).filter(part => part && HAS_VALUE.test(part));
+      if (!parts.length) return null;
+      if (parts.length > 1) {
+        const parsed = parts.map(statedInterest);
+        if (parsed.some(item => !item || !item.consistent)) return null;
+        const first = parsed[0].value;
+        return parsed.every(item => Math.abs(item.value - first) < 5e-4 * Math.max(first, 0.02))
+          ? { value: first, consistent: true }
+          : null;
+      }
+      return statedInterest(parts[0]);
+    }
+    const phrase = String(text || '').slice(0, 600);
     const found = [...phrase.matchAll(VALUE)].map(m => ({
       start: m.index,
       end: m.index + m[0].length,
@@ -243,7 +256,8 @@ globalThis.TitleOpinionChecks = (() => {
     if (row && !row.consistent) return true;
     if (/\broyalty deed\b/i.test(fields.type) && /\bminerals?\b|\bmi\b/i.test(cell) && !ROYALTY.test(cell)) return true;
     if (!source || !source.consistent || !row) return false;
-    if (row.value === 0 && (instrumentKind(fields.type) !== 'deed' || estateOf(cell) !== estateOf(fields.fraction))) return false;
+    if (estateOf(cell) !== estateOf(fields.fraction)) return false;
+    if (row.value === 0 && instrumentKind(fields.type) !== 'deed') return false;
     if (Math.abs(row.value - source.value) < 5e-4 * Math.max(source.value, 0.02)) return false;
     // "All, less a reserved 1/4" may be shown as 3/4.
     const reserved = UNREADABLE.test(fields.reservations) ? null : statedInterest(fields.reservations);
@@ -316,7 +330,7 @@ globalThis.TitleOpinionChecks = (() => {
       if (found.length) conflicts.set(number, new Set([...(conflicts.get(number) || []), ...found]));
     }
     const contradicted = [...conflicts].map(([number, found]) => `${label(documents.get(number))}: ${[...found].join(' and ')}`);
-    const unknown = [...unstyled(opinion).matchAll(new RegExp(String.raw`\bDocs?\.?\s*#?\s*${NUMBER}`, 'gi'))].map(m => Number(m[1])).filter(number => !documents.has(number));
+    const unknown = [...citedDocumentNumbers(opinion)].filter(number => !documents.has(number));
     return [
       ...listWarnings('The opinion may contradict these documents, so check them by hand: ', contradicted),
       ...listWarnings('The opinion cites documents that are not in this job: ', [...new Set(unknown)].map(number => `Doc ${number}`)),
