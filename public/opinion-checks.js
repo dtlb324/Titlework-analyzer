@@ -95,7 +95,7 @@ globalThis.TitleOpinionChecks = (() => {
     for (const rawLine of value.replace(/\r\n?/g, '\n').split('\n')) {
       const line = rawLine.trim();
       if (!line || /^```/.test(line)) continue;
-      if (/^DOCUMENT\s*#\d+(?:\s*\([^)]*\))?\s*:?/i.test(line) || /^\[[^\]]+\]$/.test(line)) {
+      if (/^DOCUMENT\s*#\d+(?:\s*\([^)]*\))?\s*:?/i.test(line) || (/^\[[^\]]+\]$/.test(line) && !UNREADABLE_MARK.test(line))) {
         field = null;
         continue;
       }

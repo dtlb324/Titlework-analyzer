@@ -714,7 +714,7 @@ export function hasKeyIllegibleMarker(text) {
   for (const rawLine of value.replace(/\r\n?/g, '\n').split('\n')) {
     const trimmed = rawLine.trim();
     if (!trimmed || /^```/.test(trimmed)) continue;
-    if (/^DOCUMENT\s*#\d+(?:\s*\([^)]*\))?\s*:?/i.test(trimmed) || /^\[[^\]]+\]$/.test(trimmed)) {
+    if (/^DOCUMENT\s*#\d+(?:\s*\([^)]*\))?\s*:?/i.test(trimmed) || (/^\[[^\]]+\]$/.test(trimmed) && !ILLEGIBLE_MARKER_RE.test(trimmed))) {
       currentField = null;
       continue;
     }

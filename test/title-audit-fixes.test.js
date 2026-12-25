@@ -2143,6 +2143,7 @@ test('unreadable key details are found the same way everywhere', async () => {
     [`GRANTOR: ${MARK}\nRECORDING REF: Vol ${MARK}\nLEGAL DESC: Section 1\n${MARK} acres`, ['grantor', 'recording reference', 'legal description']],
     [`**GRANTEE:** [ILLEGIBLE — VERIFY MANUALLY]\r\nDATE EXECUTED: 1950`, ['grantee']],
     [`[deed.pdf (pp 1-50)]\nGRANTOR: A\n[deed.pdf (pp 51-60)]\nGRANTOR: ${MARK}`, ['grantor']],
+    [`GRANTOR:\n[${MARK}]\nGRANTEE: B`, ['grantor']],
     [`GRANTOR: A\nISSUES: notary seal ${MARK}`, []],
     [`GRANTOR: A\n[deed.pdf (pp 51-60)]\n${MARK}`, []],
     [`Instrument: Deed\nDate: ${MARK}`, ['details']],
@@ -2152,6 +2153,34 @@ test('unreadable key details are found the same way everywhere', async () => {
     app.ctx.TEXT = text;
     assert.deepEqual([hasKeyIllegibleMarker(text), app.run('hasKeyIllegibleMarker(TEXT)')], [expected.length > 0, expected.length > 0], text);
   }
+});
+
+test('the home page shows the warnings of the opinion on screen', async () => {
+  const tab = await openInTab([goodDocs(1)[0], failing('gone.pdf')]);
+  tab.app.ctx.abstractPdfAsHighDpiImages = async () => ({ abstract: UNREADABLE_GRANTOR });
+  await rereadOnJobPage(tab, tab.id);
+  const shown = homeHtml(tab);
+  assert.equal(shown.split(`${UNREADABLE_LEAD}gone.pdf (Doc 2): grantor.`).length, 2, 'shown once');
+  assert.ok(shown.indexOf('This result may be incomplete') < shown.indexOf('Executive summary'), 'above the opinion');
+  assert.ok(shown.includes('Documents analyzed: 2 of 2'));
+  assert.doesNotMatch(shown, /id="rdIncompleteTitle"/, 'the job page uses that ID in the same document');
+  tab.app.run("latestTitleOpinion().exportContext.result.warnings = ['The opinion may contradict these documents, so check them by hand: a<b>.pdf (Doc 1): date.']");
+  assert.ok(homeHtml(tab).includes('a&lt;b&gt;.pdf (Doc 1): date.'));
+  await addNewPdf(tab);
+  assert.equal(homeHtml(tab).split('This result may be incomplete').length, 2, 'only the newest opinion carries warnings');
+  tab.app.run("Object.assign(latestTitleOpinion().exportContext, { job: { status: 'complete', totalDocuments: 3, completedDocuments: 3, failedDocuments: 0 }, result: { warnings: [], failedDocuments: [] } })");
+  assert.doesNotMatch(homeHtml(tab), /This result may be incomplete/);
+});
+
+test('a warning above an opinion does not replace its label in the PDF', () => {
+  const app = loadIndex({ fetchImpl: offline });
+  const has = name => ({ contains: value => value === name });
+  const root = {};
+  const question = { parentElement: root, classList: has('q-card'), textContent: 'Added 1 more document(s)' };
+  const notice = { parentElement: root, classList: has('rd-incomplete'), textContent: 'This result may be incomplete', previousElementSibling: question };
+  app.ctx.ROOT = root;
+  app.ctx.CARD = { parentElement: root, classList: has('analysis-card'), previousElementSibling: notice };
+  assert.equal(app.run('pdfCardLabel(CARD, ROOT)'), 'Added 1 more document(s)');
 });
 
 test('the page shows the unreadable-details warning whatever the file is called', () => {
@@ -2188,6 +2217,49 @@ test('an answer that arrives after a re-read replaced its opinion is marked', as
   await askOnHomePage(tab, 'Who owns it?', async () => { await rereadOnJobPage(tab, tab.id); return 'LATE ANSWER'; });
   assert.match(homeHtml(tab), OLD_ANSWER_NOTE);
 });
+
+test('an answer the browser writes from the new opinion is not marked as old', async () => {
+  const tab = await openInTab([BLURRED, failing('gone.pdf'), goodDocs(1)[0]]);
+  let prompt = '';
+  tab.app.ctx.callBackend = async messages => { prompt = messages[0].content; return 'FALLBACK ANSWER'; };
+  tab.app.ctx.askServerFollowup = async () => { await rereadOnJobPage(tab, tab.id); throw Object.assign(new Error('unavailable'), { status: 503 }); };
+  await tab.app.ctx.askFollowup('Who owns it?');
+  assert.ok(!prompt.includes('FIRST OPINION'), 'the fallback answers from the new opinion');
+  assert.doesNotMatch(homeHtml(tab), OLD_ANSWER_NOTE);
+  assert.ok(tab.app.run("conversationHistory.push({ role: 'user', content: 'Next?', kind: 'followup' }), buildFollowupMessages('Next?')[0].content").includes('FALLBACK ANSWER'));
+});
+
+test('an answer that arrives after documents were added stays with its question', async () => {
+  const tab = await openInTab(goodDocs(2));
+  await askOnHomePage(tab, 'Who owns it?', async () => { await addNewPdf(tab); return 'LATE ANSWER'; });
+  const kinds = tab.app.run('JSON.stringify(conversationHistory.slice(1).map(m => m.kind))');
+  assert.equal(kinds, JSON.stringify(['title-opinion', 'followup', 'followup', 'analysis-input', 'title-opinion']));
+  assert.ok(homeHtml(tab).indexOf('LATE ANSWER') < homeHtml(tab).indexOf('Added 1 more document(s)'));
+});
+
+for (const [route, reread] of [
+  ['home page', tab => tab.app.run('rereadFlaggedPdfsAsHighDpi()')],
+  ['job page', tab => rereadOnJobPage(tab, tab.app.run('latestTitleOpinion().exportContext.job.id'))],
+]) {
+  for (const settled of ['answered', 'failed']) {
+    test(`a ${route} re-read replaces the right opinion when an earlier question is ${settled} meanwhile`, async () => {
+      const tab = await openInTab([BLURRED, failing('gone.pdf'), goodDocs(1)[0]]);
+      let settle;
+      const waiting = new Promise((resolve, reject) => { settle = () => settled === 'answered' ? resolve('LATE ANSWER') : reject(new Error('timed out')); });
+      const asked = askOnHomePage(tab, 'Who owns it?', () => waiting);
+      await addNewPdf(tab);
+      const before = tab.app.run('latestTitleOpinion()');
+      const reopen = tab.app.ctx.reopenJobForBrowserResult;
+      let reopened = 0;
+      tab.app.ctx.reopenJobForBrowserResult = async (...args) => { reopened++; settle(); await asked; return reopen(...args); };
+      await reread(tab);
+      assert.equal(reopened, 1);
+      assert.notEqual(tab.app.run('latestTitleOpinion()'), before);
+      assert.deepEqual(JSON.parse(tab.app.run('JSON.stringify(conversationHistory.map(m => m.kind))')).slice(1),
+        ['title-opinion', ...(settled === 'answered' ? ['followup', 'followup'] : []), 'analysis-input', 'title-opinion']);
+    });
+  }
+}
 
 test('answers above an opinion that added documents are not marked', async () => {
   const tab = await openInTab(goodDocs(2));

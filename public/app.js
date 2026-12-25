@@ -2908,10 +2908,10 @@ function rdDocumentsAnalyzedLine(job, result = null) {
   return `Documents analyzed: ${Math.max(0, done - lost)} of ${total}`;
 }
 
-function rdNoticeBlock(notices, docsLine) {
+function rdNoticeBlock(notices, docsLine, titleId = 'rdIncompleteTitle') {
   if (!notices.length) return '';
-  return `<section class="rd-incomplete" aria-labelledby="rdIncompleteTitle">
-    <div class="rd-incomplete-head">${RD_ICON.alert}<h3 id="rdIncompleteTitle">This result may be incomplete</h3>${docsLine ? `<span class="rd-incomplete-docs">${esc(docsLine)}</span>` : ''}</div>
+  return `<section class="rd-incomplete" aria-labelledby="${titleId}">
+    <div class="rd-incomplete-head">${RD_ICON.alert}<h3 id="${titleId}">This result may be incomplete</h3>${docsLine ? `<span class="rd-incomplete-docs">${esc(docsLine)}</span>` : ''}</div>
     <ul>${notices.map(n => `<li>${esc(n.text)}${n.code ? ` <details class="rd-codes"><summary>Details</summary><code>${esc(n.code)}</code></details>` : ''}</li>`).join('')}</ul>
   </section>`;
 }
@@ -6159,13 +6159,10 @@ async function rereadFlaggedPdfsAsHighDpi() {
       updateProgress(92, status, null);
     }, run);
     if (isAnalysisCanceled(run)) return;
-    const opinionIdx = conversationHistory
-      .map((m, i) => (m.role === 'assistant' && (m.kind === 'title-opinion' || i === 1) ? i : -1))
-      .filter(i => i >= 0)
-      .pop();
-    const priorExport = opinionIdx >= 0 ? conversationHistory[opinionIdx]?.exportContext : null;
+    const priorOpinion = conversationHistory.findLast((m, i) => m.role === 'assistant' && (m.kind === 'title-opinion' || i === 1));
+    const priorExport = priorOpinion?.exportContext || null;
     // Documents only left out of the earlier opinion were read, so this new opinion covers them.
-    const priorFailedDocs = markPartlyRead(unreadInOpinion(conversationHistory[opinionIdx]), documentAbstracts);
+    const priorFailedDocs = markPartlyRead(unreadInOpinion(priorOpinion), documentAbstracts);
     const priorWarnings = Array.isArray(priorExport?.result?.warnings)
       // The checks below run again on the new opinion.
       ? priorExport.result.warnings.filter(w => !String(w).startsWith('synthesis_driver:') && !DOCUMENT_CHECK_WARNING.test(String(w)))
@@ -6208,8 +6205,10 @@ async function rereadFlaggedPdfsAsHighDpi() {
       ctx,
       `Below are ${documentAbstracts.length} document abstracts. Synthesize into a complete title opinion.`
     );
-    if (opinionIdx > 0 && conversationHistory[opinionIdx - 1]?.role === 'user') {
-      conversationHistory[opinionIdx - 1].content = synthesisInput;
+    // A follow-up that finished meanwhile can have moved the opinion.
+    const replaceAt = conversationHistory.indexOf(priorOpinion);
+    if (replaceAt > 0 && conversationHistory[replaceAt - 1]?.role === 'user') {
+      conversationHistory[replaceAt - 1].content = synthesisInput;
     }
     const nextOpinionMsg = {
       role: 'assistant',
@@ -6218,7 +6217,7 @@ async function rereadFlaggedPdfsAsHighDpi() {
       sourceJobId: savedResultOk ? jobId : null,
       exportContext: homeRunExportContext(jobId, tract, totalDocs, completedDocs, missingDocsCount, { ...exportResult, status: savedResultOk ? exportResult.status : null }),
     };
-    if (opinionIdx >= 0) conversationHistory[opinionIdx] = nextOpinionMsg;
+    if (replaceAt >= 0) conversationHistory[replaceAt] = nextOpinionMsg;
     else conversationHistory.push(nextOpinionMsg);
     updateProgress(100, 'High-DPI re-read complete.', null);
     renderResults();
@@ -6321,8 +6320,8 @@ async function rereadJobPdfsAsHighDpi(job) {
     }
     sessionAbstractsByJob.set(job.id, mergedAbstracts.slice());
     sessionReadDocumentsByJob.set(job.id, readHere);
-    const homeOpinionIndex = conversationHistory.findLastIndex(m => m.role === 'assistant' && m.kind === 'title-opinion');
-    const onHomePage = conversationHistory[homeOpinionIndex]?.exportContext?.job?.id === job.id;
+    const homeOpinion = latestTitleOpinion();
+    const onHomePage = homeOpinion?.exportContext?.job?.id === job.id;
     if (onHomePage || isHomeRunJob(job.id)) {
       documentAbstracts = mergedAbstracts.slice();
     }
@@ -6359,7 +6358,9 @@ async function rereadJobPdfsAsHighDpi(job) {
     }
     const saved = countUnread(result.failedDocuments);
     await applyReopenedCounts(job.id, reopened, saved.completed, saved.failed, totalDocs);
-    if (onHomePage) {
+    // A follow-up that finished meanwhile can have moved the opinion.
+    const homeOpinionIndex = conversationHistory.indexOf(homeOpinion);
+    if (onHomePage && homeOpinionIndex >= 0) {
       // Otherwise the home page keeps the older opinion, and questions or added documents build on it.
       const question = conversationHistory[homeOpinionIndex - 1];
       if (question?.role === 'user' && question.kind === 'analysis-input') {
@@ -6968,9 +6969,11 @@ function askFollowup(questionOverride) {
 
 async function runFollowupTurn(q, history) {
   if (conversationHistory !== history) return;
-  const opinion = latestTitleOpinion();
-  const opinionHash = opinion ? rdHash(opinion.content) : null;
-  const question = { role: 'user', content: q, kind: 'followup', opinionHash, pending: true };
+  const currentOpinionHash = () => {
+    const opinion = latestTitleOpinion();
+    return opinion ? rdHash(opinion.content) : null;
+  };
+  const question = { role: 'user', content: q, kind: 'followup', opinionHash: currentOpinionHash(), pending: true };
   history.push(question);
   renderResults();
   try {
@@ -6989,6 +6992,8 @@ async function runFollowupTurn(q, history) {
       } catch (serverErr) {
         if (serverErr?.status === 503) {
           showError(`Server follow-up unavailable (${serverErr.message}); using browser fallback.`);
+          // A re-read may have replaced the opinion while the server was answering.
+          question.opinionHash = currentOpinionHash();
           reply = await callBackend(buildFollowupMessages(q), SYNTHESIS_PROMPT, {
             model: SYNTHESIS_MODEL,
             max_tokens: SYNTHESIS_MAX_TOKENS,
@@ -7018,7 +7023,8 @@ async function runFollowupTurn(q, history) {
       failures.push({ question: q, message: FOLLOWUP_EMPTY_MESSAGE });
       followupFailuresByHistory.set(history, failures);
     } else {
-      history.push({ role: 'assistant', content: reply, kind: 'followup', opinionHash });
+      // Documents may have been added meanwhile, so the end of the history can belong to a newer opinion.
+      history.splice(history.indexOf(question) + 1, 0, { role: 'assistant', content: reply, kind: 'followup', opinionHash: question.opinionHash });
     }
   } catch (e) {
     if (conversationHistory !== history) return;
@@ -7060,15 +7066,18 @@ function renderResults() {
   resultsEl.innerHTML = conversationHistory.map((m, i) => {
     if (m.role === 'assistant') {
       if (m.kind === 'title-opinion') opinionAbove = m.content;
+      let noticeHtml = '';
       if (i === latestOpinion) {
+        const { job, result } = m.exportContext || {};
+        if (job && result) noticeHtml = rdNoticeBlock(rdCompletenessNotices(job, result), rdDocumentsAnalyzedLine(job, result), 'homeIncompleteTitle');
         const parsed = parseTitleOpinion(m.content);
         if (parsed.ok) {
           const animate = rdShouldAnimate(`tab:${i}:${rdHash(m.content)}`);
           animateRoot = animateRoot || animate;
-          return renderResultsDashboard(parsed, m.content, { animate, askInputId: 'followupInput', rawOpen });
+          return noticeHtml + renderResultsDashboard(parsed, m.content, { animate, askInputId: 'followupInput', rawOpen });
         }
       }
-      return `<div class="analysis-card">
+      return `${noticeHtml}<div class="analysis-card">
         <div class="analysis-label">◈ Title Opinion Analysis</div>
         ${i === 1 ? '<div class="verify-note"><strong>⚠ Verify before relying on this:</strong> Cross-check every fact against the source documents. The AI may misread fractions or miss reservations. This is a research aid, not a legal opinion.</div>' : ''}
         <div class="ac">${md(m.content)}</div>
@@ -7736,7 +7745,8 @@ function pdfReadCard(acDiv) {
 function pdfCardLabel(card, root) {
   let top = card;
   while (top?.parentElement && top.parentElement !== root) top = top.parentElement;
-  const prev = top?.parentElement === root ? top.previousElementSibling : null;
+  let prev = top?.parentElement === root ? top.previousElementSibling : null;
+  if (prev?.classList?.contains('rd-incomplete')) prev = prev.previousElementSibling;
   const text = prev?.classList?.contains('q-card') ? String(prev.textContent || '').replace(/\s+/g, ' ').trim() : '';
   if (!text) return 'Updated Analysis';
   return text.length > 300 ? `${text.slice(0, 299)}…` : text;
