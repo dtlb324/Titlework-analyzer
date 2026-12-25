@@ -614,6 +614,7 @@ test('saveJobResult propagates storage failures and releases its merge lease', a
     };
     const save = postgresMethod('saveJobResult', {
       ensureSchema: async () => {}, sql, randomUUID: () => 'test',
+      BLANK_CHARACTERS: '\t\n\v\f\r ',
       JOB_RESULT_STATUSES: new Set(['complete', 'partial_failed', 'failed']),
       isValidStatusTransition, rowToJobResult: row => row,
     });

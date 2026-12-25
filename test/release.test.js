@@ -532,15 +532,16 @@ exit 0
 `);
   chmodSync(stub, 0o755);
   let runs = 0;
-  const run = (step, { ready = '', fail = '' } = {}) => {
+  const run = (step, { ready = '', fail = '', envExtra = {} } = {}) => {
     const log = join(dir, `calls-${runs += 1}`);
     writeFileSync(log, '');
     const result = spawnSync('bash', ['-c', workflowStepScript(workflow, step)], { encoding: 'utf8', env: {
       PATH: `${dir}:${process.env.PATH}`, STUB_LOG: log, STUB_READY: ready, STUB_FAIL: fail, GCP_PROJECT_ID: 'p', GCP_REGION: 'r',
       API_SERVICE: 'the-api', WORKER_SERVICE: 'the-worker', GCP_RUNTIME_SERVICE_ACCOUNT: '', GITHUB_REF_NAME: 'v9.9.9', GITHUB_SHA: 'abc',
-      IMAGE_DIGEST: 'sha256:abc', IMAGE_DIGEST_REF: 'image@sha256:abc',
+      IMAGE_DIGEST: 'sha256:abc', IMAGE_DIGEST_REF: 'image@sha256:abc', ...envExtra,
     } });
-    return { status: result.status, stderr: result.stderr, calls: readFileSync(log, 'utf8').trim().split('\n') };
+    const raw = readFileSync(log, 'utf8').trim();
+    return { status: result.status, stderr: result.stderr, calls: raw ? raw.split('\n') : [] };
   };
   try {
     for (const [step, service] of [['Deploy worker from immutable image', 'the-worker'], ['Deploy API from immutable image', 'the-api']]) {
@@ -556,12 +557,35 @@ exit 0
       const unknown = run(step, { fail: 'services list' });
       assert(unknown.status !== 0 && !unknown.calls.some(call => call.startsWith('run deploy')), 'Expected a failed lookup to stop the deploy');
     }
+    // Verify step parses worker.revision and api.revision into GITHUB_OUTPUT.
+    const nodeStub = join(dir, 'node');
+    const realNode = process.execPath;
+    writeFileSync(nodeStub, `#!/bin/bash
+if [[ "$1" == "scripts/verify-release.mjs" ]]; then
+  printf '{"ok":true,"worker":{"revision":"the-worker-00008-new"},"api":{"revision":"the-api-00008-new"}}\n'
+  exit 0
+fi
+exec "${realNode}" "$@"
+`);
+    chmodSync(nodeStub, 0o755);
+    const ghOutput = join(dir, 'github-output');
+    writeFileSync(ghOutput, '');
+    const verified = run('Verify production release', { envExtra: { GITHUB_OUTPUT: ghOutput } });
+    assert(verified.status === 0, `Expected verify step to pass: ${verified.stderr}`);
+    const outputs = Object.fromEntries(readFileSync(ghOutput, 'utf8').trim().split('\n').map(line => line.split('=')));
+    assert(outputs['worker-revision'] === 'the-worker-00008-new', `Unexpected worker revision: ${outputs['worker-revision']}`);
+    assert(outputs['api-revision'] === 'the-api-00008-new', `Unexpected api revision: ${outputs['api-revision']}`);
+
     const promote = 'Send traffic to the verified release';
-    const sent = run(promote);
+    const revEnv = { WORKER_REVISION: outputs['worker-revision'], API_REVISION: outputs['api-revision'] };
+    const sent = run(promote, { envExtra: revEnv });
     assert(sent.status === 0, `Expected promotion to pass: ${sent.stderr}`);
     assert(sent.calls.length === 2 && sent.calls[0].includes('update-traffic the-worker') && sent.calls[1].includes('update-traffic the-api'), `Unexpected promotion: ${sent.calls}`);
-    assert(sent.calls.every(call => call.includes('--to-latest')), 'Expected traffic to follow the latest revision again');
-    assert(run(promote, { fail: 'update-traffic the-worker' }).calls.length === 1, 'Expected the API not to move when the worker could not');
+    assert(sent.calls[0].includes('--to-revisions the-worker-00008-new=100'), `Expected worker revision promotion, got ${sent.calls[0]}`);
+    assert(sent.calls[1].includes('--to-revisions the-api-00008-new=100'), `Expected api revision promotion, got ${sent.calls[1]}`);
+    assert(sent.calls.every(call => !call.includes('--to-latest')), 'Expected promotion never to use --to-latest');
+    assert(run(promote, { fail: 'update-traffic the-worker', envExtra: revEnv }).calls.length === 1, 'Expected the API not to move when the worker could not');
+    assert(run(promote, { envExtra: { WORKER_REVISION: '', API_REVISION: 'the-api-00008-new' } }).status !== 0, 'Expected empty worker revision to fail promotion');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

@@ -172,28 +172,46 @@ jobs:
 
       - name: Verify production release
         if: env.DEPLOY_TO_CLOUD_RUN == 'true'
+        id: verify
         env:
           IMAGE_DIGEST: ${{ steps.image.outputs.image-digest }}
         run: |
-          node scripts/verify-release.mjs \
+          set -euo pipefail
+          VERIFY_OUT="$(node scripts/verify-release.mjs \
             --project "${GCP_PROJECT_ID}" \
             --region "${GCP_REGION}" \
             --api-service "${API_SERVICE}" \
             --worker-service "${WORKER_SERVICE}" \
             --tag "${GITHUB_REF_NAME}" \
             --sha "${GITHUB_SHA}" \
-            --expected-digest "${IMAGE_DIGEST}"
+            --expected-digest "${IMAGE_DIGEST}")"
+          printf '%s\n' "${VERIFY_OUT}"
+          VERIFY_OUT="${VERIFY_OUT}" node -e '
+            const data = JSON.parse(process.env.VERIFY_OUT);
+            const workerRev = data?.worker?.revision;
+            const apiRev = data?.api?.revision;
+            if (!workerRev || !apiRev) throw new Error("Missing verified revision names in verify-release output.");
+            const fs = require("node:fs");
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, `worker-revision=${workerRev}\napi-revision=${apiRev}\n`);
+          '
 
       - name: Send traffic to the verified release
         if: env.DEPLOY_TO_CLOUD_RUN == 'true'
+        env:
+          WORKER_REVISION: ${{ steps.verify.outputs.worker-revision }}
+          API_REVISION: ${{ steps.verify.outputs.api-revision }}
         run: |
           set -euo pipefail
-          for SERVICE in "${WORKER_SERVICE}" "${API_SERVICE}"; do
-            gcloud run services update-traffic "${SERVICE}" \
-              --project "${GCP_PROJECT_ID}" \
-              --region "${GCP_REGION}" \
-              --to-latest
-          done
+          test -n "${WORKER_REVISION}"
+          test -n "${API_REVISION}"
+          gcloud run services update-traffic "${WORKER_SERVICE}" \
+            --project "${GCP_PROJECT_ID}" \
+            --region "${GCP_REGION}" \
+            --to-revisions "${WORKER_REVISION}=100"
+          gcloud run services update-traffic "${API_SERVICE}" \
+            --project "${GCP_PROJECT_ID}" \
+            --region "${GCP_REGION}" \
+            --to-revisions "${API_REVISION}=100"
 
   github-release:
     name: Create or update GitHub Release
