@@ -15,7 +15,7 @@ import {
 import { createPostgresJobStore } from '../api/_lib/jobs.js';
 import jobPathHandler from '../api/jobs/[...path].js';
 import { disposeAll, jsonResponse, loadIndex, makeJobServer, pngFile, tick } from './helpers/browser-index-harness.js';
-import { createPgliteSql } from './helpers/pglite-sql.js';
+import { closeAllPglite, createPgliteSql } from './helpers/pglite-sql.js';
 
 const tests = [];
 function test(name, fn) {
@@ -551,18 +551,22 @@ test('Critical #6: saveSynthesisPlan prunes dropped segments, keeps a same-plan 
 
 test('Critical #7: ensureSchema clears cached promise on rejection so a subsequent call succeeds', async () => {
   const fresh = createPgliteSql();
-  let failNext = true;
-  const flakySql = (strings, ...values) => {
-    if (failNext) {
-      failNext = false;
-      return Promise.reject(new Error('Neon wake-up timeout'));
-    }
-    return fresh.sql(strings, ...values);
-  };
-  const store = createPostgresJobStore({ sql: flakySql });
-  await assert.rejects(() => store.createJob({ subjectTract: 'Sec 12', contextNotes: '', totalDocuments: 1 }), /Neon wake-up timeout/);
-  const job = await store.createJob({ subjectTract: 'Sec 12', contextNotes: '', totalDocuments: 1 });
-  assert.equal((await store.getJob(job.id)).id, job.id);
+  try {
+    let failNext = true;
+    const flakySql = (strings, ...values) => {
+      if (failNext) {
+        failNext = false;
+        return Promise.reject(new Error('Neon wake-up timeout'));
+      }
+      return fresh.sql(strings, ...values);
+    };
+    const store = createPostgresJobStore({ sql: flakySql });
+    await assert.rejects(() => store.createJob({ subjectTract: 'Sec 12', contextNotes: '', totalDocuments: 1 }), /Neon wake-up timeout/);
+    const job = await store.createJob({ subjectTract: 'Sec 12', contextNotes: '', totalDocuments: 1 });
+    assert.equal((await store.getJob(job.id)).id, job.id);
+  } finally {
+    await fresh.db.close();
+  }
 });
 
 test('Critical #8: oversized multi-segment merges bypass single-call compaction and complete via merge tree with default compaction enabled', async () => {
@@ -663,18 +667,22 @@ test('Critical #8: oversized multi-segment merges bypass single-call compaction 
 
 let passed = 0;
 let failed = 0;
-for (const { name, fn } of tests) {
-  try {
-    await fn();
-    console.log(`✓ ${name}`);
-    passed += 1;
-  } catch (err) {
-    failed += 1;
-    console.error(`✗ ${name}`);
-    console.error(err.stack || err.message || String(err));
-  } finally {
-    disposeAll();
+try {
+  for (const { name, fn } of tests) {
+    try {
+      await fn();
+      console.log(`✓ ${name}`);
+      passed += 1;
+    } catch (err) {
+      failed += 1;
+      console.error(`✗ ${name}`);
+      console.error(err.stack || err.message || String(err));
+    } finally {
+      disposeAll();
+    }
   }
+} finally {
+  await closeAllPglite();
 }
 console.log(`\n${passed} passed, ${failed} failed`);
 if (failed) process.exit(1);
