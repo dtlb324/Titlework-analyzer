@@ -74,7 +74,7 @@ npm ci
 npm test
 ```
 
-- `npm test` runs the explicit chain of test scripts in `package.json` in order and stops at the first failure. There is no `npm run build` step and no coverage script.
+- `npm test` runs `scripts/run-tests.mjs`, which auto-discovers `test/*.test.js` and executes them in parallel (pass substring filters like `npm test -- <pattern>` or set `TEST_CONCURRENCY=N` to override concurrency). There is no `npm run build` step and no coverage script.
 - `node test/smoke-server.js` starts a manual local server on `127.0.0.1:3456` (`npm test` does not start it).
 - `npm run audit:ui` runs the Playwright UI audit harness (`scripts/audit/run.mjs`).
 - CI (`.github/workflows/test.yml`) runs `npm ci`, `npm test`, and `docker build -t titlework-analyzer:test .` on Node.js 26.13.1 for pull requests and pushes to `Main` and `main`. `.github/workflows/secret-scan.yml` runs gitleaks on the same events.

@@ -712,19 +712,23 @@ test('M8: ready transitions, continuation doc counts, newest followups, turns=0,
 
 test('M8: a browser result saved on a ready job moves the job to the result status on real SQL', async () => {
   const pg = createPgliteSql();
-  const store = createPostgresJobStore({ sql: pg.sql });
-  const finalStatuses = {};
-  for (const status of ['complete', 'partial_failed', 'failed']) {
-    const job = await store.createJob({ subjectTract: 'Section 12, Block C-8', contextNotes: '', totalDocuments: 1 });
-    await pg.db.query(`UPDATE analysis_jobs SET status = 'ready' WHERE id = $1`, [job.id]);
-    const saved = await store.saveJobResult(job.id, { status, finalTitleOpinion: 'Opinion text' });
-    finalStatuses[status] = [saved?.status, (await store.getJob(job.id)).status];
+  try {
+    const store = createPostgresJobStore({ sql: pg.sql });
+    const finalStatuses = {};
+    for (const status of ['complete', 'partial_failed', 'failed']) {
+      const job = await store.createJob({ subjectTract: 'Section 12, Block C-8', contextNotes: '', totalDocuments: 1 });
+      await pg.db.query(`UPDATE analysis_jobs SET status = 'ready' WHERE id = $1`, [job.id]);
+      const saved = await store.saveJobResult(job.id, { status, finalTitleOpinion: 'Opinion text' });
+      finalStatuses[status] = [saved?.status, (await store.getJob(job.id)).status];
+    }
+    assert.deepEqual(finalStatuses, {
+      complete: ['complete', 'complete'],
+      partial_failed: ['partial_failed', 'partial_failed'],
+      failed: ['failed', 'failed'],
+    });
+  } finally {
+    await pg.db.close();
   }
-  assert.deepEqual(finalStatuses, {
-    complete: ['complete', 'complete'],
-    partial_failed: ['partial_failed', 'partial_failed'],
-    failed: ['failed', 'failed'],
-  });
 });
   assert.deepEqual(sysBlocks[0].cache_control, { type: 'ephemeral' });
 });

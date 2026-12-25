@@ -158,30 +158,34 @@ test('BUG-43: a patch that does not touch counts is not blocked by existing coun
 
 test('BUG-19: synthesis/process refuses a job that is not in a synthesis state', async () => {
   const pg = createPgliteSql();
-  const store = createPostgresJobStore({ sql: pg.sql });
-  const job = await store.createJob({ subjectTract: 'Section 12, Block C-8', contextNotes: '', totalDocuments: 1 });
-  const res = {
-    statusCode: 200, headers: {}, body: null,
-    setHeader(key, value) { this.headers[key] = value; },
-    status(code) { this.statusCode = code; return this; },
-    json(data) { this.body = data; return this; },
-  };
-  const url = `/api/jobs/${job.id}/synthesis/process`;
-  await withEnv({ APP_PASSWORD: 'test-password', GEMINI_API_KEY: 'test-key', ANTHROPIC_API_KEY: 'test-key', MODEL_PROVIDER: undefined }, async () => {
-    globalThis.__TITLE_ANALYZER_JOB_STORE__ = store;
-    try {
-      await jobPathHandler({
-        method: 'POST', url, body: {},
-        headers: { 'x-app-password': 'test-password' },
-        socket: { remoteAddress: '203.0.113.8' },
-        query: { path: url.replace(/^\/api\/jobs\//, '').split('/').filter(Boolean) },
-      }, res);
-    } finally {
-      delete globalThis.__TITLE_ANALYZER_JOB_STORE__;
-    }
-  });
-  assert.equal(res.statusCode, 409, JSON.stringify(res.body));
-  assert.match(res.body.error, /Synthesis cannot run while the job is/);
+  try {
+    const store = createPostgresJobStore({ sql: pg.sql });
+    const job = await store.createJob({ subjectTract: 'Section 12, Block C-8', contextNotes: '', totalDocuments: 1 });
+    const res = {
+      statusCode: 200, headers: {}, body: null,
+      setHeader(key, value) { this.headers[key] = value; },
+      status(code) { this.statusCode = code; return this; },
+      json(data) { this.body = data; return this; },
+    };
+    const url = `/api/jobs/${job.id}/synthesis/process`;
+    await withEnv({ APP_PASSWORD: 'test-password', GEMINI_API_KEY: 'test-key', ANTHROPIC_API_KEY: 'test-key', MODEL_PROVIDER: undefined }, async () => {
+      globalThis.__TITLE_ANALYZER_JOB_STORE__ = store;
+      try {
+        await jobPathHandler({
+          method: 'POST', url, body: {},
+          headers: { 'x-app-password': 'test-password' },
+          socket: { remoteAddress: '203.0.113.8' },
+          query: { path: url.replace(/^\/api\/jobs\//, '').split('/').filter(Boolean) },
+        }, res);
+      } finally {
+        delete globalThis.__TITLE_ANALYZER_JOB_STORE__;
+      }
+    });
+    assert.equal(res.statusCode, 409, JSON.stringify(res.body));
+    assert.match(res.body.error, /Synthesis cannot run while the job is/);
+  } finally {
+    await pg.db.close();
+  }
 });
 
 test('BUG-36: blank ground truth is excluded for every model, whatever the model answered', () => {
@@ -193,18 +197,22 @@ test('BUG-36: blank ground truth is excluded for every model, whatever the model
 
 test('Review D5: starting abstraction on a finished partial_failed job with nothing to run leaves it alone', async () => {
   const pg = createPgliteSql();
-  const store = createPostgresJobStore({ sql: pg.sql });
-  const job = await store.createJob({ subjectTract: 'Section 12, Block C-8', contextNotes: '', totalDocuments: 1 });
-  const doc = await store.createDocument(job.id, { originalFilename: 'deed.pdf', mediaType: 'application/pdf', sizeBytes: 10, uploadStatus: 'uploaded', fingerprint: 'fp_d5' });
-  const chunk = await store.createChunk(job.id, doc.id, { chunkOrder: 0, originalFilename: 'deed.pdf', mediaType: 'application/pdf', sizeBytes: 10, uploadStatus: 'uploaded', fingerprint: 'fp_d5' });
-  await pg.db.query("UPDATE document_chunks SET abstraction_status = 'completed' WHERE id = $1", [chunk.id]);
-  await pg.db.query("UPDATE analysis_jobs SET status = 'partial_failed', uploads_finalized_at = now(), current_phase = 'complete with synthesis warnings', completed_at = '2026-01-01T00:00:00Z' WHERE id = $1", [job.id]);
+  try {
+    const store = createPostgresJobStore({ sql: pg.sql });
+    const job = await store.createJob({ subjectTract: 'Section 12, Block C-8', contextNotes: '', totalDocuments: 1 });
+    const doc = await store.createDocument(job.id, { originalFilename: 'deed.pdf', mediaType: 'application/pdf', sizeBytes: 10, uploadStatus: 'uploaded', fingerprint: 'fp_d5' });
+    const chunk = await store.createChunk(job.id, doc.id, { chunkOrder: 0, originalFilename: 'deed.pdf', mediaType: 'application/pdf', sizeBytes: 10, uploadStatus: 'uploaded', fingerprint: 'fp_d5' });
+    await pg.db.query("UPDATE document_chunks SET abstraction_status = 'completed' WHERE id = $1", [chunk.id]);
+    await pg.db.query("UPDATE analysis_jobs SET status = 'partial_failed', uploads_finalized_at = now(), current_phase = 'complete with synthesis warnings', completed_at = '2026-01-01T00:00:00Z' WHERE id = $1", [job.id]);
 
-  await enqueueAbstractionJob(job.id, { store });
-  const { rows: [row] } = await pg.db.query('SELECT status, current_phase, completed_at FROM analysis_jobs WHERE id = $1', [job.id]);
-  assert.equal(row.status, 'partial_failed');
-  assert.equal(row.current_phase, 'complete with synthesis warnings');
-  assert.equal(new Date(row.completed_at).toISOString(), '2026-01-01T00:00:00.000Z');
+    await enqueueAbstractionJob(job.id, { store });
+    const { rows: [row] } = await pg.db.query('SELECT status, current_phase, completed_at FROM analysis_jobs WHERE id = $1', [job.id]);
+    assert.equal(row.status, 'partial_failed');
+    assert.equal(row.current_phase, 'complete with synthesis warnings');
+    assert.equal(new Date(row.completed_at).toISOString(), '2026-01-01T00:00:00.000Z');
+  } finally {
+    await pg.db.close();
+  }
 });
 
 test('Review D8: the upload route normalizes the media type with the chunk filename, as chunk creation does', async () => {
