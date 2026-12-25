@@ -209,16 +209,20 @@ test('preserveSynthesisPlan keeps the opinion and plan when the abstract changes
 
 let passed = 0;
 let failed = 0;
-for (const { name, fn } of tests) {
-  try {
-    await fn();
-    console.log(`ok - ${name}`);
-    passed += 1;
-  } catch (err) {
-    console.error(`not ok - ${name}`);
-    console.error(err);
-    failed += 1;
+try {
+  for (const { name, fn } of tests) {
+    try {
+      await fn();
+      console.log(`ok - ${name}`);
+      passed += 1;
+    } catch (err) {
+      console.error(`not ok - ${name}`);
+      console.error(err);
+      failed += 1;
+    }
   }
+} finally {
+  await pg.db.close();
 }
 console.log(`${passed} passed, ${failed} failed`);
 if (failed) process.exitCode = 1;

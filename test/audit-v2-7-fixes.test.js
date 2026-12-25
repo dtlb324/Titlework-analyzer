@@ -15,7 +15,7 @@ import { extractPdfPageSubset } from '../api/_lib/pdf-text.js';
 import { prepareDocument } from '../public/pdf-raster.js';
 import { answerFollowupQuestion, getPartialSynthesisConfig, PARTIAL_SYNTHESIS_PROMPT, processSynthesisJob } from '../api/_lib/synthesis.js';
 import { disposeAll, jsonResponse, loadIndex } from './helpers/browser-index-harness.js';
-import { createPgliteSql } from './helpers/pglite-sql.js';
+import { closeAllPglite, createPgliteSql } from './helpers/pglite-sql.js';
 
 const tests = [];
 function test(name, fn) {
@@ -922,16 +922,20 @@ test('L7: PDF export spells out arrows, pages a long notice box, and home follow
 
 let passed = 0;
 let failed = 0;
-for (const { name, fn } of tests) {
-  try {
-    await fn();
-    console.log(`ok - ${name}`);
-    passed += 1;
-  } catch (err) {
-    console.error(`not ok - ${name}`);
-    console.error(err);
-    failed += 1;
+try {
+  for (const { name, fn } of tests) {
+    try {
+      await fn();
+      console.log(`ok - ${name}`);
+      passed += 1;
+    } catch (err) {
+      console.error(`not ok - ${name}`);
+      console.error(err);
+      failed += 1;
+    }
   }
+} finally {
+  await closeAllPglite();
 }
 console.log(`${passed} passed, ${failed} failed`);
 if (failed) process.exitCode = 1;

@@ -35,11 +35,12 @@ in `README.md` — follow it; this file is a pointer, not a copy.
 
 ### Commands
 
-- `npm install`, then `npm test`. The `test` script is the explicit `&&`
-  chain in `package.json` and stops at the first failing file. Each file is
-  a small script with its own `assert` / `test()` helper. A new file runs in
-  CI only after it is added to that script.
-- Outside the chain: `test/smoke-server.js` is a manual server on port 3456.
+- `npm install`, then `npm test`. The `test` script runs
+  `scripts/run-tests.mjs`, which auto-discovers `test/*.test.js` and runs them
+  in parallel (supports `npm test -- <filter>`, `--concurrency=N` / `-j N`,
+  `TEST_CONCURRENCY`, `--verbose`, and `--list`). Each file is a small script
+  with its own `assert` / `test()` helper.
+- Outside `*.test.js`: `test/smoke-server.js` is a manual server on port 3456.
 - CI (`.github/workflows/test.yml`, pull requests and pushes to `Main` and `main`) runs
   `npm ci`, `npm test`, and `docker build` on Node 26. There is no lint script.
 - Local dev loads git-ignored `.env.local`: `npm run dev`, plus
