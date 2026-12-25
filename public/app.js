@@ -2308,6 +2308,7 @@ function rdOpinionStats(p) {
   const total = owners.reduce((s, o) => s + (o.value > 0 ? o.value : 0), 0);
   const unrec = owners.reduce((s, o) => s + (o.unreconciled && o.value > 0 ? o.value : 0), 0);
   let reconciledPct = null;
+  let reconciledRawPct = null;
   let reconciledWhy = '';
   if (!owners.length) reconciledWhy = 'No owners listed';
   else if (unreadable.some(o => o.issue)) reconciledWhy = `${rdPlural(unreadable.length, 'owner row')} with a negative share or an interest that disagrees with its decimal`;
@@ -2316,6 +2317,7 @@ function rdOpinionStats(p) {
   else if (total > 1 + 1e-6) reconciledWhy = `Shares total ${rdTrimNum(total)}, more than the whole`;
   else {
     const reconciled = total - unrec;
+    reconciledRawPct = reconciled * 100;
     reconciledPct = Math.round(reconciled * 1000) / 10;
     if (reconciledPct === 100 && reconciled < 1 - 1e-6) reconciledPct = 99.9;
   }
@@ -2326,6 +2328,7 @@ function rdOpinionStats(p) {
   (p.defects || []).forEach(d => { sev[d.severity] = (sev[d.severity] || 0) + 1; });
   return {
     reconciledPct,
+    reconciledRawPct,
     reconciledWhy,
     summaryPct,
     summaryClaim,
@@ -2434,21 +2437,25 @@ function rdReconciledKpi(p) {
   const st = p.stats;
   const stated = st.summaryPct;
   const computed = st.reconciledPct;
+  const computedRaw = st.reconciledRawPct ?? computed;
   const over = st.sumState === 'over';
   const claim = st.summaryClaim || { state: 'none' };
   const prose = st.defectsState === 'prose';
   const defects = st.defectCount || (prose || st.defectsState === 'unknown' ? 1 : 0);
   const openDefects = st.defectCount ? rdPlural(st.defectCount, 'defect') + ' open' : prose ? 'defects listed as text' : st.defectsState === 'unknown' ? 'defects section is empty' : '';
   const openParts = pct => {
-    const open = Math.max(0, Math.round((100 - pct) * 10) / 10);
-    const sliver = pct === computed && st.openShare < 0.001;
-    if (open > 0) return [`${sliver ? 'Less than 0.1%' : rdFmtPct(open)} open`, ...st.unreconciledOwners.slice(0, 2).map(o => `${esc(o.name)} ${esc(o.interest || o.decimal)}`)];
+    const rawOpen = Math.max(0, 100 - pct);
+    const open = Math.round(rawOpen * 10) / 10;
+    const sliver = (open > 0 && pct === computed && st.openShare < 0.001) || (rawOpen > 1e-4 && open === 0);
+    if (open > 0 || sliver) return [`${sliver ? 'Less than 0.1%' : rdFmtPct(open)} open`, ...st.unreconciledOwners.slice(0, 2).map(o => `${esc(o.name)} ${esc(o.interest || o.decimal)}`)];
     return [defects ? `All listed interest reconciled · ${esc(openDefects)}` : 'All listed interest reconciled'];
   };
   const tone = pct => (pct === 100 && defects ? '' : 'teal');
   const overFacts = `shares total ${esc(rdTrimNum(st.decimalTotal))} of the whole${st.overReconciled != null ? `, ${esc(rdTrimNum(st.overReconciled))} reconciled` : ''}`;
   const overWarn = `Ownership table is over-allocated: ${overFacts}`;
-  const complements = claim.state === 'qualified' && claim.openPct != null && computed != null && Math.abs(claim.openPct + computed - 100) <= 0.05;
+  const complements = claim.state === 'qualified' && claim.openPct != null && computedRaw != null
+    && !(claim.openPct === 0 && st.openShare > 1e-6)
+    && Math.abs(claim.openPct + computedRaw - 100) <= 0.05;
   if ((claim.state === 'conflict' || claim.state === 'qualified') && !complements) {
     const said = claim.state === 'conflict'
       ? (claim.figures.length > 1 ? `The opinion gives conflicting figures (${claim.figures.map(rdFmtPct).join(' and ')})` : `The opinion states ${claim.figures.map(rdFmtPct).join('')} reconciled and also an unresolved claim`)
@@ -2459,8 +2466,9 @@ function rdReconciledKpi(p) {
   if (stated != null) {
     const sub = ['As stated in the opinion'];
     let warn = '';
+    const falseFullClaim = stated === 100 && st.openShare > 1e-6;
     if (over) warn = overWarn;
-    else if (computed != null && Math.abs(computed - stated) > 0.05) warn = `Ownership table computes ${esc(rdFmtPct(computed))}; check before relying on either`;
+    else if (computed != null && (falseFullClaim || Math.abs(computedRaw - stated) > 0.05)) warn = `Ownership table computes ${esc(rdFmtPct(computed))}; check before relying on either`;
     else if (computed == null) sub.push(`table not computed (${esc(st.reconciledWhy.toLowerCase())})`);
     else sub.push(...openParts(stated));
     const verified = !warn && computed != null;

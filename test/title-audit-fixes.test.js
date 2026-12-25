@@ -2280,6 +2280,41 @@ test('runModelAbstraction treats model_context_window_exceeded as output_truncat
   );
 });
 
+test('KPI agreement compares unclamped percentages near 100% without hiding open shares', () => {
+  const app = loadIndex({ fetchImpl: offline });
+  const kpi = (owners, summary) => {
+    app.ctx.OWNERS = owners;
+    app.ctx.SUMMARY = [summary];
+    return JSON.parse(app.run('JSON.stringify(rdReconciledKpi({ owners: OWNERS, defects: [], sections: [], summary: SUMMARY, stats: rdOpinionStats({ owners: OWNERS, defects: [], sections: [], summary: SUMMARY }) }))'));
+  };
+
+  // Exact 99.96% reconciled agrees with 2499/2500 + 1/2500 open.
+  const exact = kpi([{ value: 0.9996, name: 'A' }, { value: 0.0004, name: 'B', interest: '1/2500', unreconciled: true }], '99.96% reconciled');
+  assert.equal(exact.state, 'stated');
+  assert.equal(exact.warn, '');
+  assert.equal(exact.center, 99.96);
+  assert.ok(exact.sub.join(' ').includes('Less than 0.1% open'));
+
+  // Exact 0.04% unreconciled complements 99.96% without warning.
+  const openOnly = kpi([{ value: 0.9996, name: 'A' }, { value: 0.0004, name: 'B', interest: '1/2500', unreconciled: true }], '0.04% unreconciled');
+  assert.equal(openOnly.state, 'computed');
+  assert.equal(openOnly.warn, '');
+  assert.equal(openOnly.value, 99.9);
+  assert.equal(openOnly.center, 99.9);
+  assert.ok(openOnly.sub.join(' ').includes('Less than 0.1% open'));
+
+  // Claiming 100% reconciled while 0.01% remains open still warns.
+  const falseFull = kpi([{ value: 0.9999, name: 'A' }], '100% reconciled');
+  assert.equal(falseFull.state, 'mismatch');
+  assert.ok(falseFull.warn);
+
+  // Rounded thirds still match 100%.
+  const thirds = kpi([{ value: 0.33333333 }, { value: 0.33333333 }, { value: 0.33333333 }], '100% reconciled');
+  assert.equal(thirds.state, 'stated');
+  assert.equal(thirds.warn, '');
+  assert.equal(thirds.center, 100);
+});
+
 // --- run ---
 for (const { name, fn } of tests) {
   try {
