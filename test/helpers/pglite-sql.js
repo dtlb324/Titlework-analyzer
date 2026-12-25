@@ -41,8 +41,19 @@ function queryTag(run) {
   };
 }
 
+const openDbs = new Set();
+
 export function createPgliteSql() {
   const db = new PGlite();
+  openDbs.add(db);
+  const originalClose = db.close.bind(db);
+  db.close = async (...args) => {
+    try {
+      return await originalClose(...args);
+    } finally {
+      openDbs.delete(db);
+    }
+  };
   const sql = queryTag(async ({ text, values }) => (await db.query(text, values)).rows);
   sql.transaction = async build => {
     const queries = build(queryTag(() => Promise.reject(new Error('Transaction queries run through sql.transaction.'))));
@@ -53,4 +64,10 @@ export function createPgliteSql() {
     });
   };
   return { sql, db };
+}
+
+export async function closeAllPglite() {
+  const dbs = [...openDbs];
+  openDbs.clear();
+  await Promise.allSettled(dbs.map(db => db.close()));
 }

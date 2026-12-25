@@ -55,6 +55,7 @@ function rawHttp(server, path, headers = {}) {
       port: server.address().port,
       path,
       headers,
+      agent: false,
     }, res => {
       const chunks = [];
       res.on('data', chunk => chunks.push(chunk));
